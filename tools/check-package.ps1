@@ -1,10 +1,17 @@
-param([Parameter(Mandatory=$true)][string]$Archive, [switch]$VerifyOnly)
+param([Parameter(Mandatory=$true)][string]$Archive, [switch]$VerifyOnly, [switch]$RequireWindowsSignatures)
 $ErrorActionPreference = 'Stop'
 $pelicanRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $pelicanArchive = [System.IO.Path]::GetFullPath($Archive)
 Add-Type -AssemblyName System.IO.Compression.FileSystem
+$pelicanVendor = Join-Path $pelicanRoot 'vendor'
+$pelicanHelperHashes = Get-Content -LiteralPath (Join-Path $pelicanVendor 'windows-helpers.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+foreach ($helper in @('json-save/SaveJson.exe', 'gifenc/CopyGif.ps1')) {
+  $actual = (Get-FileHash -LiteralPath (Join-Path $pelicanVendor $helper) -Algorithm SHA256).Hash.ToLowerInvariant()
+  if ($pelicanHelperHashes.$helper -cne $actual) { throw "Windows helper checksum mismatch: $helper" }
+}
+if ($RequireWindowsSignatures) { & (Join-Path $PSScriptRoot 'sign-windows-helpers.ps1') -VerifyOnly }
 $pelicanExpected = @{}
-foreach ($pelicanItem in @('package.json','index.mjs','serve.mjs','lib','page','ui','vendor','docs/usage.md','docs/favorites-guide.md','docs/publishing.md','tools','tests','README.md','CHANGELOG.md','LICENSE','THIRD_PARTY_NOTICES.md','.gitignore')) {
+foreach ($pelicanItem in @('package.json','index.mjs','serve.mjs','lib','page','ui','vendor','docs/usage.md','docs/favorites-guide.md','docs/publishing.md','tools','tests','README.md','CHANGELOG.md','LICENSE','THIRD_PARTY_NOTICES.md','.gitignore','.gitattributes')) {
   foreach ($pelicanFile in Get-ChildItem -LiteralPath (Join-Path $pelicanRoot $pelicanItem) -File -Recurse -Force) {
     $pelicanName = $pelicanFile.FullName.Substring($pelicanRoot.Length + 1).Replace('\','/')
     $pelicanExpected[$pelicanName] = (Get-FileHash -LiteralPath $pelicanFile.FullName -Algorithm SHA256).Hash.ToLowerInvariant()

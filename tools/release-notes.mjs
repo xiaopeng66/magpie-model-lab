@@ -5,8 +5,10 @@ import { releaseNotes } from '../ui/release-notes.mjs';
 
 export function formatReleaseNotes(release) {
   const blocks = [release.summary];
+  const categorized = ['更新', '优化', '修复'].includes(release.sections[0]?.heading);
+  if (categorized) blocks.push('## 更新内容');
   for (const section of release.sections) {
-    blocks.push(`## ${section.heading}`);
+    blocks.push(`${categorized ? '###' : '##'} ${section.heading}`);
     blocks.push(...section.paragraphs || []);
     for (const command of section.commands || []) {
       if (command.label) blocks.push(command.label);

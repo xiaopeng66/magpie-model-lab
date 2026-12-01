@@ -48,6 +48,64 @@ test('automatic daily saves validate complete model groups and retain each model
   assert.equal(calls.length, 1); assert.equal(upstream.seen.requests.length, 0);
 });
 
+for (const automatic of [false, true]) test(`sharing export removes private metadata for ${automatic ? 'daily' : 'manual'} viewing and saving`, async t => {
+  const routing = { requestedAccountId: 'fixture-requested-account', reportedAccountId: 'fixture-reported-account', verification: 'mismatch', provider: 'fixture' };
+  const record = run('fingerprint', { ...(automatic ? { source: 'automatic', scheduledAt: at } : {}),
+    account: 'private-account', requestId: 'private-request', compareKey: 'account-bound-key', bank: { path: 'C:/private/bank' },
+    routing, prompt: 'question to share',
+    samples: Array.from({ length: 3 }, () => ({ raw_text: '1', text: '1', state: 'complete',
+      routing, requestId: 'fixture-sample-request', provenance: { accountId: 'fixture-provenance-account' } })) });
+  let saved;
+  const { save, service, headers } = await setup(t, [record], async data => { saved = data; return { cancelled: true }; });
+  const path = automatic ? 'api/batches' : `api/batches/${record.batchId}`;
+  const input = automatic ? { runIds: [record.id] } : {};
+  const get = async shareMode => automatic ? save(path + '/export', { ...input, shareMode })
+    : fetch(service.url + path + '/export?shareMode=' + shareMode, { headers });
+  const complete = await (await get(false)).json();
+  assert.equal(complete.runs[0].account, 'private-account'); assert.ok(complete.runs[0].files);
+  assert.deepEqual(complete.runs[0].routing, routing);
+  assert.deepEqual(complete.runs[0].samples[0].routing, routing);
+  assert.equal(complete.runs[0].compareKey, record.compareKey);
+  const shared = await (await get(true)).json();
+  assert.equal(shared.shareMode, true); assert.equal(shared.runs[0].content, '答案 21'); assert.equal(shared.runs[0].prompt, 'question to share');
+  for (const key of ['account', 'accountTarget', 'targetKey', 'compareKey', 'requestId', 'files', 'bank', 'previewKey']) assert.equal(shared.runs[0][key], undefined, key);
+  const publicRoute = { verification: 'mismatch', provider: 'fixture' };
+  assert.deepEqual(shared.runs[0].routing, publicRoute);
+  for (const sample of shared.runs[0].samples) {
+    assert.deepEqual(sample.routing, publicRoute);
+    assert.equal(sample.text, '1');
+    assert.equal(sample.requestId, undefined);
+    assert.equal(sample.provenance, undefined);
+  }
+  assert.equal((await save(path + '/save', { ...input, shareMode: true })).status, 200);
+  assert.deepEqual(saved.runs, shared.runs); assert.equal(saved.shareMode, true);
+  assert.equal((await save(path + '/save', { ...input, shareMode: 'true' })).status, 400);
+});
+
+for (const type of ['manual', 'daily', 'config']) test(`disconnecting a ${type} JSON save releases the native picker`, async t => {
+  const record = run('candy', type === 'daily' ? { source: 'automatic', scheduledAt: at } : {});
+  let pickerSignal;
+  const { save, service, headers } = await setup(t, [record], async (_data, _name, { signal }) => {
+    if (pickerSignal) return { cancelled: true };
+    pickerSignal = signal;
+    await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+    return { cancelled: true };
+  });
+  const path = type === 'config' ? 'api/config/save' : type === 'daily' ? 'api/batches/save' : `api/batches/${record.batchId}/save`;
+  const body = type === 'daily' ? { runIds: [record.id] } : {};
+  const controller = new AbortController();
+  const response = fetch(service.url + path, { method: 'POST', headers, body: JSON.stringify(body), signal: controller.signal });
+  await waitFor(() => pickerSignal);
+  controller.abort();
+  await assert.rejects(response, { name: 'AbortError' });
+  await waitFor(() => pickerSignal.aborted, 1200);
+  const retry = await waitFor(async () => {
+    const result = await save(path, body), data = await result.json();
+    return result.status === 409 ? undefined : { status: result.status, data };
+  });
+  assert.deepEqual(retry, { status: 200, data: { cancelled: true } });
+});
+
 test('one pending native save blocks duplicate windows and failed or cancelled saves can be retried', async t => {
   const record = run(); let release, count = 0;
   const pending = new Promise(resolve => { release = resolve; }); t.after(() => release({ cancelled: true }));

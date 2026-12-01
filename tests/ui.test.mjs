@@ -243,7 +243,17 @@ test("an older backend leaves the storage path readable and does not send unsupp
   await waitFor(() => ui.elements.get("prompt").value === "test");
   const button = ui.elements.get("open-data-dir"); assert.ok(button); assert.equal(button.disabled, true);
   assert.match(button.title, /重新开启插件/); assert.equal(ui.elements.get("data-dir").textContent, "test-dir");
+  assert.equal(ui.elements.get("plugin-location").hidden, true);
   await button.fire("click"); assert.equal(calls, 0);
+});
+
+test("plugin diagnostics display the actual load path separately from the storage folder", async t => {
+  const pluginDir = "C:/fixture/plugins/node_modules/magpie-pelican-bench";
+  const ui = await uiHarness({ bootstrap: { ...boot([]), pluginDir }, detail: () => run });
+  t.after(() => ui.closeStream());
+  await waitFor(() => !ui.elements.get("plugin-location").hidden);
+  assert.equal(ui.elements.get("plugin-dir").textContent, pluginDir);
+  assert.equal(ui.elements.get("data-dir").textContent, "test-dir");
 });
 
 test("cleanup rejects nonexistent local calendar dates and prevents overlapping deletion requests", async () => {
@@ -817,12 +827,14 @@ test("animation details use the shared right drawer with preview, source and ori
   assert.equal(ui.document.activeElement, toggle);
 });
 
-test("animation detail offers one clipboard action and keeps the copied file available", async () => {
-  const gifId = "ea4c00a9-bc67-4b1f-94a5-ef550621425b", copies = [], removed = [];
+test("regenerating after copying a GIF keeps the clipboard file available", async t => {
+  const gifId = "ea4c00a9-bc67-4b1f-94a5-ef550621425b", regeneratedId = "ea4c00a9-bc67-4b1f-94a5-ef550621425c";
+  const ids = [gifId, regeneratedId], copies = [], removed = [];
   const ui = await uiHarness({ bootstrap: boot([run]), detail: async () => ({ ...run, html: FIXTURE_HTML, content: FIXTURE_HTML, previewUrl: `preview/${id}?key=test` }),
-    gifExport: async (_path, options) => ({ id: gifId, size: 12000, name: "magpie-animation-test.gif", width: 960, height: 600, fps: 25, frames: 100, durationMs: 4000, options }), gifFile: async () => new Uint8Array([71, 73, 70, 56, 57, 97]),
+    gifExport: async (_path, options) => ({ id: ids.shift(), size: 12000, name: "magpie-animation-test.gif", width: 960, height: 600, fps: 25, frames: 100, durationMs: 4000, options }), gifFile: async () => new Uint8Array([71, 73, 70, 56, 57, 97]),
     copyGif: async (_path, body) => { copies.push(body); return { copied: true }; }, saveGif: async () => ({ path: "C:\\Users\\tester\\animation.gif" }),
     removeGif: async path => { removed.push(path); return { removed: true }; } });
+  t.after(() => ui.closeStream());
   await waitFor(() => ui.descendants(ui.elements.get("results"), "iframe").length === 1);
   await control(ui, "源码与详情").fire("click");
   const gifButton = drawerControl(ui, "生成 GIF"), copyButton = drawerControl(ui, "复制源码");
@@ -840,13 +852,100 @@ test("animation detail offers one clipboard action and keeps the copied file ava
   const prepare = drawerControl(ui, "复制到剪贴板"); assert.ok(prepare); await prepare.fire("click");
   assert.deepEqual(copies, [{}]);
   assert.match(ui.descendants(gifPanel, "p")[0].textContent, /GIF 文件已复制到剪贴板/);
-  assert.equal(gifButton.disabled, true, "Once a file has been handed off, keep its path stable for the pending paste");
+  assert.equal(gifButton.disabled, false, "Copy completion should allow another generation");
   await ui.elements.get("drawer-close").fire("click");
-  await new Promise(resolve => setTimeout(resolve, 0));
   assert.deepEqual(removed, [], "Closing the drawer must not invalidate a GIF still referenced by the clipboard");
   await control(ui, "源码与详情").fire("click");
-  await drawerControl(ui, "清理临时 GIF").fire("click");
-  assert.equal(removed.length, 1, "A prepared GIF remains accessible for manual cleanup after reopening its detail");
+  assert.equal(drawerControl(ui, "清理临时 GIF").disabled, false, "The copied GIF is still available after reopening");
+  await drawerControl(ui, "重新生成 GIF").fire("click");
+  assert.equal(ids.length, 0, "Regeneration requests a new temporary file");
+  assert.deepEqual(removed, [], "Regeneration must keep the earlier clipboard path available");
+  assert.deepEqual(ui.revokedObjectUrls, [ui.createdObjectUrls[0]], "The second preview replaces the first preview");
+  await ui.elements.get("drawer-close").fire("click");
+  await waitFor(() => removed.length > 0);
+  assert.deepEqual(removed, [`api/gifs/${regeneratedId}/delete`], "Closing details cleans up the new, unshared file");
+});
+
+test("GIF rendering shows frame progress and a failed generation restores its retry button", async t => {
+  const pending = Promise.withResolvers();
+  const ui = await uiHarness({ bootstrap: boot([run]), detail: async () => ({ ...run, html: FIXTURE_HTML, content: FIXTURE_HTML, previewUrl: `preview/${id}?key=test` }), gifExport: () => pending.promise });
+  t.after(() => ui.closeStream());
+  await waitFor(() => ui.descendants(ui.elements.get("results"), "iframe").length === 1);
+  await control(ui, "源码与详情").fire("click");
+  const generate = drawerControl(ui, "生成 GIF"); await waitFor(() => !generate.disabled);
+  const generating = generate.fire("click");
+  ui.event("gif-progress", { runId: id, stage: "capture", frame: 25, frames: 100, attempt: 2 });
+  const panel = ui.elements.get("drawer-content").children.find(element => element.className === "gif-panel");
+  await waitFor(() => ui.descendants(panel, "p")[0].textContent.includes("25/100"));
+  assert.match(ui.descendants(panel, "p")[0].textContent, /重新尝试/);
+  pending.reject(new Error("fixture screenshot timeout")); await generating;
+  assert.equal(generate.disabled, false); assert.match(ui.descendants(panel, "p")[0].textContent, /当前无可用的 GIF，可重试/);
+  assert.ok(ui.descendants(panel, "button").every(button => button.disabled));
+});
+
+test("GIF regeneration reports whether the earlier preview survived a rendering or preview-read failure", async t => {
+  const first = "ea4c00a9-bc67-4b1f-94a5-ef550621425b", second = "ea4c00a9-bc67-4b1f-94a5-ef550621425c";
+  let attempt = 0;
+  const ui = await uiHarness({ bootstrap: boot([run]), detail: async () => ({ ...run, html: FIXTURE_HTML, previewUrl: `preview/${id}?key=test` }),
+    gifExport: async () => {
+      attempt++;
+      if (attempt === 2) throw new Error("fixture renderer unavailable");
+      return { id: attempt === 1 ? first : second, size: 5000, name: "animation.gif", removed: attempt === 4 ? [first] : [] };
+    },
+    gifFile: async id => id === first ? new Uint8Array([71, 73, 70, 56, 57, 97]) : new Response(null, { status: 404 }),
+    copyGif: async () => ({ copied: true }),
+    removeGif: async () => ({ removed: true }),
+  });
+  t.after(() => ui.closeStream());
+  await waitFor(() => ui.descendants(ui.elements.get("results"), "iframe").length === 1);
+  await control(ui, "源码与详情").fire("click");
+  const generate = drawerControl(ui, "生成 GIF"); await waitFor(() => !generate.disabled);
+  await generate.fire("click");
+  await drawerControl(ui, "复制到剪贴板").fire("click");
+  const panel = ui.descendants(ui.elements.get("drawer-content"), "section").find(element => element.className === "gif-panel");
+  const [status] = ui.descendants(panel, "p"), [preview] = ui.descendants(panel, "img");
+  for (const message of [/renderer unavailable/, /已过期或被清理/]) {
+    await generate.fire("click");
+    assert.match(status.textContent, message);
+    assert.match(status.textContent, /上次生成的 GIF 仍保留/);
+    assert.equal(preview.hidden, false);
+    assert.equal(drawerControl(ui, "复制到剪贴板").disabled, false);
+  }
+  await generate.fire("click");
+  assert.match(status.textContent, /已过期或被清理。当前无可用的 GIF/);
+  assert.equal(preview.hidden, true);
+  assert.equal(drawerControl(ui, "复制到剪贴板").disabled, true);
+  assert.equal(generate.disabled, false);
+});
+
+test("reopening details during cancelled regeneration unlocks the retained clipboard preview", async t => {
+  const copiedId = "ea4c00a9-bc67-4b1f-94a5-ef550621425b", pendingId = "ea4c00a9-bc67-4b1f-94a5-ef550621425c";
+  const ids = [copiedId, pendingId], removed = [], pendingPreview = Promise.withResolvers(), gifBytes = new Uint8Array([71, 73, 70, 56, 57, 97]);
+  let readingPendingPreview = false;
+  const ui = await uiHarness({ bootstrap: boot([run]), detail: async () => ({ ...run, html: FIXTURE_HTML, previewUrl: `preview/${id}?key=test` }),
+    gifExport: async () => ({ id: ids.shift(), size: 5000, name: "animation.gif" }),
+    gifFile: async gifId => {
+      if (gifId === copiedId) return gifBytes;
+      readingPendingPreview = true;
+      return pendingPreview.promise;
+    },
+    copyGif: async () => ({ copied: true }), removeGif: async path => { removed.push(path); return { removed: true }; } });
+  t.after(() => ui.closeStream());
+  await waitFor(() => ui.descendants(ui.elements.get("results"), "iframe").length === 1);
+  await control(ui, "源码与详情").fire("click");
+  const generate = drawerControl(ui, "生成 GIF"); await waitFor(() => !generate.disabled);
+  await generate.fire("click");
+  await drawerControl(ui, "复制到剪贴板").fire("click");
+  assert.equal(generate.disabled, false);
+  const generating = generate.fire("click");
+  await waitFor(() => readingPendingPreview);
+  await ui.elements.get("drawer-close").fire("click");
+  await control(ui, "源码与详情").fire("click");
+  pendingPreview.resolve(gifBytes);
+  await generating;
+  assert.deepEqual(removed, [`api/gifs/${pendingId}/delete`]);
+  assert.equal(drawerControl(ui, "重新生成 GIF").disabled, false);
+  assert.equal(drawerControl(ui, "复制到剪贴板").disabled, false);
 });
 
 test("GIF cleanup hides the temporary preview and its actions", async () => {
@@ -927,6 +1026,7 @@ test("GIF clipboard copy shows a prominent retryable failure notice", async () =
   assert.equal(feedback.getAttribute("aria-live"), "assertive");
   assert.match(feedback.textContent, /复制失败.*剪贴板暂不可用/);
   assert.equal(copyButton.disabled, false, "A failed copy can be retried");
+  assert.equal(drawerControl(ui, "重新生成 GIF").disabled, false, "A failed copy still allows regeneration");
   assert.equal(panel.hidden, false, "A failed copy keeps the temporary GIF available");
 });
 

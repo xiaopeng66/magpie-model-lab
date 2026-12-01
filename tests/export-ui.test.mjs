@@ -14,9 +14,12 @@ test('JSON download waits for a confirmed save and blocks repeated clicks while 
   const ui = await uiHarness({ bootstrap: boot([run]), exportBatch: () => ({ runs: [run] }), saveBatch: async (path, body) => { calls++; sent = { path, body }; return pending; } });
   const download = await open(ui), saving = download.fire('click');
   await waitFor(() => calls === 1); assert.equal(download.disabled, true); assert.equal(download.getAttribute('aria-busy'), 'true');
+  const sharing = ui.descendants(ui.elements.get('drawer-content'), 'input').find(control => control.type === 'checkbox');
+  assert.equal(sharing.disabled, true, 'The export mode cannot change while its snapshot is in the native save dialog');
   assert.match(ui.elements.get('drawer-status').textContent, /保存位置/); await download.fire('click'); assert.equal(calls, 1);
   release({ path: 'C:/selected/saved.json' }); await saving;
   assert.deepEqual(sent, { path: 'api/batches/batch/save', body: {} }); assert.equal(download.disabled, false); assert.equal(download.getAttribute('aria-busy'), null);
+  assert.equal(sharing.disabled, false);
   assert.match(ui.elements.get('drawer-status').textContent, /已保存.*saved\.json/);
 });
 
@@ -39,4 +42,106 @@ test('daily JSON saves send the selected group IDs and late outcomes cannot upda
   const title = ui.elements.get('drawer-title').textContent;
   release({ path: 'C:/selected/old.json' }); await saving;
   assert.equal(ui.elements.get('drawer-title').textContent, title); assert.equal(ui.elements.get('drawer-status').hidden, true);
+});
+
+test('sharing checkbox refreshes the copied JSON and applies the same mode to native saves', async () => {
+  let saved, copied;
+  const ui = await uiHarness({ bootstrap: boot([run]), exportBatch: (_id, options) => ({ runs: [options.shareMode ? { id: run.id } : { id: run.id, account: 'private-account' }] }),
+    writeClipboard: value => { copied = value; }, saveBatch: async (_path, body) => { saved = body; return { cancelled: true }; } });
+  const download = await open(ui), checkbox = ui.descendants(ui.elements.get('drawer-content'), 'input').find(control => control.type === 'checkbox');
+  assert.ok(checkbox); checkbox.checked = true; await checkbox.fire('change');
+  await waitFor(() => !download.disabled);
+  await button(ui, 'drawer-tools', '复制 JSON').fire('click');
+  assert.equal(JSON.parse(copied).runs[0].account, undefined);
+  await download.fire('click'); assert.deepEqual(saved, { shareMode: true });
+});
+
+test('switching sharing mode during export waits for the previous read and shows the latest mode', async () => {
+  const started = Promise.withResolvers(), release = Promise.withResolvers(), modes = [];
+  let exporting = false, copied;
+  const ui = await uiHarness({ bootstrap: boot([run]), exportBatch: async (_id, options) => {
+    if (exporting) throw new Error('已有批次正在导出');
+    modes.push(Boolean(options.shareMode));
+    if (!options.shareMode) return { runs: [{ id: run.id, account: 'private-account' }] };
+    exporting = true; started.resolve();
+    await release.promise; exporting = false;
+    return { runs: [{ id: run.id }] };
+  }, writeClipboard: value => { copied = value; } });
+  const download = await open(ui), checkbox = ui.descendants(ui.elements.get('drawer-content'), 'input').find(control => control.type === 'checkbox');
+  checkbox.checked = true;
+  const sharing = checkbox.fire('change');
+  await started.promise;
+  checkbox.checked = false;
+  const full = checkbox.fire('change');
+  await new Promise(resolve => setImmediate(resolve));
+  release.resolve();
+  await Promise.all([sharing, full]);
+  assert.deepEqual(modes, [false, true, false]);
+  assert.equal(download.disabled, false);
+  await button(ui, 'drawer-tools', '复制 JSON').fire('click');
+  assert.equal(JSON.parse(copied).runs[0].account, 'private-account');
+});
+
+test('opening another batch while the previous read is pending loads only the current drawer', { timeout: 5000 }, async t => {
+  const next = { ...run, id: 'two', batchId: 'next-batch' };
+  const started = Promise.withResolvers(), release = Promise.withResolvers(), requests = [];
+  let firstReadFinished = false;
+  t.after(release.resolve);
+  const ui = await uiHarness({ bootstrap: boot([run, next]), exportBatch: async id => {
+    requests.push(id);
+    if (id === 'batch') { started.resolve(); await release.promise; firstReadFinished = true; }
+    else if (!firstReadFinished) throw new Error('已有批次正在导出');
+    return { runs: [{ id }] };
+  } });
+  await waitFor(() => ui.descendants(ui.elements.get('model-list'), 'input').length);
+  await ui.elements.get('history-tab').fire('click');
+  const exports = ui.descendants(ui.elements.get('history-list'), 'button').filter(control => control.dataset.icon === 'export');
+  assert.equal(exports.length, 2);
+  const first = exports.find(control => control.parentElement.parentElement.dataset.batchId === 'batch');
+  const second = exports.find(control => control.parentElement.parentElement.dataset.batchId === 'next-batch');
+  assert.ok(first && second);
+  const opening = first.fire('click');
+  await started.promise;
+  await ui.elements.get('drawer-close').fire('click');
+  const current = second.fire('click');
+  await new Promise(resolve => setImmediate(resolve));
+  release.resolve();
+  await Promise.all([opening, current]);
+  assert.deepEqual(requests, ['batch', 'next-batch']);
+  const source = ui.descendants(ui.elements.get('drawer-content'), 'textarea')[0];
+  assert.equal(source.hidden, false);
+  assert.deepEqual(JSON.parse(source.value).runs, [{ id: 'next-batch' }]);
+});
+
+test('opening another batch while a save dialog is pending waits for the export slot', { timeout: 5000 }, async t => {
+  const next = { ...run, id: 'two', batchId: 'next-batch' };
+  const started = Promise.withResolvers(), release = Promise.withResolvers(), requests = [];
+  let saving = false;
+  t.after(release.resolve);
+  const ui = await uiHarness({ bootstrap: boot([run, next]), exportBatch: id => {
+    requests.push(id);
+    if (saving) throw new Error('已有批次正在导出');
+    return { runs: [{ id }] };
+  }, saveBatch: async () => {
+    saving = true;
+    started.resolve();
+    await release.promise;
+    saving = false;
+    return { cancelled: true };
+  } });
+  const download = await open(ui), pending = download.fire('click');
+  await started.promise;
+  await ui.elements.get('drawer-close').fire('click');
+  const other = ui.descendants(ui.elements.get('history-list'), 'button').find(control =>
+    control.dataset.icon === 'export' && control.parentElement.parentElement.dataset.batchId !== requests[0]);
+  assert.ok(other);
+  const reading = other.fire('click');
+  await new Promise(resolve => setImmediate(resolve));
+  release.resolve();
+  await Promise.all([pending, reading]);
+  const source = ui.descendants(ui.elements.get('drawer-content'), 'textarea')[0];
+  assert.equal(source.hidden, false);
+  assert.equal(requests.length, 2);
+  assert.notEqual(requests[0], requests[1]);
+  assert.deepEqual(JSON.parse(source.value).runs, [{ id: requests[1] }]);
 });

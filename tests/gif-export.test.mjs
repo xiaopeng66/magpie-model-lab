@@ -20,7 +20,7 @@ test("capture stops at the cumulative PNG budget without retaining the over-budg
   assert.equal(frames.length, 2, "A rejected capture is not appended to the retained PNG buffers");
 });
 
-test("a stalled screenshot retries the real page surface after bringing the page forward", async () => {
+test("a timed-out screenshot abandons its browser queue without sending more commands", async () => {
   const { captureScreenshot } = await import("../lib/gif-export.mjs");
   assert.equal(typeof captureScreenshot, "function");
   const calls = [], client = { send: async (method, params, sessionId, timeoutMs) => {
@@ -28,18 +28,24 @@ test("a stalled screenshot retries the real page surface after bringing the page
     if (calls.length === 1) { const error = new Error("GIF 浏览器命令超时"); error.code = "CDP_TIMEOUT"; throw error; }
     return { data: "encoded" };
   } };
-  assert.deepEqual(await captureScreenshot(client, { format: "png", fromSurface: true }, "session"), { data: "encoded" });
-  assert.equal(calls.length, 3); assert.equal(calls[0].params.fromSurface, true);
-  assert.equal(calls[1].method, "Page.bringToFront"); assert.equal(calls[2].params.fromSurface, true); assert.equal(calls[0].timeoutMs, calls[2].timeoutMs);
-  await captureScreenshot(client, { format: "png", fromSurface: true }, "session");
-  assert.equal(calls[3].params.fromSurface, true, "Headless view screenshots can be black and must never replace page pixels");
+  await assert.rejects(captureScreenshot(client, { format: "png", fromSurface: true }, "session"), error => error.code === "CDP_TIMEOUT");
+  assert.equal(calls.length, 1, "An unanswered command may still be running in Edge");
+  assert.equal(calls[0].params.fromSurface, true);
 });
 
-test("a persistent screenshot failure rejects after two bounded capture attempts", async () => {
+test("a persistent screenshot timeout rejects after one bounded capture attempt per browser", async () => {
   const { captureScreenshot } = await import("../lib/gif-export.mjs"); let attempts = 0;
   const client = { send: async method => { if (method === "Page.bringToFront") return {}; attempts++; const error = new Error("lost screenshot response"); error.code = "CDP_TIMEOUT"; throw error; } };
   await assert.rejects(captureScreenshot(client, { format: "png", fromSurface: true }, "session"), /lost screenshot/);
-  assert.equal(attempts, 2);
+  assert.equal(attempts, 1);
+});
+
+test("a timed-out CDP connection rejects later commands without queuing them in Edge", async () => {
+  const { DevTools } = await import("../lib/gif-export.mjs");
+  const sent = [], client = new DevTools({ readyState: WebSocket.OPEN, send(message) { sent.push(JSON.parse(message).method); }, close() {} });
+  await assert.rejects(client.send("Page.captureScreenshot", {}, "session", 20), error => error.code === "CDP_TIMEOUT");
+  await assert.rejects(client.send("Page.bringToFront", {}, "session", 20), error => error.code === "CDP_TIMEOUT");
+  assert.deepEqual(sent, ["Page.captureScreenshot"]);
 });
 
 test("unanswered browser commands time out and release their pending promise", { timeout: 1000 }, async () => {
@@ -47,6 +53,24 @@ test("unanswered browser commands time out and release their pending promise", {
   const client = new DevTools({ readyState: WebSocket.OPEN, send() {} });
   await assert.rejects(client.send("Page.captureScreenshot", {}, "session", 20), error => error.code === "CDP_TIMEOUT" && error.message.includes("Page.captureScreenshot"));
   assert.equal(client.pending.size, 0);
+});
+
+test("cancelling while the browser debug socket is connecting closes it immediately", { timeout: 2000 }, async () => {
+  const { DevTools } = await import("../lib/gif-export.mjs"), original = globalThis.WebSocket;
+  const abort = new AbortController(); let closed = false;
+  globalThis.WebSocket = class extends EventTarget { constructor() { super(); queueMicrotask(() => abort.abort()); } close() { closed = true; } };
+  try { await assert.rejects(DevTools.connect("ws://127.0.0.1/fixture", { signal: abort.signal }), { name: "AbortError" }); assert.equal(closed, true); }
+  finally { globalThis.WebSocket = original; }
+});
+
+test("one GIF task deadline cancels browser startup and releases its profile", { timeout: 15000 }, async t => {
+  const dir = await temporary(t), gifs = new GIFExports({ root: join(dir, "gifs") }), original = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", (callback, milliseconds, ...args) => original(callback, milliseconds === 60000 ? 100 : milliseconds, ...args));
+  try {
+    await assert.rejects(gifs.generate(animation), error => error.status === 504 && /60 秒/.test(error.message));
+    assert.equal(gifs.generating, false);
+    assert.deepEqual((await readdir(gifs.session)).filter(name => name !== ".magpie-gif-session.json"), []);
+  } finally { t.mock.restoreAll(); await gifs.close(); }
 });
 
 test("a lost screenshot response recovers with real Edge viewport pixels and allows a later export", { timeout: 45000 }, async t => {
@@ -123,6 +147,134 @@ test("GIF save snapshots source bytes before a picker can trigger retention clea
   } finally { childProcess.spawn = originalSpawn; syncBuiltinESMExports(); await rm(selected, { force: true }); await gifs.close(); }
 });
 
+for (const cleanup of ["remove", "prune", "sweep"]) test(`GIF ${cleanup} waits for an in-flight clipboard helper before deleting its source`, { timeout: 5000 }, async t => {
+  const dir = await temporary(t), gifs = new GIFExports({ root: join(dir, "gifs") }); await gifs.init();
+  const id = randomUUID(), path = join(gifs.session, `${id}.gif`), bytes = Buffer.from("GIF89a clipboard fixture");
+  const timestamp = Date.now() - 10000;
+  await writeFile(path, bytes); await utimes(path, timestamp / 1000, timestamp / 1000);
+  gifs.entries.set(id, { path, size: bytes.length, createdAt: timestamp });
+  const originalSpawn = childProcess.spawn, dialog = Promise.withResolvers(); let launched;
+  childProcess.spawn = (command, args, options) => {
+    launched = { command, args, options };
+    const child = new EventEmitter(); child.stdout = new EventEmitter(); child.stdout.setEncoding = () => child.stdout; child.kill = () => true;
+    dialog.resolve(child); return child;
+  };
+  syncBuiltinESMExports();
+  try {
+    const copying = gifs.copy(id), helper = await dialog.promise;
+    if (cleanup === "prune") for (let i = 0; i < 5; i++) {
+      const newer = randomUUID(), file = join(gifs.session, `${newer}.gif`); await writeFile(file, bytes);
+      gifs.entries.set(newer, { path: file, size: bytes.length, createdAt: Date.now() });
+    }
+    if (cleanup === "sweep") gifs.entries.get(id).createdAt = Date.now() - 25 * 3600000;
+    const cleaning = gifs[cleanup](...(cleanup === "remove" ? [id] : []));
+    await new Promise(resolve => setTimeout(resolve, 60));
+    assert.deepEqual(await readFile(path), bytes, "The file must exist while the helper reads it");
+    helper.stdout.emit("data", Buffer.from(path).toString("base64")); helper.emit("close", 0);
+    assert.deepEqual(await copying, { copied: true }); await cleaning;
+    await assert.rejects(access(path), { code: "ENOENT" });
+    assert.equal(launched.command, join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"));
+    assert.equal(launched.args.at(-1), path); assert.equal(launched.options.windowsHide, true);
+  } finally { childProcess.spawn = originalSpawn; syncBuiltinESMExports(); await gifs.close(); }
+});
+
+for (const action of ["copy", "save"]) test(`GIF ${action} keeps its operation active until the cancelled helper exits`, { timeout: 5000 }, async t => {
+  const dir = await temporary(t), gifs = new GIFExports({ root: join(dir, "gifs") });
+  await gifs.init();
+  const id = randomUUID(), path = join(gifs.session, `${id}.gif`), bytes = Buffer.from("GIF89a source fixture");
+  await writeFile(path, bytes);
+  gifs.entries.set(id, { path, size: bytes.length, createdAt: Date.now() });
+  const originalSpawn = childProcess.spawn, started = Promise.withResolvers(), disconnect = new AbortController();
+  const child = new EventEmitter();
+  child.stdout = new EventEmitter(); child.stdout.setEncoding = () => child.stdout; child.kill = () => true;
+  childProcess.spawn = (_command, _args, { signal }) => {
+    signal?.addEventListener("abort", () => child.emit("error", signal.reason), { once: true });
+    started.resolve(signal);
+    return child;
+  };
+  syncBuiltinESMExports();
+  let pending, cleanup;
+  try {
+    pending = gifs[action](id, { signal: disconnect.signal });
+    pending.catch(() => {});
+    const signal = await started.promise;
+    if (action === "copy") disconnect.abort();
+    let cleaned = false;
+    cleanup = action === "copy" ? gifs.remove(id) : gifs.close();
+    cleanup.then(() => { cleaned = true; }).catch(() => {});
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.equal(signal.aborted, true);
+    assert.equal(cleaned, false);
+    assert.deepEqual(await readFile(path), bytes);
+    child.emit("close", 1);
+    await assert.rejects(pending, { status: 409, message: /已取消/ });
+    await cleanup;
+    if (action === "copy") await assert.rejects(access(path), { code: "ENOENT" });
+  } finally {
+    disconnect.abort(); child.emit("close", 1);
+    await Promise.allSettled([pending, cleanup]);
+    childProcess.spawn = originalSpawn; syncBuiltinESMExports(); await gifs.close();
+  }
+});
+
+for (const cleanup of ["sweep", "prune"]) test("GIF generation can stop while " + cleanup + " waits for a clipboard source", { timeout: 20000 }, async t => {
+  if (process.platform !== "win32") { t.skip("Windows clipboard helper required"); return; }
+  const dir = await temporary(t), gifs = new GIFExports({ root: join(dir, "gifs") });
+  await gifs.init();
+  const cutoff = Date.now() - 25 * 3600000, recent = Date.now() - 10000;
+  const ids = Array.from({ length: cleanup === "sweep" ? 1 : 5 }, () => randomUUID());
+  const paths = [];
+  for (const [index, id] of ids.entries()) {
+    const path = join(gifs.session, id + ".gif"), timestamp = recent + index * 1000;
+    await writeFile(path, "GIF89a clipboard fixture");
+    await utimes(path, timestamp / 1000, timestamp / 1000);
+    gifs.entries.set(id, { path, createdAt: timestamp });
+    paths.push(path);
+  }
+  const child = new EventEmitter(), helper = Promise.withResolvers(), startedCleanup = Promise.withResolvers();
+  child.stdout = new EventEmitter(); child.stdout.setEncoding = () => child.stdout; child.kill = () => true;
+  const originalSpawn = childProcess.spawn, originalTimeout = globalThis.setTimeout, originalCleanup = gifs[cleanup].bind(gifs);
+  const abort = new AbortController();
+  let expire, copying, generating, watchdog;
+  childProcess.spawn = (command, args, options) => {
+    if (basename(command) !== "powershell.exe") return originalSpawn(command, args, options);
+    helper.resolve(); return child;
+  };
+  syncBuiltinESMExports();
+  t.mock.method(globalThis, "setTimeout", (callback, ms, ...args) => {
+    if (ms === 60000) expire = callback;
+    return originalTimeout(callback, ms, ...args);
+  });
+  gifs[cleanup] = (...args) => { startedCleanup.resolve(); return originalCleanup(...args); };
+  try {
+    copying = gifs.copy(ids[0]); copying.catch(helper.reject);
+    await helper.promise;
+    if (cleanup === "sweep") gifs.entries.get(ids[0]).createdAt = cutoff;
+    generating = gifs.generate(animation, { width: 180, height: 100, durationMs: 500, fps: 4, signal: abort.signal });
+    generating.catch(startedCleanup.reject);
+    await startedCleanup.promise;
+    await new Promise(resolve => originalTimeout(resolve, 100));
+    if (cleanup === "sweep") abort.abort();
+    else expire();
+    const expected = cleanup === "sweep" ? { status: 409, message: /已取消/ } : { status: 504, message: /60 秒/ };
+    await Promise.race([
+      assert.rejects(generating, expected),
+      new Promise((_, reject) => { watchdog = originalTimeout(() => reject(Error("Generation still waits for the clipboard helper")), 1200); }),
+    ]);
+    assert.equal(gifs.generating, false);
+    assert.equal((await gifs.usage()).count, ids.length);
+    assert.equal((await readdir(gifs.session)).some(name => name.startsWith("browser-")), false);
+  } finally {
+    clearTimeout(watchdog);
+    abort.abort();
+    child.stdout.emit("data", Buffer.from(paths[0]).toString("base64")); child.emit("close", 0);
+    await Promise.allSettled([copying, generating]);
+    childProcess.spawn = originalSpawn; syncBuiltinESMExports(); t.mock.restoreAll();
+    await gifs.close();
+  }
+  for (const path of paths) assert.equal(await readFile(path, "utf8"), "GIF89a clipboard fixture");
+});
+
 test("GIF export rejects invalid render limits before starting the renderer", async t => {
   const dir = await temporary(t), gifs = new GIFExports({ root: join(dir, "gifs") }); t.after(() => gifs.close());
   let sweeps = 0; gifs.sweep = async () => { sweeps++; };
@@ -137,11 +289,18 @@ function imageFrames(gif, delays = []) {
   let offset = 13;
   const packed = gif[10];
   if (packed & 0x80) offset += 3 * (2 ** ((packed & 7) + 1));
-  const frames = [];
+  const frames = []; let transparentIndex = null;
   while (offset < gif.length) {
     const marker = gif[offset++];
     if (marker === 0x3b) return frames;
-    if (marker === 0x21) { if (gif[offset] === 0xf9) delays.push(gif.readUInt16LE(offset + 3) * 10); offset += 1; while (true) { const length = gif[offset++]; if (!length) break; offset += length; } continue; }
+    if (marker === 0x21) {
+      if (gif[offset] === 0xf9) {
+        delays.push(gif.readUInt16LE(offset + 3) * 10);
+        assert.equal((gif[offset + 2] >> 2) & 7, 1, "Frames retain the previously drawn canvas");
+        transparentIndex = gif[offset + 2] & 1 ? gif[offset + 5] : null;
+      }
+      offset += 1; while (true) { const length = gif[offset++]; if (!length) break; offset += length; } continue;
+    }
     assert.equal(marker, 0x2c, "Each output frame must be a well-formed GIF image block");
     const start = offset - 1;
     offset += 9;
@@ -149,7 +308,10 @@ function imageFrames(gif, delays = []) {
     if (flags & 0x80) offset += 3 * (2 ** ((flags & 7) + 1));
     offset += 1;
     while (true) { const length = gif[offset++]; if (!length) break; offset += length; }
-    frames.push(gif.subarray(start, offset));
+    const frame = gif.subarray(start, offset);
+    frame.transparentIndex = transparentIndex;
+    frame.previous = frames.at(-1); transparentIndex = null;
+    frames.push(frame);
   }
   throw new Error("Missing GIF trailer");
 }
@@ -177,7 +339,77 @@ function framePixels(frame) {
   return pixels;
 }
 
-const pixelColor = (gif, frame, pixel) => [...gif.subarray(13 + framePixels(frame)[pixel] * 3, 16 + framePixels(frame)[pixel] * 3)];
+function pixelColor(gif, frame, pixel) {
+  frame.decodedPixels ||= framePixels(frame);
+  const index = frame.decodedPixels[pixel];
+  if (index === frame.transparentIndex) { assert.ok(frame.previous, "The first frame is opaque"); return pixelColor(gif, frame.previous, pixel); }
+  return [...gif.subarray(13 + index * 3, 16 + index * 3)];
+}
+
+test("SVG noise filters capture every frame while a static textured background stays within the GIF budget", { timeout: 60000 }, async t => {
+  if (process.platform !== "win32") { t.skip("Windows Edge required"); return; }
+  const dir = await temporary(t), gifs = new GIFExports({ root: join(dir, "gifs") }); t.after(() => gifs.close());
+  const html = `<body style="margin:0"><svg width="960" height="600" viewBox="0 0 960 600">
+    <defs><filter id="grain" x="0%" y="0%" width="100%" height="100%" color-interpolation-filters="sRGB"><feTurbulence type="fractalNoise" baseFrequency=".68" numOctaves="3" seed="17" stitchTiles="stitch"/><feColorMatrix type="saturate" values="0"/></filter></defs>
+    <rect width="960" height="600" fill="white"/><rect width="960" height="600" filter="url(#grain)" opacity=".13"/>
+    <rect id="dot" x="0" y="20" width="20" height="20" fill="red"/>
+    </svg><script>let start;function draw(t){start??=t;document.getElementById('dot').setAttribute('x',(t-start)/10);requestAnimationFrame(draw)}requestAnimationFrame(draw)</script>`;
+  const result = await gifs.generate(html), gif = await gifs.read(result.id), frames = imageFrames(gif);
+  assert.equal(frames.length, 100); assert.ok(gif.length < 1024 * 1024, `The static background is reused across frames (${gif.length} bytes)`);
+  const firstDot = pixelColor(gif, frames[0], 25 * 960 + 5), lastDot = pixelColor(gif, frames.at(-1), 25 * 960 + 401);
+  for (const color of [firstDot, lastDot]) assert.ok(color[0] > 200 && color[1] < 60 && color[2] < 60, `Moving red artwork is retained (${color})`);
+  const revealed = pixelColor(gif, frames.at(-1), 25 * 960 + 5);
+  assert.ok(revealed[1] > 180 && revealed[2] > 180, `The old dot is erased when it moves (${revealed})`);
+  const background = pixelColor(gif, frames[0], 500 * 960 + 500);
+  assert.deepEqual(pixelColor(gif, frames.at(-1), 500 * 960 + 500), background);
+});
+
+test("page timers, dates and SVG SMIL follow presentation time while the compositor remains live", { timeout: 30000 }, async t => {
+  if (process.platform !== "win32") { t.skip("Windows Edge required"); return; }
+  const dir = await temporary(t), gifs = new GIFExports({ root: join(dir, "gifs") }); t.after(() => gifs.close());
+  const html = `<body style="margin:0;background:black"><canvas width="120" height="100"></canvas><svg width="60" height="100" style="position:absolute;left:120px;top:0"><rect width="60" height="100" fill="black"><animate attributeName="fill" from="#000" to="#00f" dur="1s" fill="freeze"/></rect></svg><script>
+    const c=document.querySelector('canvas').getContext('2d'), epoch=Date.now(), origin=performance.now();let ticks=0;
+    const cancelled=setTimeout(()=>{throw Error('cancelled timer ran')},10);clearInterval(cancelled);
+    const interval=setInterval(()=>{ticks++;if(ticks===6)clearTimeout(interval)},40);
+    setTimeout(()=>Promise.resolve().then(()=>setTimeout(()=>{c.fillStyle='rgb(0,255,0)';c.fillRect(40,0,40,100)},40)),80);
+    function draw(t){c.fillStyle='rgb('+Math.round((Date.now()-epoch)/2)+',0,0)';c.fillRect(0,0,40,100);
+      c.fillStyle='rgb(0,0,'+(ticks*20)+')';c.fillRect(80,0,40,100);
+      if(Math.abs((new Date().getTime()-epoch)-(performance.now()-origin))>1)throw Error('inconsistent clock');requestAnimationFrame(draw)}requestAnimationFrame(draw);
+    </script>`;
+  const result = await gifs.generate(html, { width: 180, height: 100, durationMs: 500, fps: 25 }), gif = await gifs.read(result.id), frames = imageFrames(gif);
+  const reds = frames.map(frame => pixelColor(gif, frame, 0)[0]);
+  assert.deepEqual(reds, [0,20,40,60,80,100,120,140,160,180,200,220,240]);
+  assert.ok(pixelColor(gif, frames[2], 50)[1] < 30); assert.ok(pixelColor(gif, frames[3], 50)[1] > 220);
+  assert.ok(Math.abs(pixelColor(gif, frames.at(-1), 90)[2] - 120) < 15);
+  assert.ok(pixelColor(gif, frames[0], 140)[2] < 20); assert.ok(Math.abs(pixelColor(gif, frames.at(-1), 140)[2] - 122) < 20);
+});
+
+test("a page callback error is reported without stopping the remaining GIF callbacks", { timeout: 30000 }, async t => {
+  if (process.platform !== "win32") { t.skip("Windows Edge required"); return; }
+  const dir = await temporary(t), gifs = new GIFExports({ root: join(dir, "gifs") }); t.after(() => gifs.close());
+  const html = `<body style="margin:0"><canvas width="180" height="100"></canvas><script>
+    const ctx = document.querySelector("canvas").getContext("2d");
+    const paint = (color, x) => { ctx.fillStyle = color; ctx.fillRect(x, 0, 45, 100); };
+    paint("black", 0); paint("black", 45); paint("black", 90); paint("black", 135);
+    window.addEventListener("error", event => {
+      paint(event.message.includes("timer fixture") ? "red" : "blue", event.message.includes("timer fixture") ? 0 : 45);
+    });
+    let cancelled;
+    requestAnimationFrame(() => { cancelAnimationFrame(cancelled); throw new Error("frame fixture"); });
+    cancelled = requestAnimationFrame(() => paint("white", 135));
+    setTimeout(() => { throw new Error("timer fixture"); }, 20);
+    setTimeout(() => paint("lime", 90), 20);
+    </script>`;
+  const result = await gifs.generate(html, { width: 180, height: 100, durationMs: 500, fps: 25 });
+  const gif = await gifs.read(result.id), frames = imageFrames(gif);
+  assert.equal(frames.length, 13);
+  const last = frames.at(-1);
+  for (const [x, channel] of [[20, 0], [65, 2], [110, 1]]) {
+    const rgb = pixelColor(gif, last, x);
+    assert.ok(rgb[channel] > 220 && rgb.every((value, index) => index === channel || value < 30), `${x}: ${rgb}`);
+  }
+  assert.ok(pixelColor(gif, last, 155).every(value => value < 30), "Cancellation takes effect within the same animation frame");
+});
 
 test("Canvas frames use presentation timestamps without alternating short and long motion steps", { timeout: 30000 }, async t => {
   if (process.platform !== "win32") { t.skip("Windows Edge required"); return; }

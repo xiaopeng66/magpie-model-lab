@@ -4,7 +4,13 @@ globalThis.createFavoritesUI = function ({ $, node, text, button, iconButton, ap
   const labels = { candy: "糖果", pelican: "动画" }, candyCards = new Map(), animationRows = new Map(), pendingActions = new WeakSet(), pendingPlans = new Set();
   let state = { favorites: [], plans: [], enabled: true, concurrency: 3 }, supported = false, kind = initialKind === "pelican" ? "pelican" : "candy", page = 0, opener = null, drawerVersion = 0, refreshTask = null, refreshAgain = false;
   let fieldNumber = 0, disposeDrawer = null, feedbackTimer;
+  let batchExportQueue = Promise.resolve();
   const post = (path, body) => api(path, { method: "POST", body: JSON.stringify(body) });
+  function queueBatchExport(operation) {
+    const result = batchExportQueue.then(operation);
+    batchExportQueue = result.catch(() => {});
+    return result;
+  }
   const status = (message, panel = false, tone = "error") => {
     const target = $(panel ? "drawer-status" : "favorite-status");
     if (!panel) {
@@ -308,8 +314,12 @@ globalThis.createFavoritesUI = function ({ $, node, text, button, iconButton, ap
     const source = node("textarea", "source-view export-source");
     source.readOnly = true; source.spellcheck = false; source.setAttribute("aria-label", "批次 JSON 内容");
     const retry = button("重试读取", () => read(true)); retry.hidden = true;
+    let readVersion = 0;
+    const sharing = check("分享时隐藏账号与本机路径", false, () => read());
     content.append(node("h3", "detail-name", `${group.date} · ${type}${group.source === "automatic" ? "每日批次" : "批次"}`),
-      node("p", "help", `${group.modelIds.length} 个模型 · ${group.runs.length} 份结果`), source, retry);
+      node("p", "help", `${group.modelIds.length} 个模型 · ${group.runs.length} 份结果`), sharing.row,
+      node("p", "help", "分享导出仍包含提示词、模型回复和错误内容，发送前请检查正文中的私人信息。"), source, retry);
+    const options = () => sharing.control.checked ? { shareMode: true } : {};
     const copy = action("复制 JSON", async copyVersion => {
       try {
         await navigator.clipboard.writeText(source.value);
@@ -321,26 +331,34 @@ globalThis.createFavoritesUI = function ({ $, node, text, button, iconButton, ap
     }, "primary");
     const download = action("下载 JSON", async saveVersion => {
       status("请选择 JSON 保存位置…", true, "note");
-      const result = group.source === "automatic" ? await post("api/batches/save", { runIds: group.runs.map(run => run.id) })
-        : await post(`api/batches/${encodeURIComponent(group.id)}/save`, {});
+      const saveOptions = options();
+      const result = await queueBatchExport(() => group.source === "automatic"
+        ? post("api/batches/save", { runIds: group.runs.map(run => run.id), ...saveOptions })
+        : post(`api/batches/${encodeURIComponent(group.id)}/save`, saveOptions));
       if (saveVersion === drawerVersion) status(result.cancelled ? "已取消保存" : `已保存 JSON · ${result.path}`, true, result.cancelled ? "note" : "success");
-    });
+    }, "quiet", true, true);
     copy.disabled = download.disabled = true;
     $("drawer-tools").append(copy);
     $("drawer-footer").append(button("关闭 JSON", closeDrawer), download);
-    async function read(fromRetry = false) {
+    function read(fromRetry = false) {
+      const requestVersion = ++readVersion, exportOptions = options();
+      copy.disabled = download.disabled = true;
       retry.hidden = source.hidden = true;
       if (fromRetry) $("drawer-title").focus({ preventScroll: true });
       status("正在准备导出…", true, "note");
-      try {
-        const body = group.source === "automatic" ? await post("api/batches/export", { runIds: group.runs.map(run => run.id) })
-          : await api(`api/batches/${encodeURIComponent(group.id)}/export`);
-        if (version !== drawerVersion) return;
-        source.value = JSON.stringify(body, null, 2); source.hidden = false; copy.disabled = download.disabled = false; status("", true);
-      } catch (error) {
-        if (version !== drawerVersion) return;
-        retry.hidden = false; status(error.message, true);
-      }
+      const current = () => version === drawerVersion && requestVersion === readVersion;
+      return queueBatchExport(async () => {
+        if (!current()) return;
+        try {
+          const body = group.source === "automatic" ? await post("api/batches/export", { runIds: group.runs.map(run => run.id), ...exportOptions })
+            : await api(`api/batches/${encodeURIComponent(group.id)}/export${exportOptions.shareMode ? "?shareMode=true" : ""}`);
+          if (!current()) return;
+          source.value = JSON.stringify(body, null, 2); source.hidden = false; copy.disabled = download.disabled = false; status("", true);
+        } catch (error) {
+          if (!current()) return;
+          retry.hidden = false; status(error.message, true);
+        }
+      });
     }
     return read();
   }

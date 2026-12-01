@@ -41,7 +41,7 @@ export function createChangelog({ $, document, openDrawer, closeDrawer }) {
     summary.append(heading, icon);
     const body = node('div', 'changelog-body');
     for (const section of release.sections) {
-      if (section.heading === '更新内容' || section.heading === '体验优化') body.append(sectionView(section));
+      if (['更新', '优化', '修复', '更新内容', '体验优化'].includes(section.heading)) body.append(sectionView(section));
     }
     if (release.url) body.append(link('GitHub 发行说明', release.url));
     details.append(summary, body);

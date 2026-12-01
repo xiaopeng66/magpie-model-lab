@@ -148,7 +148,7 @@ test("history export opens the shared reader and clipboard denial selects its JS
   assert.equal(ui.elements.get("history-scroll").scrollTop, 46);
 });
 
-test("a late export cannot overwrite the more recently requested batch", async t => {
+test("a late export is discarded while the more recently requested batch waits its turn", async t => {
   const replies = new Map();
   const ui = await uiHarness({ bootstrap: boot([animation, fingerprint]), detail: details, search: "?view=history",
     exportBatch: batchId => new Promise(resolve => replies.set(batchId, () => resolve({ batchId, runs: [details(batchId)] }))) });
@@ -156,8 +156,13 @@ test("a late export cannot overwrite the more recently requested batch", async t
   await waitFor(() => exportControl(ui, animationId));
   const first = exportControl(ui, animationId).fire("click"); await waitFor(() => replies.has(animationId));
   await ui.elements.get("drawer-close").fire("click");
-  const second = exportControl(ui, fingerprintId).fire("click"); await waitFor(() => replies.has(fingerprintId));
-  replies.get(fingerprintId)(); await second; replies.get(animationId)(); await first;
+  const second = exportControl(ui, fingerprintId).fire("click");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(replies.has(fingerprintId), false);
+  replies.get(animationId)(); await first;
+  await waitFor(() => replies.has(fingerprintId));
+  assert.equal(exportSource(ui).hidden, true);
+  replies.get(fingerprintId)(); await second;
   assert.equal(JSON.parse(exportSource(ui).value).batchId, fingerprintId);
 });
 

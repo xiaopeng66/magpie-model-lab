@@ -36,7 +36,7 @@
   </svg>
   <main class="app">
     <header class="app-header">
-      <div class="brand"><span class="brand-mark"><img src="icon.png" width="32" height="32" alt=""></span><h1>模型实验室</h1><span id="connection" class="connection" role="status" aria-label="正在连接" title="正在连接"></span><button id="release-notes" class="header-changelog" type="button" aria-haspopup="dialog" aria-label="查看 1.0.9 更新日志" title="更新日志"><span id="header-version">v1.0.9</span><span>更新日志</span></button></div>
+      <div class="brand"><span class="brand-mark"><img src="icon.png" width="32" height="32" alt=""></span><h1>模型实验室</h1><span id="connection" class="connection" role="status" aria-label="正在连接" title="正在连接"></span><button id="release-notes" class="header-changelog" type="button" aria-haspopup="dialog" aria-label="查看 1.1.0 更新日志" title="更新日志"><span id="header-version">v1.1.0</span><span>更新日志</span></button></div>
       <div class="header-actions app-actions">
         <div class="header-run-slot"><button id="generate" class="primary" type="button"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span id="generate-label">开始生成</span></button></div>
         <button id="local-settings" class="header-settings" type="button" aria-haspopup="dialog" hidden><svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg><span>本地设置</span></button>
@@ -106,7 +106,8 @@
               <p id="preset-help" class="help">保存超时、输出上限和并行数，下次一键载入。</p>
               <button id="manage-presets" type="button" aria-haspopup="dialog" hidden>添加 / 编辑方案</button>
             </div>
-            <p class="advanced-meta">Model Lab <span id="version">1.0.9</span></p></div>
+            <details id="plugin-location" class="settings-details" hidden><summary>插件加载路径</summary><p id="plugin-dir" class="path"></p></details>
+            <p class="advanced-meta">Model Lab <span id="version">1.1.0</span></p></div>
           </details>
           <p id="experiment-estimate" class="help phase-estimate" role="status" hidden></p>
           </section>

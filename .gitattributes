@@ -1,0 +1,2 @@
+vendor/gifenc/CopyGif.ps1 -text
+vendor/json-save/SaveJson.exe binary

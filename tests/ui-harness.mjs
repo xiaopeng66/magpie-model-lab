@@ -117,13 +117,16 @@ export async function uiHarness({ bootstrap, detail, create, cleanup, open, open
     if (path === "api/storage/open" && options.method === "POST") return Response.json(await openStorage(options));
     if (path === "api/fingerprint/bank" || path === "api/fingerprint/bank/refresh") return Response.json(await bank(path, options));
     if (/^api\/runs\/[^/]+\/gif$/.test(path) && options.method === "POST") return Response.json(await gifExport(path, options));
-    if (/^api\/gifs\/[^/]+\/file$/.test(path)) return new Response(await gifFile(path.split("/")[2]), { headers: { "content-type": "image/gif" } });
+    if (/^api\/gifs\/[^/]+\/file$/.test(path)) {
+      const file = await gifFile(path.split("/")[2]);
+      return file instanceof Response ? file : new Response(file, { headers: { "content-type": "image/gif" } });
+    }
     if (/^api\/gifs\/[^/]+\/copy$/.test(path)) return Response.json(await copyGif(path, JSON.parse(options.body)));
     if (/^api\/gifs\/[^/]+\/save$/.test(path)) return Response.json(await saveGif(path));
     if (/^api\/gifs\/[a-f0-9-]+\/delete$/.test(path) && options.method === "POST") return Response.json(await removeGif(path));
     if (path === "api/fingerprint/accounts" || path.startsWith('api/accounts')) return Response.json({ accounts: await accounts() });
     if (path.startsWith("api/favorites") || path.startsWith("api/schedules")) return Response.json(await (favorites ? favorites(path, options.body ? JSON.parse(options.body) : undefined) : bootstrap.favorites));
-    if (/^api\/batches\/[^/]+\/export$/.test(path)) return Response.json(await exportBatch(path.split("/")[2]));
+    if (/^api\/batches\/[^/]+\/export(?:\?|$)/.test(path)) return Response.json(await exportBatch(path.split("/")[2], { shareMode: new URL(path, "http://fixture/").searchParams.get("shareMode") === "true" }));
     if (path === 'api/batches/export' && options.method === 'POST') return Response.json(await exportBatch(JSON.parse(options.body)));
     if ((/^api\/batches\/[^/]+\/save$/.test(path) || path === 'api/batches/save') && options.method === 'POST') return Response.json(await saveBatch(path, JSON.parse(options.body)));
     if (/^api\/runs\/[^/]+\/open$/.test(path) && options.method === "POST") return Response.json(await open(path.split("/")[2]));

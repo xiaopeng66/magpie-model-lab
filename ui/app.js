@@ -1089,10 +1089,10 @@ import { createChangelog } from './changelog.mjs';
       const gif = detail.gif;
       if (!gif) return;
       gif.closed = true; gif.controller?.abort();
-      if (gif.prepared) { gifDrafts.set(detail.id, gif); return; }
+      if (gif.pendingId) { const pending = gif.pendingId; gif.pendingId = ""; api(`api/gifs/${pending}/delete`, { method: "POST", body: "{}" }).catch(() => {}); }
+      if (gif.keepForClipboard) return;
       if (gif.objectUrl) { URL.revokeObjectURL(gif.objectUrl); gif.objectUrl = ""; }
-      if (gif.id && !gif.prepared && !gif.busy) { const old = gif.id; gif.id = ""; api(`api/gifs/${old}/delete`, { method: "POST", body: "{}" }).catch(() => {}); }
-      if (gif.pendingId && !gif.prepared) { const pending = gif.pendingId; gif.pendingId = ""; api(`api/gifs/${pending}/delete`, { method: "POST", body: "{}" }).catch(() => {}); }
+      if (gif.id && !gif.busy) { const old = gif.id; gif.id = ""; api(`api/gifs/${old}/delete`, { method: "POST", body: "{}" }).catch(() => {}); }
     };
     const content = favoritesUI.openDrawer({ pelican: "动画详情", fingerprint: "指纹详情", candy: "糖果结果" }[kind], origin, "reading", () => {
       if (detail.preview) previewObserver?.unobserve(detail.preview.zone);
@@ -1200,7 +1200,7 @@ import { createChangelog } from './changelog.mjs';
     if (detail) stale.add(detail.gif);
     for (const gif of stale) {
       if (gif.objectUrl) URL.revokeObjectURL(gif.objectUrl);
-      gif.objectUrl = ""; gif.id = ""; gif.prepared = false; gif.copyFeedback = null;
+      gif.objectUrl = ""; gif.id = ""; gif.keepForClipboard = false; gif.copyFeedback = null;
     }
     if (detail) {
       detail.gifImage.removeAttribute("src"); detail.gifImage.hidden = true; detail.gifPanel.hidden = false;
@@ -1209,12 +1209,12 @@ import { createChangelog } from './changelog.mjs';
   }
 
   function wireGIF(detail) {
-    const gif = detail.gif = gifDrafts.get(detail.id) || { id: "", objectUrl: "", busy: false, prepared: false, closed: false, copyFeedback: null };
+    const gif = detail.gif = gifDrafts.get(detail.id) || { id: "", objectUrl: "", busy: false, keepForClipboard: false, closed: false, copyFeedback: null };
     gif.closed = false;
     detail.gifImage = node("img", "gif-preview"); detail.gifImage.alt = "动画 GIF 预览"; detail.gifImage.hidden = !gif.objectUrl;
     if (gif.objectUrl) detail.gifImage.src = gif.objectUrl;
     detail.gifState = node("p", "help gif-state"); detail.gifState.setAttribute("role", "status");
-    if (gif.prepared) text(detail.gifState, gif.copyFeedback?.tone === "error" ? "上次复制未成功；临时 GIF 仍可重试，或在使用完毕后清理。" : "此 GIF 已复制到剪贴板。临时目录最多保留 5 个 GIF，新生成时会删除最旧的；文件也会在 24 小时后过期。使用完毕后可清理临时 GIF。");
+    if (gif.keepForClipboard) text(detail.gifState, gif.copyFeedback?.tone === "error" ? "上次复制未成功；临时 GIF 仍可重试，或在使用完毕后清理。" : "此 GIF 已复制到剪贴板。临时目录最多保留 5 个 GIF，新生成时会删除最旧的；文件也会在 24 小时后过期。使用完毕后可清理临时 GIF。");
     detail.gifPanel = node("section", "gif-panel"); detail.gifPanel.hidden = !gif.id;
     detail.gifPanel.append(detail.gifImage, detail.gifState);
     detail.gifActions = node("div", "gif-actions"); detail.gifPanel.append(detail.gifActions);
@@ -1241,27 +1241,28 @@ import { createChangelog } from './changelog.mjs';
     detail.gifButtonUpdate = () => {
       const run = runs.get(detail.id), canGenerate = run?.status === "completed" && run.loaded && !run.loadError && Boolean(run.html);
       detail.gifButton.hidden = !canGenerate;
-      detail.gifButton.disabled = gif.busy || gif.prepared || !canGenerate;
+      detail.gifButton.disabled = gif.busy || !canGenerate;
       detail.gifButton.setAttribute("aria-busy", String(gif.busy));
       text(detail.gifButton, gif.busy ? gif.controller ? "正在生成 GIF…" : "正在处理 GIF…" : gif.id ? "重新生成 GIF" : "生成 GIF");
+      detail.gifCopyFeedback.hidden = !gif.copyFeedback;
       for (const control of [detail.gifSave, detail.gifCopy, detail.gifRemove]) control.disabled = gif.busy || !gif.id;
     };
     $("drawer-tools").append(detail.gifButton);
     const expireUnshared = () => {
-      if (gif.closed && gif.id && !gif.prepared) { const old = gif.id; gif.id = ""; api(`api/gifs/${old}/delete`, { method: "POST", body: "{}" }).catch(() => {}); }
+      if (gif.closed && gif.id && !gif.keepForClipboard) { const old = gif.id; gif.id = ""; api(`api/gifs/${old}/delete`, { method: "POST", body: "{}" }).catch(() => {}); }
     };
     const act = async action => {
       if (!gif.id || gif.busy) return;
       gif.busy = true;
-      // A lost response can follow a successful clipboard write, so keep this file until explicit cleanup.
-      if (action === "copy") { clearCopyFeedback(); gif.prepared = true; gifDrafts.set(detail.id, gif); }
+      // A lost response can follow a successful clipboard write, so retain the temporary file for pasting.
+      if (action === "copy") { clearCopyFeedback(); gif.keepForClipboard = true; gifDrafts.set(detail.id, gif); }
       detail.gifButtonUpdate();
       try {
         if (action === "remove") {
           await api(`api/gifs/${gif.id}/delete`, { method: "POST", body: "{}" });
           if (gif.objectUrl) URL.revokeObjectURL(gif.objectUrl);
           gifDrafts.delete(detail.id);
-          gif.objectUrl = ""; gif.id = ""; gif.prepared = false; gif.copyFeedback = null; detail.gifImage.removeAttribute("src"); detail.gifImage.hidden = true; detail.gifPanel.hidden = true; text(detail.gifState, "临时 GIF 已删除；已另存的文件保留。");
+          gif.objectUrl = ""; gif.id = ""; gif.keepForClipboard = false; gif.copyFeedback = null; detail.gifImage.removeAttribute("src"); detail.gifImage.hidden = true; detail.gifPanel.hidden = true; text(detail.gifState, "临时 GIF 已删除；已另存的文件保留。");
         } else if (action === "copy") {
           await api(`api/gifs/${gif.id}/copy`, { method: "POST", body: "{}" });
           showCopyFeedback("success", "复制成功");
@@ -1279,36 +1280,42 @@ import { createChangelog } from './changelog.mjs';
     };
     const generate = async () => {
       const run = runs.get(detail.id);
-      if (gif.busy || gif.prepared || run?.status !== "completed" || !run.loaded || run.loadError || !run.html) return;
-      const previous = gif.id;
-      let expired = false;
+      if (gif.busy || run?.status !== "completed" || !run.loaded || run.loadError || !run.html) return;
       gif.busy = true; gif.closed = false; gif.controller = new AbortController(); detail.gifPanel.hidden = false;
-      clearCopyFeedback();
-      text(detail.gifState, "正在本机隔离浏览器中逐帧渲染高清 GIF，生成可能需要十几秒…"); detail.gifButtonUpdate();
+      text(detail.gifState, "正在本机隔离浏览器中逐帧渲染高清 GIF，最多等待 60 秒…"); detail.gifButtonUpdate();
       try {
         const created = await api(`api/runs/${detail.id}/gif`, { method: "POST", body: "{}", signal: gif.controller.signal });
         gif.pendingId = created.id;
         for (const removed of created.removed || []) forgetGIF(removed, "此临时 GIF 因保留最新 5 个文件而已清理，请重新生成。");
-        if (gif.closed || resultDetail !== detail) { gif.pendingId = ""; await api(`api/gifs/${created.id}/delete`, { method: "POST", body: "{}" }).catch(() => {}); return; }
+        if (gif.closed || resultDetail !== detail) return;
         const response = await request(`api/gifs/${created.id}/file`, { headers: { "content-type": "application/json" }, signal: gif.controller.signal });
         if (!response.ok) {
-          if (response.status === 404) { expired = true; forgetGIF(created.id, "临时 GIF 已过期或因保留数量限制被清理，请重新生成。"); }
-          throw new Error("GIF 预览读取失败，请重新生成。");
+          throw new Error(response.status === 404 ? "此次生成的临时 GIF 已过期或被清理" : "此次生成的 GIF 预览读取失败");
         }
         const objectUrl = URL.createObjectURL(await response.blob());
-        if (gif.closed || resultDetail !== detail) { URL.revokeObjectURL(objectUrl); gif.pendingId = ""; await api(`api/gifs/${created.id}/delete`, { method: "POST", body: "{}" }).catch(() => {}); return; }
+        if (gif.closed || resultDetail !== detail) { URL.revokeObjectURL(objectUrl); return; }
         gif.pendingId = "";
+        const previous = gif.keepForClipboard ? "" : gif.id;
         if (gif.objectUrl) URL.revokeObjectURL(gif.objectUrl);
-        gif.id = created.id; gif.objectUrl = objectUrl;
+        gifDrafts.delete(detail.id);
+        gif.id = created.id; gif.objectUrl = objectUrl; gif.keepForClipboard = false;
+        clearCopyFeedback();
         detail.gifImage.src = objectUrl; detail.gifImage.hidden = false; detail.gifImage.alt = `GIF 预览；文件 ${created.name}`;
         const dimensions = created.width && created.height ? ` · ${created.width}×${created.height}` : "";
         text(detail.gifState, `已生成 ${Math.ceil(created.size / 1024)} KiB${dimensions} · ${(created.durationMs || 4000) / 1000} 秒 · ${created.fps || 25} 帧/秒。临时目录最多保留 5 个 GIF，新生成时会删除最旧的；文件也会在 24 小时后过期。复制后可粘贴到支持文件的应用中。`);
         if (previous) await api(`api/gifs/${previous}/delete`, { method: "POST", body: "{}" }).catch(() => {});
       } catch (err) {
-        if (gif.pendingId) { const pending = gif.pendingId; gif.pendingId = ""; api(`api/gifs/${pending}/delete`, { method: "POST", body: "{}" }).catch(() => {}); }
-        if (resultDetail === detail && !gif.closed && !expired) text(detail.gifState, `${err.name === "AbortError" ? "GIF 生成已取消" : err.message}；可重试。`);
+        if (resultDetail === detail && !gif.closed) {
+          const message = err.name === "AbortError" ? "GIF 生成已取消" : err.message;
+          const next = gif.id ? "上次生成的 GIF 仍保留，可继续使用或重试生成。" : "当前无可用的 GIF，可重试生成。";
+          text(detail.gifState, `${message}。${next}`);
+        }
       }
-      finally { gif.busy = false; gif.controller = null; expireUnshared(); if (resultDetail === detail) detail.gifButtonUpdate(); }
+      finally {
+        if (gif.pendingId) { const pending = gif.pendingId; gif.pendingId = ""; api(`api/gifs/${pending}/delete`, { method: "POST", body: "{}" }).catch(() => {}); }
+        gif.busy = false; gif.controller = null; expireUnshared();
+        if (resultDetail?.gif === gif) resultDetail.gifButtonUpdate();
+      }
     };
   }
 
@@ -1500,6 +1507,10 @@ import { createChangelog } from './changelog.mjs';
         if (eventName === "annotation") applyAnnotation(value);
         if (eventName === "settings_changed" && settingsUI.snapshot().capabilities.memory) settingsUI.invalidate();
         if (eventName === "schedule-error") notice(value.error);
+        if (eventName === "gif-progress" && resultDetail?.id === value.runId && resultDetail.gif.busy && resultDetail.gif.controller) {
+          const stages = { prepare: "正在检查临时 GIF", "browser-start": "正在启动渲染浏览器", "browser-connect": "正在连接渲染浏览器", "page-load": "正在加载动画", "first-paint": "正在准备首帧", capture: `正在渲染 GIF 帧 ${value.frame}/${value.frames}`, palette: "正在计算 GIF 调色板", encode: "正在编码 GIF", retention: "正在存放临时 GIF", complete: "GIF 已生成，正在加载预览" };
+          if (stages[value.stage]) text(resultDetail.gifState, `${value.attempt > 1 ? "正在重新尝试 · " : ""}${stages[value.stage]}…`);
+        }
         if (eventName === 'queue-error') notice(value.error);
         if (eventName === "delta") {
           const run = runs.get(value.id);
@@ -1867,6 +1878,7 @@ import { createChangelog } from './changelog.mjs';
     cleanupPaused = boot.cleanupPaused === true; annotationsAvailable = boot.annotationsAvailable === true; annotationsError = boot.annotationsError || ""; applyAnnotationProjection(boot.annotations);
     defaults = boot.defaultPrompt; if (!boot.settingsCapabilities?.memory) $("prompt").value = defaults;
     settingsUI.load(boot.settings, boot.settingsCapabilities, boot.settingsError || ""); $("data-dir").textContent = boot.dataDir; $("version").textContent = boot.version; changelog.setVersion(boot.version);
+    text($("plugin-dir"), boot.pluginDir || ""); $("plugin-location").hidden = !boot.pluginDir;
     promptSummary();
     retentionNote(boot.retentionDays);
     if (cleanupPaused) historyNotice(boot.settingsError || boot.annotationsError || "本地配置恢复失败，清理已暂停", true);
@@ -1885,7 +1897,8 @@ import { createChangelog } from './changelog.mjs';
     if (!batchCleanup) historyNotice("单批删除需要重新开启插件；当前仍可查看历史和使用批量清理。");
     historyTimeZone = boot.historyTimeZone;
     updateModels(boot.models); nextCatalogRefresh = Date.now() + catalogInterval; for (const run of boot.runs) { runs.set(run.id, run); runtimeClock.observe(run); } renderHistory(); favoritesUI.init(boot);
-    const startupErrors = [boot.error, boot.favoritesError ? `${boot.favoritesError}。自动测试已停用，原配置已保留；历史和手动测试仍可使用。恢复配置后请重新开启插件。` : ""].filter(Boolean);
+    const startupErrors = [boot.error, boot.favoritesError ? `${boot.favoritesError}。自动测试已停用，原配置已保留；历史和手动测试仍可使用。恢复配置后请重新开启插件。` : "",
+      boot.recovery?.repairWarnings ? `${boot.recovery.repairWarnings} 份历史的启动恢复未能写入磁盘，已有输出仍可读取。请检查保存目录权限与剩余空间后重新开启插件。` : ""].filter(Boolean);
     if (startupErrors.length) notice(startupErrors.join("；"));
     for (const [name, kind, param] of [["current", "pelican", "run"], ["fingerprint", "fingerprint", "fingerprint"], ["candy", "candy", "candy"]]) {
       const pinned = runs.get(query.get(param)), matches = run => run.source !== "automatic" && (run.kind || "pelican") === kind;

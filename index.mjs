@@ -37,7 +37,8 @@ export default {
       }
       const pending = new Promise((resolve, reject) => {
         let buffer = "";
-        const timeout = setTimeout(() => { child.stdin.end(); reject(new Error("模型实验室后台启动未确认")); }, 20000);
+        // Cover the service's 30-second port handoff plus local history recovery.
+        const timeout = setTimeout(() => { child.stdin.end(); reject(new Error("模型实验室后台启动未确认")); }, 45000);
         child.once("error", error => { clearTimeout(timeout); reject(error); });
         child.once("exit", code => { clearTimeout(timeout); reject(new Error(`模型实验室后台已退出（${code}）`)); });
         child.stdout.on("data", bytes => {

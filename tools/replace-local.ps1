@@ -209,7 +209,20 @@ function Write-LabUpdateJournal([string]$Path, $Journal) {
   try {
     $stream = [IO.File]::Open($temp, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
     try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
-    if (Test-Path -LiteralPath $Path) { [IO.File]::Replace($temp, $Path, [NullString]::Value) } else { [IO.File]::Move($temp, $Path) }
+    $replacing = Test-Path -LiteralPath $Path
+    for ($attempt = 0; ; $attempt++) {
+      try {
+        if ($replacing) { [IO.File]::Replace($temp, $Path, [NullString]::Value) } else { [IO.File]::Move($temp, $Path) }
+        break
+      } catch {
+        $code = $_.Exception.GetBaseException().HResult -band 0xffff
+        # Windows reports these errors before changing either name.
+        if ($attempt -ge 5 -or $code -notin @(32, 33, 1175)) { throw }
+        Start-Sleep -Milliseconds (50 * ($attempt + 1))
+        Assert-LabPlainPath $temp | Out-Null
+        Assert-LabPlainPath $Path -AllowMissing:(-not $replacing) | Out-Null
+      }
+    }
   } finally { if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force } }
 }
 function ConvertTo-LabInventory($Value) {
@@ -286,7 +299,7 @@ function Invoke-LabLocalReplacementCore {
   param([Parameter(Mandatory=$true)][string]$Archive, [Parameter(Mandatory=$true)][string]$SourceRoot,
     [Parameter(Mandatory=$true)]$Manifest, [Parameter(Mandatory=$true)][string[]]$Targets,
     [Parameter(Mandatory=$true)][string]$MagpieExe, [Parameter(Mandatory=$true)][string]$PluginSpec, [ValidateRange(0,65535)][int]$Port = 3489,
-    [string[]]$RemovedFiles = @(), [switch]$KeepDisabledOnRollback, [string]$JournalPath, $UpdatePaths)
+    [string[]]$RemovedFiles = @(), [switch]$KeepDisabledOnRollback, [switch]$PreserveBackups, [string]$JournalPath, $UpdatePaths)
   $ErrorActionPreference = 'Stop'
   $expected = Confirm-LabArchive $Archive $SourceRoot $Manifest
   $obsolete = @{}
@@ -338,7 +351,7 @@ function Invoke-LabLocalReplacementCore {
     $activationAttempted = $true; Invoke-LabPluginCommand $MagpieExe $PluginSpec 'on'; $installed = $true
     $journal.phase = 'committed'; Write-LabUpdateJournal $JournalPath $journal
     $backupCleanupWarnings = @()
-    foreach ($entry in $entries) {
+    foreach ($entry in $(if ($PreserveBackups) { @() } else { $entries })) {
       $currentBackups = @($entries | Where-Object { [string]::Equals($_.parent, $entry.parent, [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { $_.backup })
       try { Remove-LabOldBackups $entry $currentBackups } catch { $backupCleanupWarnings += $_.Exception.Message }
     }
@@ -383,7 +396,7 @@ function Invoke-LabLocalReplacement {
   param([Parameter(Mandatory=$true)][string]$Archive, [Parameter(Mandatory=$true)][string]$SourceRoot,
     [Parameter(Mandatory=$true)]$Manifest, [Parameter(Mandatory=$true)][string[]]$Targets,
     [Parameter(Mandatory=$true)][string]$MagpieExe, [Parameter(Mandatory=$true)][string]$PluginSpec, [ValidateRange(0,65535)][int]$Port = 3489,
-    [string[]]$RemovedFiles = @(), [switch]$KeepDisabledOnRollback)
+    [string[]]$RemovedFiles = @(), [switch]$KeepDisabledOnRollback, [switch]$PreserveBackups)
   $ErrorActionPreference = 'Stop'; $paths = Get-LabUpdatePaths $Targets; $handles = Open-LabUpdateLocks $paths
   try {
     Repair-LabReplacementJournal $paths $MagpieExe $PluginSpec $Port | Out-Null

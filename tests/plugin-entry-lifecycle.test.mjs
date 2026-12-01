@@ -19,6 +19,28 @@ async function availablePort() {
   throw new Error("No browser-compatible fixture port");
 }
 
+test("a port handoff beyond ten seconds still starts through the plugin entry", { timeout: 30000 }, async t => {
+  const dir = await temporary(t), port = await availablePort();
+  const held = createServer(); await new Promise(resolve => held.listen(port, "127.0.0.1", resolve));
+  const release = setTimeout(() => held.close(), 11000);
+  t.after(() => { clearTimeout(release); if (held.listening) held.close(); });
+  const upstream = await fakeGateway(t), entry = new URL("../index.mjs", import.meta.url).href;
+  const parent = spawn(process.execPath, ["--input-type=module", "-e", `
+    import readline from 'node:readline';
+    readline.createInterface({input:process.stdin,terminal:false}).on('close',()=>process.exit(0));
+    const plugin=(await import(${JSON.stringify(entry)})).default;
+    await plugin.server({directory:process.argv[1]},{port:Number(process.argv[2])});
+    console.log('handoff ready');
+  `, dir, String(port)], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
+    env: { ...process.env, MAGPIE_ADDR: upstream.url, MAGPIE_PELICAN_BANK_SOURCE: "" } });
+  let output = "", errors = ""; parent.stdout.on("data", bytes => { output += bytes; }); parent.stderr.on("data", bytes => { errors += bytes; });
+  const exited = new Promise(resolve => parent.once("exit", resolve));
+  t.after(async () => { parent.stdin.end(); await Promise.race([exited, new Promise(resolve => setTimeout(resolve, 2000))]); if (parent.exitCode === null) parent.kill(); });
+  await waitFor(() => { if (parent.exitCode !== null) throw new Error(errors); return output.includes("handoff ready"); }, 18000);
+  assert.equal((await fetch(`http://127.0.0.1:${port}/`)).status, 200);
+  assert.equal(upstream.seen.requests.length, 0);
+});
+
 for (const hostPendingMs of [0, 2500]) test(hostPendingMs
   ? "Magpie-style busy parent EOF drains and releases ownership before the host's other calls end"
   : "Magpie-style parent EOF drains the plugin service, interrupts generation and releases directory ownership", { timeout: 20000 }, async t => {

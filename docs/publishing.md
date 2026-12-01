@@ -16,14 +16,14 @@ Magpie 的普通 npm 搜索当前主要筛选 OpenCode 供应商插件和 pi pro
 
 ## 发行说明与插件内更新日志
 
-后续发行说明统一从 [版本日志数据](../ui/release-notes.mjs) 导出。GitHub 完整说明依次采用「更新内容、体验优化、验证、安装与升级、使用说明」；没有原始内容的栏目省略。插件使用同一份版本数据，只展示更新内容和体验优化，安装、验证及使用说明保留在 GitHub。日期按北京时间显示；新版本发布后回读 GitHub `published_at` 核对日期，历史版本保留原始发布时间。
+后续发行说明从版本日志数据导出，以一句总述开头，按「更新、优化、修复」组织条目，标题使用版本号。插件内的离线更新日志使用同一份数据。历史版本沿用原有栏目和发布时间，日期按北京时间显示，新版本发布后回读 GitHub `published_at` 核对日期。[版本日志数据](../ui/release-notes.mjs)
 
-更新内容以该版本最终实现与上一正式版本的差异为依据，不记录开发中的多次调整、临时功能的增删或没有变化的功能。当前 1.0.9 以正式 1.0.8 为基准。历史版本继续保留各自发布时的实际更新，不把新版本功能补入旧说明。
+更新内容以该版本最终实现与上一正式版本的差异为依据，历史版本保留各自发布时的实际更新。
 
 先在数据中核对版本内容和已发布状态，再生成单个版本的说明文件：
 
 ```powershell
-node tools/release-notes.mjs 1.0.9 dist/release-notes-v1.0.9.md
+node tools/release-notes.mjs 1.1.0 dist/release-notes-v1.1.0.md
 ```
 
 导出器只写本地 Markdown，不执行发布或远端修改。本地开发条目不允许作为正式说明导出；准备已授权的正式发布时，在最终交付文件中设置版本日期和发行链接，去掉本地标记，完成检查后发布，再回读标签、资产、日期与内容。修改已有 GitHub 说明应先备份原正文，用 `--notes-file` 或 JSON 文件传入真实换行，并重新读取确认；标签、资产和原发布时间继续保留。
@@ -76,26 +76,42 @@ package.json  index.mjs  serve.mjs
 lib/  page/  ui/  vendor/
 docs/usage.md  docs/favorites-guide.md  docs/publishing.md
 tools/  tests/
-README.md  CHANGELOG.md  LICENSE  THIRD_PARTY_NOTICES.md  .gitignore
+README.md  CHANGELOG.md  LICENSE  THIRD_PARTY_NOTICES.md  .gitignore  .gitattributes
 ```
 
 `index.mjs` 和页面文件可直接加载，无需构建；Magpie 安装时不运行依赖的安装脚本，不能依赖 `postinstall` 临时生成入口。
 
 开发工作目录还保留内部设计与验证材料。发布时使用白名单生成的 ZIP 解压目录作为 Git 仓库来源，避免直接把整个开发目录推上网。安装包不含运行数据、自动计划、参考库缓存、烟雾测试结果或内部验证报告。npm 包只包含运行文件与公开文档；ZIP 另含开发工具及测试。
 
-以下命令检查 1.0.9 并生成发布包，不执行安装或发布：
+以下命令检查 1.1.0 并生成发布包。
 
 ```powershell
-node --test tests/*.test.mjs
-bun test ./tests
+node --test --test-concurrency=1 tests/*.test.mjs
+bun test --max-concurrency=1 ./tests
 bun tools/check-static.mjs
 npm pack --dry-run --json
-powershell -NoProfile -File tools/package.ps1 -OutputDirectory dist/release-1.0.9
-powershell -NoProfile -File tools/check-package.ps1 -Archive dist/release-1.0.9/magpie-pelican-bench-1.0.9.zip
+powershell -NoProfile -File tools/package.ps1 -OutputDirectory dist/release-1.1.0
+powershell -NoProfile -File tools/check-package.ps1 -Archive dist/release-1.1.0/magpie-pelican-bench-1.1.0.zip
 npm pack --pack-destination dist --ignore-scripts
 ```
 
 打包先写唯一临时 ZIP，逐文件核验成功后才生成最终文件名；失败不留下半包，补齐文件后可在同一目录重试。脚本拒绝覆盖已经存在的同名 ZIP；需要再次构建时通过 `-OutputDirectory` 指定新目录。核对 `.zip.sha256` 和 npm 包实际文件清单后再发布。
+
+## 可选签署 Windows 辅助文件
+
+普通发布直接使用 `tools/package.ps1` 生成安装包，并按 SHA-256 清单核验辅助文件。
+
+准备好正式版的代码和版本号后，在装有 Windows SDK SignTool 和代码签名证书的 Windows 机器上运行签名脚本。证书需在当前用户或本机的个人证书库中可用，并能访问对应私钥。公开分发应使用目标 Windows 设备信任的证书。
+
+```powershell
+.\tools\sign-windows-helpers.ps1 -CertificateThumbprint '<代码签名证书指纹>' -OutputDirectory dist/release-1.1.0-signed
+```
+
+本机证书库使用 `-CertificateStore LocalMachine`。如需指定 SignTool 位置，传入 `-SignToolPath`。签名采用 SHA-256 和 RFC 3161 时间戳，`-TimestampUrl` 可指定证书颁发方提供的时间戳地址。
+
+脚本在临时目录给 `SaveJson.exe` 和 `CopyGif.ps1` 签名。两个签名均须通过 Windows 验证、带时间戳并对应所选证书。随后按签名后的文件重算 `vendor/windows-helpers.json`，生成核验后的 ZIP 和 `.zip.sha256`。
+
+Magpie 的 GitHub 更新从插件仓库取文件。将签名 ZIP 解压作为正式发布源码，两个助手、哈希清单及 `.gitattributes` 应随同一提交进入默认分支。保留包名和仓库地址。提交后可再对发布源码运行 `tools/check-package.ps1 -Archive <签名ZIP路径> -RequireWindowsSignatures`。签名后应保留两个文件的原始字节，尤其是 `CopyGif.ps1` 的换行和编码。
 
 ## 本地替换与中断恢复
 
@@ -130,7 +146,7 @@ gh release create v1.0.0 --repo xiaopeng66/magpie-model-lab --verify-tag --title
 
 随后在该 Release 上传验证后的 `magpie-pelican-bench-1.0.0.zip` 和 `.zip.sha256`。GitHub 自带源码压缩包也可安装，但独立 ZIP 直接包含插件根目录，便于本地添加。
 
-用户可以使用 `magpie plugin add github:xiaopeng66/magpie-model-lab` 安装默认分支，或附加 `#v1.0.9` 固定本次正式版。后续发布保留同一仓库和包名，并递增版本。
+用户可以使用 `magpie plugin add github:xiaopeng66/magpie-model-lab` 安装默认分支，或附加 `#v1.1.0` 固定本次正式版。后续发布保留同一仓库和包名，并递增版本。
 
 ## 验证发现
 

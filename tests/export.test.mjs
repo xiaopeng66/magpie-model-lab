@@ -2,8 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+import { copyFile, cp, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { temporary } from './helpers.mjs';
 
 const exports = await import('../lib/export.mjs').catch(() => ({}));
@@ -60,4 +61,41 @@ test('a confirmed overwrite replaces the JSON atomically without leaving tempora
   const folder = join(dir, 'folder.json'); await mkdir(folder);
   await assert.rejects(() => exports.saveJSON(data, filename, { platform: 'win32', launch: launcher({ code: 0, output: folder }).launch }));
   assert.deepEqual(await readdir(folder), []);
+});
+
+test('Windows helpers must match the package checksums before launching', async t => {
+  const dir = await temporary(t);
+  await cp(new URL('../lib/', import.meta.url), join(dir, 'lib'), { recursive: true });
+  await copyFile(new URL('../package.json', import.meta.url), join(dir, 'package.json'));
+  const vendor = join(dir, 'vendor');
+  await cp(new URL('../vendor/', import.meta.url), vendor, { recursive: true });
+  const { verifiedWindowsHelper } = await import(pathToFileURL(join(dir, 'lib/windows-helpers.mjs')).href);
+  const { saveJSON } = await import(pathToFileURL(join(dir, 'lib/export.mjs')).href);
+  for (const helper of ['json-save/SaveJson.exe', 'gifenc/CopyGif.ps1']) {
+    const path = await verifiedWindowsHelper(helper);
+    assert.equal(path, join(vendor, helper));
+    await writeFile(path, 'damaged fixture');
+    await assert.rejects(verifiedWindowsHelper(helper), { status: 502, message: /组件校验失败/ });
+  }
+  const { launch, calls } = launcher();
+  await assert.rejects(saveJSON(data, filename, { platform: 'win32', launch }), { status: 502, message: /组件校验失败/ });
+  assert.equal(calls.length, 0);
+});
+
+test('aborting a native JSON save waits for the picker to exit', async () => {
+  const controller = new AbortController(), started = Promise.withResolvers();
+  const child = new EventEmitter(); child.stdout = new PassThrough(); child.stderr = new PassThrough();
+  const launch = (_command, _args, { signal }) => {
+    signal.addEventListener('abort', () => child.emit('error', signal.reason), { once: true });
+    started.resolve();
+    return child;
+  };
+  let settled = false;
+  const saving = exports.saveJSON(data, filename, { platform: 'win32', launch, signal: controller.signal });
+  saving.catch(() => { settled = true; });
+  await started.promise; controller.abort();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(settled, false);
+  child.emit('close', 1);
+  await assert.rejects(saving, { status: 409, message: /保存已取消/ });
 });

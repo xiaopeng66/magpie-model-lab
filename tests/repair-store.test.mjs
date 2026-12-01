@@ -31,3 +31,23 @@ test("A100-002: diagnostics tolerate damaged samples and retain errors from vali
   for (const samples of [{ damaged: true }, [null], ["bad"]]) assert.equal(failureInfo({ status: "error", error: "HTTP 429", samples }).code, "rate-limit");
   assert.equal(failureInfo({ status: "error", samples: [null, { error: "ECONNRESET" }] }).code, "connection");
 });
+
+for (const active of [true, false]) test(`startup repair write failure keeps ${active ? "interrupted" : "legacy completed"} history readable`, async t => {
+  const dir = await temporary(t), id = randomUUID(), path = join(dir, id, "run.json");
+  const run = { id, kind: "pelican", status: active ? "running" : "completed", createdAt: new Date().toISOString(),
+    content: "retained output", html: "<body>retained animation</body>" };
+  await mkdir(join(dir, id)); const bytes = JSON.stringify(run); await writeFile(path, bytes);
+  const store = new RunStore(dir);
+  store.atomic = async () => { throw Object.assign(new Error("private failure path"), { code: "ENOSPC" }); };
+  const recovery = await store.init();
+  assert.equal(recovery.unreadable, 0); assert.equal(recovery.repairWarnings, 1);
+  assert.equal(store.list().length, 1); assert.equal(store.list()[0].status, active ? "interrupted" : "completed");
+  const detail = await store.get(id);
+  assert.equal(detail.status, active ? "interrupted" : "completed"); assert.equal(detail.content, "retained output");
+  assert.ok(detail.recoveryWarning); assert.ok(!detail.recoveryWarning.includes("private failure path"));
+  if (!active) assert.match(detail.previewKey, /^[a-f0-9]{64}$/);
+  assert.deepEqual(store.getSync(id), detail); assert.equal(await readFile(path, "utf8"), bytes);
+  const recovered = new RunStore(dir); await recovered.init();
+  assert.equal((await recovered.get(id)).status, active ? "interrupted" : "completed");
+  assert.ok(recovered.sizes.get(id) >= Buffer.byteLength(await readFile(path, "utf8")), "Export and retention budgets include the repaired file's formatted metadata");
+});

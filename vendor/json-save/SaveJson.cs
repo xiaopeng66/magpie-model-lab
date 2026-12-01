@@ -68,10 +68,25 @@ internal static class SaveJson
         return magpie == IntPtr.Zero ? parent : magpie;
     }
 
-    private sealed class ParentWindow : IWin32Window
+    private sealed class DialogOwner : NativeWindow, IWin32Window, IDisposable
     {
-        public IntPtr Handle { get; private set; }
-        public ParentWindow(IntPtr handle) { Handle = handle; }
+        public DialogOwner(IntPtr parent)
+        {
+            // Keep the dialog above Magpie on its monitor, but make the picker modal to a
+            // window owned by this process so an interrupted save cannot disable Magpie.
+            var area = Screen.FromHandle(parent).WorkingArea;
+            CreateHandle(new CreateParams
+            {
+                Parent = parent,
+                Style = unchecked((int)0x80000000), // WS_POPUP gives this window an owner.
+                X = area.Left + area.Width / 2,
+                Y = area.Top + area.Height / 2,
+                Width = 1,
+                Height = 1
+            });
+        }
+
+        public void Dispose() { DestroyHandle(); }
     }
 
     [STAThread]
@@ -87,6 +102,7 @@ internal static class SaveJson
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             IntPtr parent = ResolveParentWindow(parentId);
+            using (var owner = parent == IntPtr.Zero ? null : new DialogOwner(parent))
             using (var picker = new SaveFileDialog())
             {
                 picker.Title = "保存 " + label;
@@ -97,7 +113,7 @@ internal static class SaveJson
                 picker.OverwritePrompt = true;
                 picker.CheckPathExists = true;
                 picker.RestoreDirectory = true;
-                var result = parent == IntPtr.Zero ? picker.ShowDialog() : picker.ShowDialog(new ParentWindow(parent));
+                var result = picker.ShowDialog(owner);
                 if (result != DialogResult.OK) return 0;
                 // A GUI process has no console code page; send UTF-8 directly to the redirected pipe.
                 byte[] bytes = Encoding.UTF8.GetBytes(picker.FileName);

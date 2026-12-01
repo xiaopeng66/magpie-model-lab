@@ -23,6 +23,17 @@ function Write-TestFile([string]$Path, [string]$Text) {
   New-Item -ItemType Directory -Path ([IO.Path]::GetDirectoryName($full)) -Force | Out-Null
   [IO.File]::WriteAllText($full, $Text, [Text.UTF8Encoding]::new($false))
 }
+function Set-TestDirectoryTime([string]$Path, [DateTime]$Time) {
+  $full = Assert-TestPath $Path
+  for ($attempt = 0; ; $attempt++) {
+    try { [IO.Directory]::SetLastWriteTimeUtc($full, $Time); return }
+    catch {
+      $code = $_.Exception.GetBaseException().HResult -band 0xffff
+      if ($attempt -ge 5 -or $code -notin @(32, 33)) { throw }
+      Start-Sleep -Milliseconds (50 * ($attempt + 1))
+    }
+  }
+}
 function Invoke-Case([string]$Name, [scriptblock]$Work) {
   try { & $Work; $script:results += [ordered]@{ case = $Name; pass = $true }; Write-Output "PASS $Name" }
   catch { $script:results += [ordered]@{ case = $Name; pass = $false; error = $_.Exception.Message }; Write-Output "FAIL $Name : $($_.Exception.Message)" }
@@ -31,16 +42,23 @@ function Invoke-Case([string]$Name, [scriptblock]$Work) {
 function New-TestProject([string]$Name, [switch]$MissingIndex) {
   $root = Assert-TestPath (Join-Path $toolsTestRoot $Name)
   foreach ($dir in @('lib','page','ui','vendor','docs','tests','tools')) { New-Item -ItemType Directory -Path (Join-Path $root $dir) -Force | Out-Null }
-  foreach ($relative in @('package.json','serve.mjs','docs/usage.md','docs/favorites-guide.md','docs/publishing.md','README.md','CHANGELOG.md','LICENSE','THIRD_PARTY_NOTICES.md','.gitignore')) { Write-TestFile (Join-Path $root $relative) ('fixture ' + $relative) }
+  foreach ($relative in @('package.json','serve.mjs','docs/usage.md','docs/favorites-guide.md','docs/publishing.md','README.md','CHANGELOG.md','LICENSE','THIRD_PARTY_NOTICES.md','.gitignore','.gitattributes')) { Write-TestFile (Join-Path $root $relative) ('fixture ' + $relative) }
   Write-TestFile (Join-Path $root 'package.json') '{"name":"fixture-model-lab","version":"1.0.4"}'
   if (-not $MissingIndex) { Write-TestFile (Join-Path $root 'index.mjs') 'new-version' }
-  foreach ($name in @('package.ps1','check-package.ps1','replace-local.ps1')) {
+  $helperHashes = [ordered]@{}
+  foreach ($helper in @('json-save/SaveJson.exe', 'gifenc/CopyGif.ps1')) {
+    $helperPath = Join-Path $root ('vendor/' + $helper)
+    Write-TestFile $helperPath ('fixture ' + $helper)
+    $helperHashes[$helper] = (Get-FileHash -LiteralPath $helperPath -Algorithm SHA256).Hash.ToLowerInvariant()
+  }
+  Write-TestFile (Join-Path $root 'vendor/windows-helpers.json') ($helperHashes | ConvertTo-Json)
+  foreach ($name in @('package.ps1','check-package.ps1','replace-local.ps1','sign-windows-helpers.ps1')) {
     $source = Join-Path $toolsProject ('tools/' + $name)
     if (Test-Path -LiteralPath $source) { Copy-Item -LiteralPath $source -Destination (Join-Path $root ('tools/' + $name)) }
   }
   return $root
 }
-function New-InstallFixture([string]$Name, [string[]]$RemovedFiles = @(), [switch]$KeepDisabledOnRollback) {
+function New-InstallFixture([string]$Name, [string[]]$RemovedFiles = @(), [switch]$KeepDisabledOnRollback, [switch]$PreserveBackups) {
   $root = New-TestProject $Name
   $files = @(Get-ChildItem -LiteralPath $root -File -Recurse -Force | Where-Object { -not $_.FullName.StartsWith((Join-Path $root '.test-data') + '\', [StringComparison]::OrdinalIgnoreCase) })
   $out = Assert-TestPath (Join-Path $toolsTestRoot ($Name + '-output'))
@@ -82,6 +100,7 @@ Invoke-LabLocalReplacement -Archive $archive -SourceRoot $taskRoot -Manifest $ma
     $source = $source.Replace("-PluginSpec 'fixture'", "-PluginSpec 'fixture'" + $removedArgument)
   }
   if ($KeepDisabledOnRollback) { $source = $source.Replace("-PluginSpec 'fixture'", "-PluginSpec 'fixture' -KeepDisabledOnRollback") }
+  if ($PreserveBackups) { $source = $source.Replace("-PluginSpec 'fixture'", "-PluginSpec 'fixture' -PreserveBackups") }
   Check ($source -notmatch '(?i)[A-Z]:\\Users\\[^\\]+\\(?:\.config\\magpie|\.magpie|AppData\\(?:Local|Roaming)\\magpie)') 'The fixture installer references a real user installation'
   $installer = Join-Path $toolsTestRoot ($Name + '-installer.ps1'); Write-TestFile $installer $source
   $global:labToolsTestFirstTarget = $targets[0]; $global:labToolsTestSecondTarget = $targets[1]
@@ -110,6 +129,32 @@ function Move-Item {
 }
 
 try {
+  Invoke-Case 'transaction journal retries a brief sharing violation' {
+    . (Join-Path $toolsProject 'tools/replace-local.ps1')
+    Add-Type -TypeDefinition @'
+using System.IO;
+using System.Threading.Tasks;
+public static class LabTestJournalLock {
+  public static async Task ReleaseAfter(FileStream handle, int milliseconds) {
+    await Task.Delay(milliseconds).ConfigureAwait(false);
+    handle.Dispose();
+  }
+}
+'@
+    $path = Assert-TestPath (Join-Path $toolsTestRoot 'held-journal.json')
+    Write-LabUpdateJournal $path @{ phase = 'prepared' }
+    $handle = [IO.File]::Open($path, 'Open', 'Read', 'ReadWrite')
+    $release = [LabTestJournalLock]::ReleaseAfter($handle, 250)
+    try {
+      Write-LabUpdateJournal $path @{ phase = 'switching' }
+      $journal = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json
+      Check ($journal.phase -eq 'switching') 'Journal was not updated after the handle was released'
+      Check (-not (Get-ChildItem -LiteralPath $toolsTestRoot -Filter 'held-journal.json.*.tmp')) 'Journal staging file was left behind'
+    } finally {
+      $release.GetAwaiter().GetResult() | Out-Null
+      $handle.Dispose()
+    }
+  }
   Invoke-Case '017 successful native CLI diagnostics do not interrupt local replacement' {
     . (Join-Path $toolsProject 'tools/replace-local.ps1')
     $nativeRoot = Assert-TestPath (Join-Path $toolsTestRoot 'native-success')
@@ -158,6 +203,15 @@ try {
     try { & (Join-Path $root 'tools/package.ps1') -OutputDirectory $out | Out-Null; throw 'Expected existing archive rejection' } catch { Check ($_.Exception.Message -match 'already exists') 'Existing ZIP protection did not explain the conflict' }
     Check ((Get-FileHash -LiteralPath $archive).Hash -eq $hash) 'Existing ZIP was changed'
   }
+  Invoke-Case 'signed release rejects unsigned Windows helpers even when their hashes match' {
+    $root = New-TestProject 'package-unsigned-helpers'
+    $out = Assert-TestPath (Join-Path $toolsTestRoot 'package-unsigned-helpers-out')
+    $rejected = $false
+    try { & (Join-Path $root 'tools/package.ps1') -OutputDirectory $out -RequireWindowsSignatures | Out-Null }
+    catch { $rejected = $_.Exception.Message -like '*Authenticode signature is not valid*' }
+    Check $rejected 'The signed package did not reject the unsigned helpers'
+    Check (@(Get-ChildItem -LiteralPath $out -Force -File).Count -eq 0) 'The rejected package left a ZIP behind'
+  }
   Invoke-Case '016 successful replacement keeps extras and enables after both directories validate' {
     $fixture = New-InstallFixture 'install-success'; $priorBackups = @(); $priorOrdinal = 0
     foreach ($target in $fixture.targets) {
@@ -166,7 +220,7 @@ try {
         $path = Join-Path $parent ('.magpie-model-lab-backup-' + [Guid]::NewGuid().ToString('N'))
         Write-TestFile (Join-Path $path 'index.mjs') "prior-$age"
         $lastWriteTimeUtc = [DateTime]::UtcNow.AddDays(-$age).AddTicks(-$priorOrdinal++)
-        $item = Get-Item -LiteralPath $path -Force; $item.LastWriteTimeUtc = $lastWriteTimeUtc
+        Set-TestDirectoryTime $path $lastWriteTimeUtc
         $priorBackups += [pscustomobject]@{ path = $path; age = $age; parent = $parent; lastWriteTimeUtc = $lastWriteTimeUtc }
       }
     }
@@ -183,6 +237,20 @@ try {
       Check (Test-Path -LiteralPath $newestOld.path) 'The newest prior backup was not retained'
       foreach ($old in $priorBackups | Where-Object { $_.parent -eq $parent -and $_.path -ne $newestOld.path }) { Check (-not (Test-Path -LiteralPath $old.path)) 'An older redundant backup was not pruned' }
     }
+  }
+  Invoke-Case 'local replacement can preserve every prior rollback backup' {
+    $fixture = New-InstallFixture 'preserve-backups' -PreserveBackups
+    $parent = [IO.Path]::GetDirectoryName($fixture.targets[0]); $originals = @{}
+    foreach ($age in 1..4) {
+      $path = Join-Path $parent ('.magpie-model-lab-backup-' + [Guid]::NewGuid().ToString('N'))
+      $file = Join-Path $path 'index.mjs'; Write-TestFile $file "prior-$age"
+      Set-TestDirectoryTime $path ([DateTime]::UtcNow.AddDays(-$age))
+      $originals[$file] = (Get-FileHash -LiteralPath $file).Hash
+    }
+    $result = & $fixture.installer
+    foreach ($file in $originals.Keys) { Check ((Get-FileHash -LiteralPath $file).Hash -eq $originals[$file]) 'A prior backup changed during replacement' }
+    foreach ($backup in $result.backups) { Check ((Get-Content -LiteralPath (Join-Path $backup 'index.mjs') -Raw) -eq 'old-version') 'The current code rollback backup was lost' }
+    foreach ($target in $fixture.targets) { Check ((Get-Content -LiteralPath (Join-Path $target 'index.mjs') -Raw) -eq 'new-version') 'The preserving replacement did not activate new code' }
   }
   Invoke-Case '016 explicit removed files disappear from both targets while other extras survive' {
     $removed = @('ui/batch-summary.mjs','tests/batch-summary.test.mjs','tests/summary-ui.test.mjs')
