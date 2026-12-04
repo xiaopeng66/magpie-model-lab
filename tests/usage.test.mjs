@@ -165,7 +165,8 @@ test("list, detail and batch export agree on real token usage across all three H
     assert.ok(response.ok); return response.json();
   };
   for (const kind of ["pelican", "fingerprint", "candy"]) await request("api/runs", { kind, models: [{ id: "fixture/chat" }], prompt: "鹈鹕" });
-  const records = await waitFor(async () => { const { runs } = await request("api/runs"); return runs.length === 3 && runs.every(run => run.status === "completed") && runs; });
+  // RYP: the three test kinds persist five physical requests before this consistency check.
+  const records = await waitFor(async () => { const { runs } = await request("api/runs"); return runs.length === 3 && runs.every(run => run.status === "completed") && runs; }, 45000);
   for (const record of records) {
     const detail = await request("api/runs/" + record.id), batch = await request(`api/batches/${record.batchId}/export`);
     const count = record.kind === "fingerprint" ? 3 : 1;

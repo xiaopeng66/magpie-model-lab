@@ -2,7 +2,8 @@ import { batchKey, historyBatches, historyTime, recentTestBatches } from '../lib
 import { renderDailyHistory } from './history-preview.mjs';
 import { createBatchRetest } from './batch-retest.mjs';
 import { openRetestDrawer } from './retest.mjs';
-import { failureInfo } from '../lib/diagnostics.mjs';
+import { failureInfo, requestDiagnosticReport } from '../lib/diagnostics.mjs';
+import { API_LABELS, resolveApi, apiSelectionText } from '../lib/api-protocol.mjs';
 import { createResultInsights } from './result-insights.mjs';
 import { createSettingsUI } from './settings.mjs';
 import { mergeProgress, createRuntimeClock, createRunProgressView } from './run-progress.mjs';
@@ -171,11 +172,12 @@ import { createChangelog } from './changelog.mjs';
     let timeoutMs; try { timeoutMs = generationTimeoutFromSeconds($("generation-timeout").value); } catch { timeoutMs = NaN; }
     const efforts = { ...rememberedEfforts[kind], ...Object.fromEntries(selected) };
     return { maxTokens: numeric("max-tokens"), timeoutMs, concurrency: numeric("concurrency"),
-      ...(kind === "pelican" ? { prompt: $("prompt").value } : kind === "fingerprint" ? { api: $("fp-api").value || "auto", strict: $("fp-strict").checked, serviceTier: $("fp-tier").value || "default" } : {}),
+      ...(kind === "pelican" ? { prompt: $("prompt").value, api: $("generation-api").value || "auto" } : kind === "fingerprint" ? { api: $("fp-api").value || "auto", strict: $("fp-strict").checked, serviceTier: $("fp-tier").value || "default" } : { api: $("generation-api").value || "auto" }),
       ...(Object.keys(efforts).length ? { effortByModel: efforts } : {}) };
   }, writeFields(value, kind) {
     for (const [id, key] of [["max-tokens", "maxTokens"], ["generation-timeout", "timeoutMs"], ["concurrency", "concurrency"]]) $(id).value = Number.isFinite(value[key]) ? String(id === "generation-timeout" ? value[key] / 1000 : value[key]) : "";
     if (kind === "pelican") { $("prompt").value = value.prompt; promptSummary(); }
+    if (kind === "pelican" || kind === "candy") $("generation-api").value = value.api || "auto";
     if (kind === "fingerprint") { $("fp-api").value = value.api; $("fp-tier").value = value.serviceTier; $("fp-strict").checked = value.strict; }
     rememberedEfforts[kind] = { ...value.effortByModel };
     for (const id of selected.keys()) selected.set(id, rememberedEfforts[kind][id] || "");
@@ -350,6 +352,7 @@ import { createChangelog } from './changelog.mjs';
   }
 
   function renderSelected() {
+    updateApiHelp();
     $("selection-count").textContent = `已选 ${selected.size}`;
     $("clear-selection").disabled = !selected.size;
     $("favorite-selected").disabled = !selected.size || !favoritesAvailable || addingFavorites;
@@ -583,7 +586,8 @@ import { createChangelog } from './changelog.mjs';
     const fingerprint = executionView === "fingerprint";
     const candy = executionView === "candy";
     const generate = $("generate");
-    $("animation-settings").hidden = fingerprint || candy; $("fingerprint-settings").hidden = !fingerprint; $("fp-options").hidden = !fingerprint; $("candy-settings").hidden = !candy;
+    $("animation-settings").hidden = fingerprint || candy; $("fingerprint-settings").hidden = !fingerprint; $("fp-options").hidden = !fingerprint; $("candy-settings").hidden = !candy; $("generation-api-row").hidden = fingerprint;
+    updateApiHelp();
     text($("test-mode-label"), candy ? "糖果测试" : fingerprint ? "模型指纹" : "鹈鹕动画");
     generate.hidden = ["history", "favorites"].includes(activeView);
     generate.disabled = generate.hidden || !initialized || creating || (fingerprint && !fingerprintAvailable) || (candy && !candyAvailable);
@@ -595,6 +599,15 @@ import { createChangelog } from './changelog.mjs';
       for (const entry of view.recentItems?.values() || []) entry.retest.setBusy(creating);
     }
     if (resultDetail) resultDetail.retest.disabled = creating || active(runs.get(resultDetail.id) || {});
+  }
+
+  function updateApiHelp() {
+    const target = $('generation-api-help');
+    const configured = $(executionView === 'fingerprint' ? 'fp-api' : 'generation-api').value || 'auto';
+    const maxTokens = $('max-tokens').value.trim() ? Number($('max-tokens').value) : undefined;
+    const choices = [...selected.keys()].map(id => models.get(id)).filter(Boolean);
+    target.hidden = false;
+    text(target, choices.length ? choices.slice(0, 4).map(model => `${modelLabel(model, false)}：${apiSelectionText(resolveApi(configured, model, maxTokens))}`).join('\n') + (choices.length > 4 ? `\n另有 ${choices.length - 4} 个模型，${configured === 'auto' ? '均按各自目录标记选择' : '均使用相同的手动接口设置'}。` : '') : '选择模型后显示实际请求接口与依据。自动优先 Responses → Chat → Messages；无目录标记时默认 Chat。');
   }
 
   function refreshView(name) {
@@ -1123,6 +1136,13 @@ import { createChangelog } from './changelog.mjs';
     }, "primary");
     if (kind === "pelican") wireGIF(detail);
     $("drawer-tools").append(detail.copy);
+    detail.copyDiagnostic = button('复制请求诊断', async () => {
+      const value = runs.get(id); if (!value?.loaded) return;
+      const report = JSON.stringify(requestDiagnosticReport(value), null, 2);
+      try { await navigator.clipboard.writeText(report); if (resultDetail === detail) text(detail.copyDiagnostic, '诊断已复制'); }
+      catch { if (resultDetail === detail) { detail.fallback.hidden = false; detail.fallback.value = report; detail.fallback.focus(); detail.fallback.select(); } }
+    });
+    $('drawer-tools').append(detail.copyDiagnostic);
     detail.fallback = node("textarea", "source-view"); detail.fallback.readOnly = true; detail.fallback.hidden = true; detail.fallback.setAttribute("aria-label", "请手动复制");
     detail.source.setAttribute("tabindex", "0");
     detail.stats = makeStats(detail, kind === "fingerprint" ? "首次响应" : "首次正文");
@@ -1333,6 +1353,7 @@ import { createChangelog } from './changelog.mjs';
     text(detail.elapsed, `耗时 ${detail.metrics[0].textContent}`);
     detail.phase.hidden = !active(run); text(detail.phase, active(run) ? states[run.status] : "");
     const parameters = [run.model, run.effort || "默认档位", tokenLabel(run.maxTokens), timeoutLabel(run.timeoutMs), concurrencyLabel(run)].join(" · ");
+    const generationApi = ({ responses: "Responses", chat_completions: "Chat Completions", messages: "Messages" })[run.api] || "Chat Completions";
     let output = run.content || "", placeholder = run.loadError ? "读取失败" : active(run) ? "等待结果…" : run.loaded ? "暂无输出" : "正在读取…";
     if (kind === "pelican") {
       if (mode !== "content") output = run.html || "";
@@ -1347,7 +1368,7 @@ import { createChangelog } from './changelog.mjs';
         preview.frame.src = url; preview.zone.append(preview.frame); fitPreview(preview);
       }
       detail.source.hidden = Boolean(url); card.play.hidden = run.status !== "completed" || mode !== "preview";
-      text(detail.parameters, parameters); text(detail.file, run.files?.html || run.files?.response);
+      text(detail.parameters, `${parameters} · ${generationApi}`); text(detail.file, run.files?.html || run.files?.response);
     } else if (kind === "fingerprint") {
       const info = run.fingerprint || {};
       output = mode === "route" ? JSON.stringify((run.samples || []).map(sample => sample.provenance || {}), null, 2) : mode === "analysis" ? (run.analysis ? JSON.stringify(run.analysis, null, 2) : "") :
@@ -1368,9 +1389,11 @@ import { createChangelog } from './changelog.mjs';
       if (mode === "reasoning") { output = run.reasoning || ""; if (run.loaded && !active(run)) placeholder = "暂无思考内容"; }
       if (mode === "params") output = `${parameters}\n题目 ${run.task ? `${questionName(run.task)} · ${run.task.suiteId} v${run.task.suiteVersion} / ${run.task.questionId}` : run.candy?.version || "—"}${run.promptHash ? `\n${run.promptHash}` : ""}${run.prompt ? `\n\n${run.prompt}` : ""}`;
       const ruleLabel = run.task?.graderId === 'finite-enum' ? '按最终选项核对' : '按最终数字核对';
-      text(detail.parameters, `${runCaption(run) ? runCaption(run) + '。' : ''}${ruleLabel}，推理过程需人工复核。`);
+      text(detail.parameters, `${runCaption(run) ? runCaption(run) + '。' : ''}${ruleLabel}，推理过程需人工复核。\n请求接口：${generationApi}`);
     }
     text(detail.source, mode === "preview" ? placeholder : output || placeholder);
+    text(detail.parameters, `${detail.parameters.textContent}\n${apiSelectionText(run.apiSelection)}`);
+    detail.copyDiagnostic.disabled = !run.loaded || Boolean(run.loadError);
     detail.copyText = output; detail.copy.disabled = !output;
     text(detail.message, run.error || run.loadError || preview?.error || card?.previewError || "");
     (detail.failure || detail.message).hidden = !detail.message.textContent;
@@ -1560,11 +1583,11 @@ import { createChangelog } from './changelog.mjs';
     }
     return ids.map(id => cards.get(`favorites:${id}`)).filter(Boolean);
   }
-  const favoritesUI = createFavoritesUI({ $, node, text, button, iconButton, api, models, runs, modelLabel, active, makeUsage, renderUsage, mount: mountFavoriteRuns, openResultDetail, confirmAction, isVisible: () => activeView === "favorites", initialKind: query.get("automatic"), rememberView, accountLabel: targetLabel, parseTimeoutSeconds: generationTimeoutFromSeconds,
+  const favoritesUI = createFavoritesUI({ $, node, text, button, iconButton, api, models, runs, modelLabel, active, makeUsage, renderUsage, mount: mountFavoriteRuns, openResultDetail, confirmAction, isVisible: () => activeView === "favorites", initialKind: query.get("automatic"), rememberView, accountLabel: targetLabel, parseTimeoutSeconds: generationTimeoutFromSeconds, API_LABELS, resolveApi, apiSelectionText,
     onAccountTarget: async (favorite, origin) => { const model = models.get(favorite.modelId); if (!model) return notice('原模型当前不可用，请刷新目录'); return accountTargets.open(model, origin, { initial: [{ mode: 'auto' }], onApply: async accounts => {
       const existing = await api('api/favorites'), targets = accounts.map(account => normalizeTarget({ modelId: favorite.modelId, account }));
       if (targets.some(target => existing.favorites.some(item => item.targetKey === target.targetKey))) throw new Error('所选账号目标已在收藏中，请选择新的账号目标');
-      for (const target of targets) await api('api/favorites/save', { method: 'POST', body: JSON.stringify({ modelId: favorite.modelId, account: target.account, effort: favorite.effort, maxTokens: favorite.maxTokens, timeoutMs: favorite.timeoutMs, prompt: favorite.prompt, concurrency: favorite.concurrency, fingerprint: { ...favorite.fingerprint, account: '' } }) });
+      for (const target of targets) await api('api/favorites/save', { method: 'POST', body: JSON.stringify({ modelId: favorite.modelId, account: target.account, effort: favorite.effort, maxTokens: favorite.maxTokens, timeoutMs: favorite.timeoutMs, prompt: favorite.prompt, concurrency: favorite.concurrency, generationApis: favorite.generationApis, fingerprint: { ...favorite.fingerprint, account: '' } }) });
       await favoritesUI.refresh(); notice(`已添加 ${targets.length} 个独立账号目标；请分别设置计划。`);
     } }); } });
   const accountTargets = createAccountTargets({ document, api, openDrawer: (...args) => favoritesUI.openDrawer(...args), closeDrawer: () => favoritesUI.closeDrawer(), footer: () => $('drawer-footer'), onChange: modelId => { renderSelected(); return [...$('selected-models').querySelectorAll('.account-target-button')].find(control => control.dataset.modelId === modelId); } });
@@ -1601,7 +1624,7 @@ import { createChangelog } from './changelog.mjs';
   $("favorite-selected").addEventListener("click", async () => {
     const control = $("favorite-selected"); if (control.disabled || addingFavorites || !validateNumber("max-tokens", "输出上限") || !validateNumber("generation-timeout", "生成超时")) return;
     const originView = activeView; addingFavorites = true; control.disabled = true; control.setAttribute("aria-busy", "true");
-    try { await favoritesUI.addSelected(accountTargets.supported ? accountTargets.targets(selected, executionView === 'fingerprint' && $('fp-pin').checked ? selectedAccounts : null) : [...selected], { maxTokens: Number($("max-tokens").value), timeoutMs: generationTimeoutFromSeconds($("generation-timeout").value), prompt: $("prompt").value }); if (activeView === originView) setView("favorites"); }
+    try { await favoritesUI.addSelected(accountTargets.supported ? accountTargets.targets(selected, executionView === 'fingerprint' && $('fp-pin').checked ? selectedAccounts : null) : [...selected], { maxTokens: Number($("max-tokens").value), timeoutMs: generationTimeoutFromSeconds($("generation-timeout").value), prompt: $("prompt").value, ...(executionView === 'fingerprint' ? { fingerprint: { api: $('fp-api').value || 'auto' } } : { generationApis: { [settingsKind(executionView)]: $('generation-api').value || 'auto' } }) }); if (activeView === originView) setView("favorites"); }
     catch (err) { error(err.message); } finally { addingFavorites = false; control.removeAttribute("aria-busy"); control.disabled = !selected.size || !favoritesAvailable; }
   });
   function renderBank(value) {
@@ -1736,8 +1759,8 @@ import { createChangelog } from './changelog.mjs';
   $("cleanup-calendar").addEventListener("keydown", event => { if (event.key === "Escape") { event.preventDefault(); closeCalendar(true); } });
   $("cleanup-before").addEventListener("input", () => $("cleanup-before").removeAttribute("aria-invalid"));
   for (const id of ["max-tokens", "generation-timeout", "concurrency"]) $(id).addEventListener("input", () => $(id).removeAttribute("aria-invalid"));
-  for (const id of ["max-tokens", "generation-timeout", "concurrency", "prompt"]) $(id).addEventListener("input", () => settingsUI.changed());
-  for (const id of ["fp-api", "fp-tier", "fp-strict"]) $(id).addEventListener("change", () => settingsUI.changed());
+  for (const id of ["max-tokens", "generation-timeout", "concurrency", "prompt"]) $(id).addEventListener("input", () => { settingsUI.changed(); updateApiHelp(); });
+  for (const id of ["fp-api", "fp-tier", "fp-strict", "generation-api"]) $(id).addEventListener("change", () => { settingsUI.changed(); updateApiHelp(); });
   addEventListener("pagehide", () => { settingsUI.flush(); settingsUI.dispose(); });
   addEventListener("pointerdown", event => { if (!$("cleanup-calendar").hidden && !$("cleanup-calendar").contains(event.target) && !$("choose-date").contains(event.target)) closeCalendar(); });
   addEventListener("focusin", event => { if (!$("cleanup-calendar").hidden && !$("cleanup-calendar").contains(event.target) && !$("choose-date").contains(event.target)) closeCalendar(); });

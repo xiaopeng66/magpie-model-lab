@@ -52,9 +52,9 @@ for (const automatic of [false, true]) test(`sharing export removes private meta
   const routing = { requestedAccountId: 'fixture-requested-account', reportedAccountId: 'fixture-reported-account', verification: 'mismatch', provider: 'fixture' };
   const record = run('fingerprint', { ...(automatic ? { source: 'automatic', scheduledAt: at } : {}),
     account: 'private-account', requestId: 'private-request', compareKey: 'account-bound-key', bank: { path: 'C:/private/bank' },
-    routing, prompt: 'question to share',
+    routing, prompt: 'question to share', requestDiagnostic: { version: 1, stage: 'headers', requestId: 'nested-private-request', httpStatus: 403 },
     samples: Array.from({ length: 3 }, () => ({ raw_text: '1', text: '1', state: 'complete',
-      routing, requestId: 'fixture-sample-request', provenance: { accountId: 'fixture-provenance-account' } })) });
+      routing, requestId: 'fixture-sample-request', requestDiagnostic: { version: 1, stage: 'headers', requestId: 'nested-private-sample-request', httpStatus: 403 }, provenance: { accountId: 'fixture-provenance-account' } })) });
   let saved;
   const { save, service, headers } = await setup(t, [record], async data => { saved = data; return { cancelled: true }; });
   const path = automatic ? 'api/batches' : `api/batches/${record.batchId}`;
@@ -71,11 +71,13 @@ for (const automatic of [false, true]) test(`sharing export removes private meta
   for (const key of ['account', 'accountTarget', 'targetKey', 'compareKey', 'requestId', 'files', 'bank', 'previewKey']) assert.equal(shared.runs[0][key], undefined, key);
   const publicRoute = { verification: 'mismatch', provider: 'fixture' };
   assert.deepEqual(shared.runs[0].routing, publicRoute);
+  assert.equal(shared.runs[0].requestDiagnostic.requestId, undefined); assert.equal(shared.runs[0].requestDiagnostic.httpStatus, 403);
   for (const sample of shared.runs[0].samples) {
     assert.deepEqual(sample.routing, publicRoute);
     assert.equal(sample.text, '1');
     assert.equal(sample.requestId, undefined);
     assert.equal(sample.provenance, undefined);
+    assert.equal(sample.requestDiagnostic.requestId, undefined); assert.equal(sample.requestDiagnostic.httpStatus, 403);
   }
   assert.equal((await save(path + '/save', { ...input, shareMode: true })).status, 200);
   assert.deepEqual(saved.runs, shared.runs); assert.equal(saved.shareMode, true);

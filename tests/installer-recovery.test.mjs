@@ -9,9 +9,13 @@ import { fileURLToPath } from 'node:url';
 const source = fileURLToPath(new URL('../', import.meta.url));
 const ps51 = join(process.env.SystemRoot || 'C:/Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe');
 const shells = process.platform === 'win32' ? [ps51, execFileSync(ps51, ['-NoProfile', '-Command', '(Get-Command pwsh.exe -ErrorAction Stop).Source'], { encoding: 'utf8', windowsHide: true }).trim()] : [];
+const ps51ModulePath = join(process.env.SystemRoot || 'C:/Windows', 'System32/WindowsPowerShell/v1.0/Modules');
 
 function run(shell, dir, mode, checkpoint = '', layout = 'same') {
-  const child = spawn(shell, ['-NoProfile', '-NonInteractive', '-File', join(source, 'tests/installer-crash-fixture.ps1'), '-FixtureRoot', dir, '-SourceRoot', source, '-Mode', mode, '-Checkpoint', checkpoint, '-Layout', layout], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  // The Codex PowerShell 7 host prepends its own Utility module to PSModulePath.
+  // Windows PowerShell 5.1 can load that incompatible module first and lose Get-FileHash.
+  const env = shell === ps51 ? { ...process.env, PSModulePath: ps51ModulePath } : undefined;
+  const child = spawn(shell, ['-NoProfile', '-NonInteractive', '-File', join(source, 'tests/installer-crash-fixture.ps1'), '-FixtureRoot', dir, '-SourceRoot', source, '-Mode', mode, '-Checkpoint', checkpoint, '-Layout', layout], { env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   let out = '', err = '';
   child.stdout.on('data', bytes => { out += bytes; }); child.stderr.on('data', bytes => { err += bytes; });
   const exited = new Promise((resolve, reject) => { child.once('exit', code => resolve({ code, out, err })); child.once('error', reject); });

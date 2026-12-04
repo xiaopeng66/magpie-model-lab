@@ -209,6 +209,8 @@ details[open] > summary > .chevron, .disclosure-row[aria-expanded="true"] > .che
 .option-row { display: grid; grid-template-columns: minmax(0, 1fr) 100px; align-items: center; gap: 8px; margin-bottom: 8px; }
 .option-row label { color: var(--fg); line-height: 1.6; white-space: nowrap; }
 .option-row select { width: 100%; height: 30px; padding: 3px 5px; font-size: var(--text-body); }
+#generation-api-row { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+#generation-api-row select { min-width: 0; width: 100%; padding-inline: 8px; }
 .check-row { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 5px 6px; margin-top: 3px; border-radius: 6px; color: var(--fg); cursor: pointer; transition: background var(--ease); }
 .check-row:hover { background: var(--surface-soft); }
 .check-row:has(input:checked) { background: var(--accent-soft); color: var(--accent); }
@@ -579,3 +581,4 @@ details[open] > summary > .chevron, .disclosure-row[aria-expanded="true"] > .che
   .animation-lane { min-height: 276px; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+#generation-api-help, .api-selection-help { white-space: pre-line; overflow-wrap: anywhere; }

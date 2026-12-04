@@ -49,6 +49,7 @@ test("retest creates new manual results with each source's own prompt and output
   assert.equal(result.runs.length, 2);
   assert.ok(result.runs.every(run => run.source === "manual" && run.roundId === result.batchId));
   assert.equal(new Set(result.runs.map(run => run.batchId)).size, 2, "Different source request batches retain independent concurrency");
+  assert.ok(result.runs.every(run => run.api === "chat_completions"), "Legacy records without interface metadata retest through Chat Completions");
   const firstPayload = upstream.seen.requests.find(payload => payload.model === "fixture/one"), secondPayload = upstream.seen.requests.find(payload => payload.model === "fixture/two");
   assert.equal(firstPayload.messages[0].content, "原来的测试提示词");
   assert.equal(Object.hasOwn(firstPayload, "max_tokens"), false);

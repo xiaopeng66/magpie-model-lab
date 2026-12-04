@@ -15,6 +15,18 @@ test("CAS commits exactly one writer, keeps previous state, and restores mode pa
   await settings.close(); const restored = new Settings(dir, { defaultPrompt: "animate" }); await restored.init();
   assert.equal(restored.snapshot().manual.candy.timeoutMs, 1800000); assert.equal(restored.snapshot().manual.pelican.prompt, "animate"); await restored.close();
 });
+test("older settings and presets acquire automatic interfaces during migration", async t => {
+  const dir = await temporary(t), initial = new Settings(dir, { defaultPrompt: "animate", capabilities: { presets: true } }); await initial.init();
+  const created = await initial.save({ expectedRevision: 0, patch: { presetUpsert: { name: "legacy", kind: "candy", parameters: { maxTokens: 64, timeoutMs: 600000, concurrency: 3, api: "messages" } } } });
+  await initial.close();
+  const path = join(dir, ".settings/state.json"), legacy = JSON.parse(await readFile(path, "utf8"));
+  delete legacy.manual.pelican.api; delete legacy.manual.candy.api; delete legacy.presets[0].parameters.api;
+  await writeFile(path, JSON.stringify(legacy));
+  const restored = new Settings(dir, { defaultPrompt: "animate", capabilities: { presets: true } }); await restored.init();
+  assert.equal(restored.snapshot().manual.pelican.api, "auto"); assert.equal(restored.snapshot().manual.candy.api, "auto");
+  assert.equal(restored.snapshot().presets[0].id, created.preset.id); assert.equal(restored.snapshot().presets[0].parameters.api, "auto");
+  assert.equal(restored.snapshot().revision, 2); await restored.close();
+});
 test("damaged, missing and unknown schema settings remain read-only with original bytes intact", async t => {
   for (const value of ["bad json", JSON.stringify({ schema: 99 }), null]) {
     const dir = await temporary(t); await mkdir(join(dir, ".settings"));

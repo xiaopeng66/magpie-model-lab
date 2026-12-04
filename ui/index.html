@@ -36,7 +36,7 @@
   </svg>
   <main class="app">
     <header class="app-header">
-      <div class="brand"><span class="brand-mark"><img src="icon.png" width="32" height="32" alt=""></span><h1>模型实验室</h1><span id="connection" class="connection" role="status" aria-label="正在连接" title="正在连接"></span><button id="release-notes" class="header-changelog" type="button" aria-haspopup="dialog" aria-label="查看 1.1.0 更新日志" title="更新日志"><span id="header-version">v1.1.0</span><span>更新日志</span></button></div>
+      <div class="brand"><span class="brand-mark"><img src="icon.png" width="32" height="32" alt=""></span><h1>模型实验室</h1><span id="connection" class="connection" role="status" aria-label="正在连接" title="正在连接"></span><button id="release-notes" class="header-changelog" type="button" aria-haspopup="dialog" aria-label="查看 1.1.1 更新日志" title="更新日志"><span id="header-version">v1.1.1</span><span>更新日志</span></button></div>
       <div class="header-actions app-actions">
         <div class="header-run-slot"><button id="generate" class="primary" type="button"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span id="generate-label">开始生成</span></button></div>
         <button id="local-settings" class="header-settings" type="button" aria-haspopup="dialog" hidden><svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg><span>本地设置</span></button>
@@ -86,6 +86,8 @@
             <p id="generation-timeout-help" class="help">0 = 不设超时；默认 600 秒</p></div>
             <div class="settings-field"><div class="token-row"><label for="concurrency">每批并行数</label><div><input id="concurrency" type="number" min="0" step="1" value="2" aria-describedby="concurrency-help"><span>个</span></div></div>
             <p id="concurrency-help" class="help">0 = 不设并行上限</p></div></div>
+            <div id="generation-api-row" class="option-row"><label for="generation-api">请求接口</label><select id="generation-api"><option value="auto">自动匹配模型</option><option value="responses">Responses</option><option value="chat_completions">Chat Completions</option><option value="messages">Messages</option></select></div>
+            <p id="generation-api-help" class="help">默认按模型目录标记选择接口；遇到供应商兼容问题时可手动切换。</p>
             <div id="experiment-controls" class="phase-settings-group phase-experiment-settings" hidden>
               <div class="settings-field"><div class="token-row"><label for="repeat-count">重复测试</label><div><input id="repeat-count" type="number" min="1" step="1" value="1" aria-describedby="repeat-help"><span>轮</span></div></div>
               <p id="repeat-help" class="help">输入正整数，不设轮数上限。每个模型与账号组合执行指定轮数，结果按组合连续排列。</p></div>
@@ -107,7 +109,7 @@
               <button id="manage-presets" type="button" aria-haspopup="dialog" hidden>添加 / 编辑方案</button>
             </div>
             <details id="plugin-location" class="settings-details" hidden><summary>插件加载路径</summary><p id="plugin-dir" class="path"></p></details>
-            <p class="advanced-meta">Model Lab <span id="version">1.1.0</span></p></div>
+            <p class="advanced-meta">Model Lab <span id="version">1.1.1</span></p></div>
           </details>
           <p id="experiment-estimate" class="help phase-estimate" role="status" hidden></p>
           </section>

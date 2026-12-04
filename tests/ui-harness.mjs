@@ -5,7 +5,8 @@ import { batchKey, historyBatches, historyTime, recentTestBatches } from "../lib
 import { renderDailyHistory } from "../ui/history-preview.mjs";
 import { createBatchRetest } from "../ui/batch-retest.mjs";
 import { openRetestDrawer } from "../ui/retest.mjs";
-import { failureInfo } from "../lib/diagnostics.mjs";
+import { failureInfo, requestDiagnosticReport } from "../lib/diagnostics.mjs";
+import { API_LABELS, resolveApi, apiSelectionText } from '../lib/api-protocol.mjs';
 import { createResultInsights } from "../ui/result-insights.mjs";
 import { createSettingsUI } from "../ui/settings.mjs";
 import { mergeProgress, createRuntimeClock, createRunProgressView } from "../ui/run-progress.mjs";
@@ -163,7 +164,7 @@ export async function uiHarness({ bootstrap, detail, create, cleanup, open, open
     constructor(...args) { super(...(args.length ? args : [now()])); }
     static now() { return now(); }
   }
-  runInNewContext(source, { Date: TestDate, performance: { now: monotonicNow }, crypto: webcrypto, URL: TestURL, Blob, document, fetch, window, parent, history, structuredClone, batchKey, historyBatches, historyTime, recentTestBatches, renderDailyHistory, createBatchRetest, openRetestDrawer, failureInfo, createResultInsights, createSettingsUI, mergeProgress, createRuntimeClock, createRunProgressView, createAccountTargets, createExperimentControls, repeatedResultGroups, createPresetManager, generationTimeoutFromSeconds, createRunNotes, createLabTools, createChangelog, targetLabel, normalizeTarget, readGrade, suiteCatalog, historyMatches, AbortController,
+  runInNewContext(source, { Date: TestDate, performance: { now: monotonicNow }, crypto: webcrypto, URL: TestURL, Blob, document, fetch, window, parent, history, structuredClone, batchKey, historyBatches, historyTime, recentTestBatches, renderDailyHistory, createBatchRetest, openRetestDrawer, failureInfo, requestDiagnosticReport, API_LABELS, resolveApi, apiSelectionText, createResultInsights, createSettingsUI, mergeProgress, createRuntimeClock, createRunProgressView, createAccountTargets, createExperimentControls, repeatedResultGroups, createPresetManager, generationTimeoutFromSeconds, createRunNotes, createLabTools, createChangelog, targetLabel, normalizeTarget, readGrade, suiteCatalog, historyMatches, AbortController,
     ...(trackCollections ? { Map: TestMap, Set: TestSet } : {}),
     navigator: { clipboard: { writeText: writeClipboard || (async value => copied.push(value)) } }, location, matchMedia: () => ({ matches: false }), CSS: { supports: () => true },
     URLSearchParams, Response, TextDecoder, ResizeObserver, ...(intersection ? { IntersectionObserver } : {}), innerWidth: viewport.width, innerHeight: viewport.height, setInterval(callback, delay) { intervals.set(callback, delay); }, setTimeout(callback) { timers.set(++nextTimer, callback); return nextTimer; }, clearTimeout(id) { timers.delete(id); },

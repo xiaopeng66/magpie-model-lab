@@ -48,7 +48,7 @@ test("automatic plan summaries are read-only and each model opens settings from 
   const grid = ui.elements.get("favorite-candy-grid"), cards = ui.descendants(grid, "article");
   const summaries = cards.map(card => ui.descendants(card).find(item => item.className === "card-plan-summary"));
   assert.ok(summaries.every(item => item?.tagName === "SPAN"));
-  assert.deepEqual(summaries.map(item => item.textContent), ["09:00 · 12:00 · 18:00", "暂无计划"]);
+  assert.deepEqual(summaries.map(item => item.textContent), ["09:00 · 12:00 · 18:00 · 自动匹配模型", "暂无计划 · 自动匹配模型"]);
   assert.ok(summaries.every(item => !item.handlers.click));
   for (const card of cards) {
     assert.ok(ui.descendants(card).find(item => item.className === "candy-bars"));

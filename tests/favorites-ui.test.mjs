@@ -102,7 +102,7 @@ test("the animation gallery keeps the plan entry but hides empty lanes and timin
   const gallery = ui.elements.get("favorite-results");
   assert.equal(ui.elements.get("gallery-navigation").hidden, true);
   assert.ok(ui.descendants(gallery, "button").some(control => control.getAttribute("aria-label") === "设置 Fixture 的动画计划"));
-  assert.equal(ui.descendants(gallery).filter(element => element.textContent === "暂无计划").length, 1);
+  assert.equal(ui.descendants(gallery).filter(element => element.className === 'card-plan-summary' && element.textContent.startsWith('暂无计划')).length, 1);
 });
 
 test("automatic models paginate without a model ceiling and preserve cards during unrelated updates", async () => {

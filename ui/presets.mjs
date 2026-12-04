@@ -24,12 +24,15 @@ export function createPresetManager({ document, $, settingsUI, openDrawer, close
     const timeout = numberField('生成超时', '方案生成超时', '秒', true), tokens = numberField('输出上限', '方案输出上限', 'Token'), concurrency = numberField('每批并行数', '方案每批并行数', '个');
     let prompt, api, tier, strict;
     if (kind === 'pelican') { prompt = node('textarea'); prompt.rows = 4; prompt.maxLength = 12000; field(content, '动画提示词', prompt, '方案动画提示词'); fields.push(prompt); }
+    const apiOptions = select => { for (const [value, text] of [['auto', '自动匹配模型'], ['responses', 'Responses'], ['chat_completions', 'Chat Completions'], ['messages', 'Messages']]) option(select, value, text); };
     if (kind === 'fingerprint') {
       const options = node('div', undefined, 'editor-columns'); content.append(options); api = node('select'); tier = node('select');
-      for (const [value, text] of [['auto', '自动'], ['responses', 'Responses'], ['chat_completions', 'Chat'], ['messages', 'Messages']]) option(api, value, text);
+      apiOptions(api);
       for (const [value, text] of [['default', '默认'], ['flex', 'Flex'], ['fast', 'Fast'], ['ultrafast', 'Ultrafast']]) option(tier, value, text);
       field(options, '请求接口', api, '方案请求接口'); field(options, '服务档位', tier, '方案服务档位'); strict = node('input'); strict.type = 'checkbox'; strict.setAttribute('aria-label', '方案严格采样');
       const check = node('label', undefined, 'check-row'); check.append(strict, node('span', '严格采样')); content.append(check); fields.push(api, tier, strict);
+    } else {
+      api = node('select'); apiOptions(api); field(parameters, '请求接口', api, '方案请求接口'); fields.push(api);
     }
     const effortSection = node('section', undefined, 'phase-preset-efforts'), effortList = node('div', undefined, 'phase-preset-effort-list');
     effortSection.append(node('h3', '模型思考档位（可选）'), node('p', '只为需要单独指定档位的模型添加设置。这里的模型用于保存档位，不会勾选测试模型或账号。', 'help'), effortList); content.append(effortSection);
@@ -59,12 +62,12 @@ export function createPresetManager({ document, $, settingsUI, openDrawer, close
       const effortByModel = {};
       for (const row of effortRows) { if (!row.model.value || Object.hasOwn(effortByModel, row.model.value)) throw new Error('思考档位需选择模型，同一模型只能设置一次'); effortByModel[row.model.value] = row.effort.value; }
       return normalizeParameters(kind, { timeoutMs: milliseconds, maxTokens: numeric(tokens, '输出上限'), concurrency: numeric(concurrency, '每批并行数'),
-        ...(prompt ? { prompt: prompt.value } : {}), ...(api ? { api: api.value, serviceTier: tier.value, strict: strict.checked } : {}),
+        ...(prompt ? { prompt: prompt.value } : {}), ...(api ? { api: api.value, ...(tier ? { serviceTier: tier.value, strict: strict.checked } : {}) } : {}),
         ...(hasEffortMap || effortRows.length ? { effortByModel } : {}) }, { defaultPrompt: defaultPrompt() });
     };
     const writeParameters = value => {
       timeout.value = String(value.timeoutMs / 1000); tokens.value = String(value.maxTokens); concurrency.value = String(value.concurrency);
-      if (prompt) prompt.value = value.prompt; if (api) { api.value = value.api; tier.value = value.serviceTier; strict.checked = value.strict; }
+      if (prompt) prompt.value = value.prompt; if (api) api.value = value.api; if (tier) { tier.value = value.serviceTier; strict.checked = value.strict; }
       effortList.replaceChildren(); effortRows.length = 0; hasEffortMap = Object.hasOwn(value, 'effortByModel'); for (const [id, effort] of Object.entries(value.effortByModel || {})) addEffort(id, effort);
       for (const input of fields) input.removeAttribute('aria-invalid');
     };

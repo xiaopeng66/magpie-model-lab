@@ -23,6 +23,16 @@ async function chooseProvider(ui, id = "fixture") {
   control.value = id; await control.fire("change");
 }
 
+test("the request API selector has its own flexible row for longer interface labels", async () => {
+  const [html, css] = await Promise.all([
+    readFile(new URL("../ui/index.html", import.meta.url), "utf8"),
+    readFile(new URL("../ui/style.css", import.meta.url), "utf8"),
+  ]);
+  assert.match(html, /<div id="generation-api-row" class="option-row"><label for="generation-api">请求接口<\/label><select id="generation-api">[\s\S]*?<option value="chat_completions">Chat Completions<\/option>/);
+  assert.match(css, /#generation-api-row\s*\{\s*grid-template-columns:\s*minmax\(0,\s*1fr\);\s*gap:\s*4px;\s*\}/);
+  assert.match(css, /#generation-api-row select\s*\{\s*min-width:\s*0;\s*width:\s*100%;/);
+});
+
 test("a manually selected theme survives refresh without dropping the current view", async () => {
   const ui = await uiHarness({ bootstrap: boot([]), search: "?theme=dark&view=history&provider=fixture" });
   await chooseProvider(ui);
@@ -74,7 +84,34 @@ test("Generate button sends the selected model and prompt without a submit event
   input.checked = true; await input.fire("change");
   await ui.elements.get("generate").fire("click");
   assert.equal(requests.length, 1, "The sandbox blocks native submission, so a button click must send the request itself");
-  assert.deepEqual(requests[0], { prompt: "test", maxTokens: 64000, timeoutMs: 600000, concurrency: 2, models: [{ id: "fixture/one", effort: "" }] });
+  assert.deepEqual(requests[0], { prompt: "test", maxTokens: 64000, timeoutMs: 600000, concurrency: 2, api: "auto", models: [{ id: "fixture/one", effort: "" }] });
+});
+
+test("pelican and candy restore independent request interface settings when switching modes", async t => {
+  const settings = { revision: 0, manual: {
+    pelican: { prompt: "test", maxTokens: 64000, timeoutMs: 600000, concurrency: 2, api: "responses" },
+    candy: { maxTokens: 64000, timeoutMs: 600000, concurrency: 3, api: "messages" },
+    fingerprint: { maxTokens: 64000, timeoutMs: 600000, concurrency: 3, api: "auto", strict: false, serviceTier: "default" },
+  }, retention: { days: 7 }, progressNotice: { enabled: true }, presets: [] };
+  const ui = await uiHarness({ bootstrap: { ...boot([]), settings, settingsCapabilities: { memory: true }, candyAvailable: true } });
+  t.after(() => ui.closeStream());
+  await waitFor(() => !ui.elements.get("generate").disabled);
+
+  await ui.elements.get("candy-tab").fire("click");
+  assert.equal(ui.elements.get("generation-api").value, "messages");
+  ui.elements.get("generation-api").value = "chat_completions";
+  await ui.elements.get("generation-api").fire("change");
+
+  await ui.elements.get("current-tab").fire("click");
+  assert.equal(ui.elements.get("generation-api").value, "responses");
+  await ui.elements.get("candy-tab").fire("click");
+  assert.equal(ui.elements.get("generation-api").value, "chat_completions");
+
+  await ui.elements.get("fingerprint-tab").fire("click");
+  assert.equal(ui.elements.get("generation-api-row").hidden, true);
+  await ui.elements.get("current-tab").fire("click");
+  assert.equal(ui.elements.get("generation-api-row").hidden, false);
+  assert.equal(ui.elements.get("generation-api").value, "responses");
 });
 
 test("all providers are shown by default and model search still respects a chosen provider", async () => {

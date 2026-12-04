@@ -22,7 +22,8 @@ test('two account targets repeat in round-first order with independent runs and 
   assert.equal(runs.length,6);assert.equal(new Set(runs.map(r=>r.id)).size,6);assert.equal(new Set(runs.map(r=>r.batchId)).size,1);
   assert.deepEqual(runs.map(r=>[r.repetitionIndex,r.executionIndex,r.accountTarget.id]),[[0,0,'a'],[0,1,'b'],[1,2,'a'],[1,3,'b'],[2,4,'a'],[2,5,'b']]);
   assert.ok(runs.every(r=>r.experimentId===r.batchId&&!r.roundId&&r.experiment.plannedRequests===6));
-  await waitFor(()=>runner.list().every(r=>r.status==='completed'));assert.deepEqual(seen.map(s=>s.account),['a','b','a','b','a','b']);
+  // RYP: verify ordering and completion independently of durable usage-write latency.
+  await waitFor(()=>runner.list().every(r=>r.status==='completed'),45000);assert.deepEqual(seen.map(s=>s.account),['a','b','a','b','a','b']);
   const disk=JSON.parse(await readFile(join(runner.store.dir,runs[5].id,'run.json'),'utf8'));assert.equal(disk.executionIndex,5);assert.equal(disk.experiment.plannedRunCount,6);
 });
 

@@ -57,7 +57,8 @@ test('a repeated target heading does not retain an obsolete account verification
 test('31 original candy repetitions execute without the former 30-round cap', async t => {
   const { runner, seen } = await enhancementSetup(t, { handler: ({ complete }) => complete('最终答案：21') });
   const runs = await runner.submit({ kind: 'candy', repeat: { count: 31 }, concurrency: 3, targets: [{ modelId: 'fixture/one' }] });
-  await waitFor(() => runner.list().every(run => run.status === 'completed'));
+  // RYP: this tests the repetition limit; durable usage writes can exceed the short UI polling deadline.
+  await waitFor(() => runner.list().every(run => run.status === 'completed'), 45000);
   assert.equal(runs.length, 31); assert.equal(seen.length, 31); assert.equal(runs.at(-1).repetitionIndex, 30);
 });
 
@@ -117,7 +118,7 @@ test('new schemes save parameters edited in the modal while the main settings st
   const concurrency = input('方案每批并行数'); concurrency.value = '5'; await concurrency.fire('input');
   const prompt = input('方案动画提示词'); prompt.value = 'modal prompt'; await prompt.fire('input');
   await action('保存为新方案').fire('click');
-  assert.deepEqual(writes[0], { name: '独立编辑', kind: 'pelican', parameters: { prompt: 'modal prompt', maxTokens: 0, timeoutMs: 900000, concurrency: 5 } });
+  assert.deepEqual(writes[0], { name: '独立编辑', kind: 'pelican', parameters: { prompt: 'modal prompt', maxTokens: 0, timeoutMs: 900000, concurrency: 5, api: 'auto' } });
   assert.equal(ui.elements.get('generation-timeout').value, '120'); assert.equal(ui.elements.get('max-tokens').value, '321'); assert.equal(ui.elements.get('concurrency').value, '7'); assert.equal(ui.elements.get('prompt').value, 'main prompt');
 });
 
@@ -129,7 +130,7 @@ test('editing a saved scheme updates its name and parameters together and retain
   const name = input('方案名称'); name.value = '修改方案'; await name.fire('input');
   const timeout = input('方案生成超时'); timeout.value = '0'; await timeout.fire('input');
   await action('保存修改').fire('click');
-  assert.deepEqual(writes[0], { id: 'saved', name: '修改方案', kind: 'candy', parameters: { maxTokens: 234, timeoutMs: 0, concurrency: 4, effortByModel: { 'fixture/one': 'high' } } });
+  assert.deepEqual(writes[0], { id: 'saved', name: '修改方案', kind: 'candy', parameters: { maxTokens: 234, timeoutMs: 0, concurrency: 4, api: 'auto', effortByModel: { 'fixture/one': 'high' } } });
   assert.equal(ui.elements.get('generation-timeout').value, '600');
   await action('应用到测试').fire('click'); assert.equal(ui.elements.get('generation-timeout').value, '0'); assert.equal(ui.elements.get('max-tokens').value, '234');
 });

@@ -55,7 +55,9 @@ test("preset management uses the existing drawer and sends a parameter snapshot 
   } });
   await waitFor(() => !ui.elements.get("manage-presets").hidden); await ui.elements.get("manage-presets").fire("click");
   const controls = ui.descendants(ui.elements.get("drawer-content")), name = controls.find(e => e.getAttribute("aria-label") === "方案名称"); name.value = "Animation"; await name.fire("input");
+  const requestApi = controls.find(e => e.getAttribute("aria-label") === "方案请求接口"); requestApi.value = "messages"; await requestApi.fire("change");
   await ui.descendants(ui.elements.get("drawer-footer"), "button").find(e => e.textContent === "保存为新方案").fire("click"); assert.equal(saved.kind, "pelican"); assert.equal(saved.parameters.timeoutMs, 600000); assert.equal(saved.parameters.prompt, "animate"); assert.equal(Object.hasOwn(saved, "models"), false); assert.equal(Object.hasOwn(saved.parameters, "account"), false);
+  assert.equal(saved.parameters.api, "messages");
 });
 
 for (const action of ['new', 'switch', 'delete']) for (const cancel of ['button', 'Escape'])

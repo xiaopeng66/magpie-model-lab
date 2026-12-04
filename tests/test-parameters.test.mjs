@@ -4,15 +4,24 @@ import { normalizeParameters, parameterDefaults, generationTimeout } from "../li
 import * as timeoutHelpers from "../lib/test-parameters.mjs";
 
 test("each mode preserves zero limits and independent defaults", () => {
-  assert.deepEqual(normalizeParameters("candy", { maxTokens: 0, timeoutMs: 0, concurrency: 0 }), { maxTokens: 0, timeoutMs: 0, concurrency: 0 });
+  assert.deepEqual(normalizeParameters("candy", { maxTokens: 0, timeoutMs: 0, concurrency: 0 }), { maxTokens: 0, timeoutMs: 0, concurrency: 0, api: "auto" });
   assert.equal(parameterDefaults("pelican", "animate").concurrency, 2);
   assert.equal(parameterDefaults("fingerprint").concurrency, 3);
   assert.equal(parameterDefaults("candy").timeoutMs, 600000);
   assert.equal(generationTimeout(2147483647), 2147483647);
   for (const value of [null, -1, .5, "600000", NaN, Infinity, 2147483648]) assert.throws(() => generationTimeout(value), e => e.status === 400);
 });
+test("generation modes default to automatic interface selection and accept explicit overrides", () => {
+  for (const kind of ["pelican", "candy"]) {
+    assert.equal(parameterDefaults(kind).api, "auto");
+    const base = kind === "pelican" ? { prompt: "animate" } : {};
+    assert.equal(normalizeParameters(kind, base).api, "auto");
+    for (const api of ["responses", "chat_completions", "messages"]) assert.equal(normalizeParameters(kind, { ...base, api }).api, api);
+    assert.throws(() => normalizeParameters(kind, { api: "unknown" }), error => error.status === 400);
+  }
+});
 test("settings reject targets, incompatible fields and malformed parameter values", () => {
-  for (const patch of [{ maxTokens: null }, { concurrency: "3" }, { account: "x" }, { models: [] }, { prompt: "fixed" }, { api: "responses" }]) {
+  for (const patch of [{ maxTokens: null }, { concurrency: "3" }, { account: "x" }, { models: [] }, { prompt: "fixed" }, { api: "bogus" }]) {
     assert.throws(() => normalizeParameters("candy", patch), e => e.status === 400);
   }
   assert.throws(() => normalizeParameters("pelican", { prompt: " " }, { defaultPrompt: "ok" }), e => e.status === 400);

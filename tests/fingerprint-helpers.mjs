@@ -55,6 +55,7 @@ export async function fingerprintGateway(t, { handler, models = ["responses", "c
     const chunk = value => res.write(`data: ${JSON.stringify(value)}\n\n`);
     const complete = (reply = numberReply(), finish = "stop", json = false) => {
       const body = url.pathname === "/v1/responses" ? { id: "r-test", model: payload.model, status: finish === "stop" ? "completed" : "incomplete",
+        ...(finish === "stop" ? {} : { incomplete_details: { reason: finish === "length" ? "max_output_tokens" : "content_filter" } }),
         output: [{ type: "message", content: [{ type: "output_text", text: reply }] }], usage: { input_tokens: 20, output_tokens: 400, total_tokens: 420 } }
         : url.pathname === "/v1/messages" ? { id: "r-test", model: payload.model, content: [{ type: "text", text: reply }], stop_reason: finish === "stop" ? "end_turn" : finish, usage: { input_tokens: 20, output_tokens: 400 } }
         : { id: "r-test", model: payload.model, choices: [{ index: 0, message: { content: reply }, finish_reason: finish }], usage: { prompt_tokens: 20, completion_tokens: 400, total_tokens: 420 } };
