@@ -92,7 +92,7 @@ export function createPresetManager({ document, $, settingsUI, openDrawer, close
       selectedId = id; dirty = false; pick.value = id; status.textContent = id ? '可直接修改名称和参数，完成后保存修改。' : '填写方案名称与参数，保存为新方案。';
     };
     const fresh = button('新建方案', runAction(() => choose(''))), apply = button('应用到测试', runAction(async () => {
-      if (!selectedId || dirty) return; await settingsUI.loadPreset(selectedId, { isCurrent: () => panel === current }); if (panel === current) status.textContent = '方案已应用到主界面，可继续调整测试参数。';
+      if (!selectedId || dirty) return; const applied = await settingsUI.loadPreset(selectedId, { isCurrent: () => panel === current }); if (applied && panel === current) status.textContent = '方案已应用到主界面，可继续调整测试参数。';
     })), remove = button('删除方案', runAction(async () => {
       const wanted = selectedId; if (!wanted) return;
       if (!await confirmAction('删除方案', `删除“${name.value}”？`, '确认删除') || panel !== current) return;

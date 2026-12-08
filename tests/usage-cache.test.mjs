@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { mergeUsage, sumUsage, tokenUsage, usageBreakdown } from '../lib/usage.mjs';
 import { UsageLedger } from '../lib/usage-ledger.mjs';
 import { Gateway } from '../lib/gateway.mjs';
+import { summary } from '../lib/result.mjs';
 import { sampleFingerprint } from '../lib/fingerprint-sample.mjs';
 import { temporary, fakeGateway, startTestServer, waitFor } from './helpers.mjs';
 import { fingerprintGateway, numberReply } from './fingerprint-helpers.mjs';
@@ -36,6 +37,48 @@ for (const [label, usage, total] of [
 test('sanitizing a malformed native cache count does not turn unknown total usage into a smaller total', () => {
   const usage = mergeUsage(null, { input_tokens: 10, output_tokens: 4, cache_read_input_tokens: -1 });
   assert.equal(tokenUsage({ usage }).total, null);
+});
+
+test('cumulative usage ignores unbounded top-level and detail keys while preserving supported counters', () => {
+  const unknown = 'unknown-' + 'u'.repeat(1024 * 1024);
+  const input = { prompt_tokens: 10, completion_tokens: 0, total_tokens: 10, [unknown]: 1,
+    prompt_tokens_details: { cached_tokens: 0, audio_tokens: 2, cache_write_tokens: 3, [unknown]: 2 },
+    completion_tokens_details: { reasoning_tokens: 0, accepted_prediction_tokens: 4, rejected_prediction_tokens: 5, [unknown]: 3 } };
+  const original = JSON.stringify(input), first = mergeUsage(null, input);
+  assert.equal(Object.hasOwn(first, unknown), false, 'Unknown top-level counters must be discarded');
+  assert.deepEqual(first, { prompt_tokens: 10, completion_tokens: 0, total_tokens: 10,
+    prompt_tokens_details: { cached_tokens: 0, audio_tokens: 2, cache_write_tokens: 3 },
+    completion_tokens_details: { reasoning_tokens: 0, accepted_prediction_tokens: 4, rejected_prediction_tokens: 5 } });
+  assert.equal(JSON.stringify(input), original, 'Sanitizing must not modify an upstream frame');
+  let accumulated = first;
+  for (let frame = 0; frame < 100; frame++) accumulated = mergeUsage(accumulated, {
+    ['extension-' + frame]: frame, input_tokens_details: { ['extension-' + frame]: frame, cached_tokens: 7 }, output_tokens: 15,
+  });
+  assert.deepEqual(accumulated, { ...first, input_tokens_details: { cached_tokens: 7 }, output_tokens: 15 });
+  assert.ok(Buffer.byteLength(JSON.stringify(accumulated)) < 1024, 'Retained metadata cannot grow with the number of frames');
+});
+
+test('usage normalization also removes unknown keys from a previous snapshot and preserves native cache semantics', () => {
+  const unknown = 'legacy-' + 'x'.repeat(4096);
+  const previous = { [unknown]: 2, input_tokens: 20, cache_read_input_tokens: 0, cache_creation_input_tokens: 5,
+    output_tokens_details: { reasoning_tokens: 0, [unknown]: 3 } };
+  assert.deepEqual(mergeUsage(previous, null), { input_tokens: 20, cache_read_input_tokens: 0, cache_creation_input_tokens: 5,
+    output_tokens_details: { reasoning_tokens: 0 } });
+  const next = mergeUsage(previous, { cache_read_input_tokens: -1, output_tokens: 4, prompt_cache_hit_tokens: 0, prompt_cache_miss_tokens: 20 });
+  assert.equal(next.cache_read_input_tokens, 0); assert.equal(usageBreakdown(next).input, 25);
+  assert.equal(usageBreakdown(next).total, 29); assert.equal(Object.hasOwn(next, unknown), false);
+  assert.deepEqual(sumUsage([{ usage: { ...next, [unknown]: 9 } }]), next);
+});
+
+test('historical summary usage stays bounded without erasing explicit unknown aggregate counters', () => {
+  const unknown = 'legacy-' + 'u'.repeat(256 * 1024), usage = { total_tokens: null, prompt_tokens: 10, completion_tokens: 0, [unknown]: 1,
+    completion_tokens_details: { reasoning_tokens: null, accepted_prediction_tokens: 0, [unknown]: 2 } };
+  const before = JSON.stringify(usage), value = summary({ kind: 'candy', status: 'completed', usage });
+  assert.equal(Object.hasOwn(value.usage, unknown), false);
+  assert.deepEqual(value.usage, { total_tokens: null, prompt_tokens: 10, completion_tokens: 0,
+    completion_tokens_details: { reasoning_tokens: null, accepted_prediction_tokens: 0 } });
+  assert.deepEqual(value.tokens, { reasoning: null, output: 0, total: 10, partial: [] });
+  assert.equal(JSON.stringify(usage), before, 'The raw historical record is not mutated for display');
 });
 
 test('fingerprint aggregation retains unknown native cache fields in any sample order', () => {
@@ -150,4 +193,28 @@ test('the daily usage API delivers cached Token details for an actual isolated g
   assert.equal(value.tokenDetails?.cacheRead, 800);
   assert.equal(value.tokens, 1100); assert.equal(value.tokenDetails.input, 1000); assert.equal(value.tokenDetails.output, 100);
   assert.equal(value.tokenDetails.cacheHitRate, .8); assert.equal(value.tokenDetails.cacheCoverageRequests, 1);
+});
+
+test('unknown streamed usage fields never reach persisted runs or lightweight history summaries', async t => {
+  const dir = await temporary(t), unknown = 'frame-' + 'u'.repeat(1024 * 1024);
+  const upstream = await fakeGateway(t, ({ res, chunk }) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    chunk({ choices: [{ delta: { content: '最终答案：21' } }] });
+    for (let index = 0; index < 5; index++) chunk({ usage: { [unknown + index]: index,
+      output_tokens_details: { [unknown + index]: index, reasoning_tokens: 0 } } });
+    chunk({ choices: [{ delta: {}, finish_reason: 'stop' }], usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 } });
+    res.end('data: [DONE]\n\n');
+  });
+  const service = await startTestServer({ port: 0, dataDir: dir, gatewayUrl: upstream.url }); t.after(() => service.close());
+  const page = await (await fetch(service.url)).text(), headers = { 'content-type': 'application/json', 'x-pelican-token': page.match(/name="pelican-token" content="([^"]+)"/)[1] };
+  const created = await fetch(service.url + 'api/runs', { method: 'POST', headers, body: JSON.stringify({ kind: 'candy', models: [{ id: 'fixture/one' }] }) });
+  assert.equal(created.status, 201); const id = (await created.json()).runs[0].id;
+  await waitFor(async () => (await (await fetch(service.url + 'api/runs/' + id, { headers })).json()).status === 'completed');
+  const stored = await readFile(join(dir, id, 'run.json'), 'utf8'), record = JSON.parse(stored);
+  assert.equal(record.content, '最终答案：21');
+  assert.ok(Buffer.byteLength(JSON.stringify(record.usage)) < 4096, 'Unknown streaming fields must not accumulate in usage');
+  assert.deepEqual(record.usage, { input_tokens: 10, output_tokens: 5, total_tokens: 15, output_tokens_details: { reasoning_tokens: 0 } });
+  assert.ok(Buffer.byteLength(stored) < 16384, 'Metadata stays bounded independently of streamed unknown usage');
+  const listed = await (await fetch(service.url + 'api/runs', { headers })).json();
+  assert.deepEqual(listed.runs[0].usage, record.usage); assert.ok(Buffer.byteLength(JSON.stringify(listed)) < 16384);
 });

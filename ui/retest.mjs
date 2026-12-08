@@ -1,5 +1,6 @@
 import { failureInfo } from "../lib/diagnostics.mjs";
 import { accountLabel } from '../lib/targets.mjs';
+import { readGrade } from '../lib/suites.mjs';
 
 export async function openRetestDrawer({ document, openDrawer, closeDrawer, api, runIds, origin, names, kindLabel, onCreated, onSubmitting, onError }) {
   const node = (tag, className = "", value) => { const element = document.createElement(tag); element.className = className; if (value !== undefined) element.textContent = value; return element; };
@@ -64,11 +65,12 @@ export async function openRetestDrawer({ document, openDrawer, closeDrawer, api,
       if (round) identity.append(node("span", "help retest-round", round));
       control.setAttribute("aria-label", [`复测 ${name}`, provider, round].filter(Boolean).join(" · ")); heading.append(control, identity);
       const result = node("span", "retest-original-result", ({ queued: "排队中", running: "生成中", completed: "已完成", error: "请求失败", invalid: "无效输出", truncated: "输出截断", cancelled: "已取消", interrupted: "已中断" })[item.run.status] || "—");
-      if (item.run.status === "completed" && item.kind === "candy") text(result, ({ match: "命中 · 21", mismatch: `答错 · ${item.run.candy?.answer ?? "—"}`, review: "待复核" })[item.run.candy?.verdict] || "待复核");
+      const grade = readGrade(item.run);
+      if (item.run.status === "completed" && item.kind === "candy") text(result, ({ match: `命中 · ${grade?.expected ?? 21}`, mismatch: `答错 · ${grade?.answer ?? "—"}`, review: "待复核" })[grade?.verdict] || "待复核");
       const diagnostic = failureInfo(item.run);
       if (diagnostic && item.run.status !== "completed") text(result, diagnostic.label);
-      result.dataset.tone = diagnostic?.tone || (["error", "invalid"].includes(item.run.status) ? "error" : item.abnormal ? "warning" : item.run.status === "completed" && item.run.candy?.verdict === "mismatch" ? "error" :
-        item.run.status === "completed" && item.run.candy?.verdict === "match" ? "success" : "muted");
+      result.dataset.tone = diagnostic?.tone || (["error", "invalid"].includes(item.run.status) ? "error" : item.abnormal ? "warning" : item.run.status === "completed" && grade?.verdict === "mismatch" ? "error" :
+        item.run.status === "completed" && grade?.verdict === "match" ? "success" : "muted");
       heading.append(result); root.append(heading);
       if (diagnostic?.abnormal) root.append(node("p", "help retest-cause-advice", diagnostic.advice));
       if (item.conditions) {

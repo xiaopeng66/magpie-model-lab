@@ -314,8 +314,8 @@ import { createChangelog } from './changelog.mjs';
     presetManager.updateCatalog();
   }
   $("preset-select").addEventListener("change", async () => {
-    const id = $("preset-select").value; if (!id) return;
-    try { await settingsUI.loadPreset(id); error(""); }
+    const id = $("preset-select").value;
+    try { if (await settingsUI.loadPreset(id, { isCurrent: () => $("preset-select").value === id })) error(""); }
     catch (err) { error(err.message); }
   });
   $("manage-presets").addEventListener("click", () => presetManager.open());

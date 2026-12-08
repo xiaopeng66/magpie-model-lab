@@ -264,7 +264,7 @@ globalThis.createFavoritesUI = function ({ $, node, text, button, iconButton, ap
           root.append(heading, lane); row = { root, lane, schedule, signature, slots: new Map() }; animationRows.set(favorite.id, row); lane.addEventListener("scroll", updateGalleryButtons);
           for (const slot of slots) { const cell = node("div", "animation-slot"), time = node("div", "animation-time", slot.label), body = node("div", "animation-slot-body"); cell.append(time, body); lane.append(cell); row.slots.set(slot.key, { cell, body, placeholder: null }); }
         }
-        row.schedule.update(plan);
+        row.schedule.update(plan, favorite);
         for (const slot of slots) {
           const target = row.slots.get(slot.key);
           if (slot.run) { target.placeholder?.remove(); target.placeholder = null; ids.push(slot.run.id); targets.set(slot.run.id, target.body); }

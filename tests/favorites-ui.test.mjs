@@ -105,6 +105,40 @@ test("the animation gallery keeps the plan entry but hides empty lanes and timin
   assert.equal(ui.descendants(gallery).filter(element => element.className === 'card-plan-summary' && element.textContent.startsWith('暂无计划')).length, 1);
 });
 
+test("changing only an animation plan API updates the retained gallery summary without rebuilding its lane", async t => {
+  const animationFavorite = { ...favorite, generationApis: { candy: "auto", pelican: "chat_completions" } };
+  const animationPlan = { ...plan, kinds: ["pelican"], name: "动画", times: ["09:00"], today: { date: "2026-12-08", timeZone: "UTC", slots: [
+    { key: "unchanged-slot", label: "09:00", state: "waiting", at: "2026-12-08T09:00:00Z" },
+  ] } };
+  let state = { ...boot.favorites, favorites: [animationFavorite], plans: [animationPlan] }, saved;
+  const ui = await uiHarness({ bootstrap: { ...boot, runs: [], favorites: state }, search: "?view=favorites&automatic=pelican", favorites: async (path, body) => {
+    if (path === "api/schedules/save") {
+      saved = body;
+      state = { ...state, favorites: [{ ...state.favorites[0], generationApis: { ...state.favorites[0].generationApis, pelican: body.parameters.api } }] };
+      return { plan: animationPlan };
+    }
+    return state;
+  } });
+  t.after(() => ui.closeStream());
+  const gallery = ui.elements.get("favorite-results");
+  const summary = () => ui.descendants(gallery).find(element => element.className === "card-plan-summary");
+  await waitFor(summary); const row = gallery.children[0], lane = ui.descendants(row).find(element => element.className === "animation-lane");
+  ui.flushFrames(); lane.scrollLeft = 123;
+  assert.equal(summary().textContent, "09:00 · Chat Completions");
+  const settings = () => ui.descendants(gallery, "button").find(control => control.getAttribute("aria-label") === "设置 Fixture 的动画计划");
+  await settings().fire("click");
+  const api = ui.descendants(ui.elements.get("drawer-content"), "select").find(control => control.getAttribute("aria-label") === "请求接口");
+  api.value = "responses"; await api.fire("change");
+  await ui.descendants(ui.elements.get("drawer-footer"), "button").find(control => control.textContent === "保存计划").fire("click");
+  assert.equal(saved.parameters.api, "responses");
+  assert.equal(summary().textContent, "09:00 · Responses");
+  assert.equal(gallery.children[0], row);
+  assert.equal(ui.descendants(row).find(element => element.className === "animation-lane"), lane);
+  assert.equal(lane.scrollLeft, 123);
+  await settings().fire("click");
+  assert.equal(ui.descendants(ui.elements.get("drawer-content"), "select").find(control => control.getAttribute("aria-label") === "请求接口").value, "responses");
+});
+
 test("automatic models paginate without a model ceiling and preserve cards during unrelated updates", async () => {
   const favorites = Array.from({ length: 61 }, (_, index) => ({ ...favorite, id: `favorite-${index}`, modelId: `fixture/${index}`, modelName: `Model ${index}` }));
   const ui = await uiHarness({ bootstrap: { ...boot, runs: [], favorites: { ...boot.favorites, favorites } } });

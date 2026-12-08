@@ -5,6 +5,149 @@ import { parameterDefaults } from "../lib/test-parameters.mjs";
 import { uiHarness } from "./ui-harness.mjs";
 import { waitFor } from "./helpers.mjs";
 
+const pendingPreset = () => {
+  let resolve, reject;
+  const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+};
+const presetState = () => ({ revision: 0,
+  manual: Object.fromEntries(["pelican", "candy", "fingerprint"].map(kind => [kind, parameterDefaults(kind, "animate")])),
+  retention: { days: 7 }, progressNotice: { enabled: true },
+  presets: [111, 222].map((maxTokens, index) => ({ id: ["a", "b"][index], name: ["A", "B"][index], kind: "pelican", parameters: { ...parameterDefaults("pelican", "animate"), maxTokens } })) });
+async function presetApplication(t) {
+  const state = presetState(), reads = [], writes = [];
+  const ui = await uiHarness({ bootstrap: { models: [], runs: [], defaultPrompt: "animate", candyAvailable: true, settings: state, settingsCapabilities: { memory: true, presets: true } },
+    settings: async (path, options) => {
+      if (!options.body) { const read = pendingPreset(); reads.push(read); return read.promise; }
+      assert.equal(path, "api/settings/save");
+      const { patch } = JSON.parse(options.body); writes.push(patch); state.revision++;
+      if (patch.manual) Object.assign(state.manual, patch.manual);
+      return { revision: state.revision, changed: patch };
+    } });
+  t.after(() => ui.closeStream());
+  await waitFor(() => !ui.elements.get("manage-presets").hidden);
+  return { ui, reads, writes, state,
+    choose(id) { ui.elements.get("preset-select").value = id; return ui.elements.get("preset-select").fire("change"); },
+    release(index) { reads[index].resolve({ settings: structuredClone(state) }); },
+    async saveDraft() {
+      const timer = [...ui.timers].find(([, callback]) => callback.name === "pump");
+      assert.ok(timer, "An edited draft must schedule its normal save"); ui.runTimer(timer[0]);
+      await waitFor(() => writes.length && ui.elements.get("settings-save-status").textContent === "参数已保存到本地");
+      return writes.at(-1).manual.pelican.maxTokens;
+    },
+  };
+}
+
+test("the main preset selector keeps the latest selection when older reads finish last", async t => {
+  const f = await presetApplication(t), first = f.choose("a"); await waitFor(() => f.reads.length === 1);
+  const second = f.choose("b"); await waitFor(() => f.reads.length === 2);
+  f.release(1); await second; assert.equal(f.ui.elements.get("max-tokens").value, "222");
+  f.release(0); await first;
+  assert.equal(f.ui.elements.get("preset-select").value, "b");
+  assert.equal(f.ui.elements.get("max-tokens").value, "222");
+  assert.equal(await f.saveDraft(), 222);
+});
+
+for (const older of ["success", "failure"]) test(`a newer preset failure is not replaced or cleared by an older ${older}`, async t => {
+  const f = await presetApplication(t), initial = f.ui.elements.get("max-tokens").value;
+  const first = f.choose("a"); await waitFor(() => f.reads.length === 1);
+  const second = f.choose("b"); await waitFor(() => f.reads.length === 2);
+  f.reads[1].reject(new Error("Latest B read failed")); await second;
+  assert.equal(f.ui.elements.get("form-error").textContent, "Latest B read failed");
+  if (older === "success") f.release(0); else f.reads[0].reject(new Error("Obsolete A read failed"));
+  await first;
+  assert.equal(f.ui.elements.get("max-tokens").value, initial);
+  assert.equal(f.ui.elements.get("form-error").textContent, "Latest B read failed");
+});
+
+test("an obsolete preset failure cannot replace the latest successful selection", async t => {
+  const f = await presetApplication(t), first = f.choose("a"); await waitFor(() => f.reads.length === 1);
+  const second = f.choose("b"); await waitFor(() => f.reads.length === 2);
+  f.release(1); await second; f.reads[0].reject(new Error("Obsolete A read failed")); await first;
+  assert.equal(f.ui.elements.get("max-tokens").value, "222");
+  assert.equal(f.ui.elements.get("form-error").hidden, true);
+});
+
+for (const roundTrip of [false, true]) test(`a pending preset cannot overwrite a newer input${roundTrip ? " after leaving and returning to its mode" : ""}`, async t => {
+  const f = await presetApplication(t), loading = f.choose("a"); await waitFor(() => f.reads.length === 1);
+  if (roundTrip) { await f.ui.elements.get("candy-tab").fire("click"); await f.ui.elements.get("current-tab").fire("click"); }
+  f.ui.elements.get("max-tokens").value = "333"; await f.ui.elements.get("max-tokens").fire("input");
+  f.release(0); await loading;
+  assert.equal(f.ui.elements.get("max-tokens").value, "333");
+  assert.equal(await f.saveDraft(), 333);
+  assert.equal(f.ui.elements.get("form-error").hidden, true);
+});
+
+for (const older of ["success", "failure"]) test(`clearing the preset selector cancels a pending ${older} without changing current fields`, async t => {
+  const f = await presetApplication(t), initial = f.ui.elements.get("max-tokens").value;
+  const loading = f.choose("a"); await waitFor(() => f.reads.length === 1); await f.choose("");
+  if (older === "success") f.release(0); else f.reads[0].reject(new Error("Cleared A read failed"));
+  await loading;
+  assert.equal(f.ui.elements.get("preset-select").value, "");
+  assert.equal(f.ui.elements.get("max-tokens").value, initial);
+  assert.equal(f.ui.elements.get("form-error").hidden, true);
+  assert.equal(f.writes.length, 0);
+});
+
+test("a direct preset load respects caller cancellation and later mode changes without stale errors", async () => {
+  for (const cancel of ["caller", "mode", "dispose"]) {
+    const pending = pendingPreset(), state = presetState(); let fields, current = true;
+    const ui = createSettingsUI({ api: () => pending.promise, readFields: () => fields, writeFields: value => { fields = value; } });
+    ui.load(state, { memory: true, presets: true });
+    const loading = ui.loadPreset("a", { isCurrent: () => current });
+    if (cancel === "caller") current = false;
+    if (cancel === "mode") { ui.switchKind("candy"); ui.switchKind("pelican"); }
+    if (cancel === "dispose") ui.dispose();
+    pending.resolve({ settings: state });
+    assert.equal(await loading, null);
+    assert.equal(fields.maxTokens, 64000); ui.dispose();
+  }
+});
+
+test("an edit made after a completed preset load is saved normally", async t => {
+  const f = await presetApplication(t), loading = f.choose("a"); await waitFor(() => f.reads.length === 1);
+  f.release(0); await loading; assert.equal(f.ui.elements.get("max-tokens").value, "111");
+  f.ui.elements.get("max-tokens").value = "333"; await f.ui.elements.get("max-tokens").fire("input");
+  assert.equal(await f.saveDraft(), 333);
+});
+
+test("a pending preset read cannot apply a snapshot older than an acknowledged settings save", async () => {
+  const state = presetState(), stale = structuredClone(state), reads = [];
+  let fields;
+  const ui = createSettingsUI({ readFields: () => fields, writeFields: value => { fields = value; },
+    timers: { setTimeout: () => 0, clearTimeout: () => {} }, api: async (path, options) => {
+      if (!options.body) { const read = pendingPreset(); reads.push(read); return read.promise; }
+      assert.equal(path, "api/settings/save");
+      const { patch } = JSON.parse(options.body); state.revision++;
+      state.presets[0] = patch.presetUpsert;
+      return { revision: state.revision, changed: {}, preset: state.presets[0] };
+    } });
+  ui.load(state, { memory: true, presets: true });
+  const loading = ui.loadPreset("a"); await waitFor(() => reads.length === 1);
+  const result = await ui.savePatch({ presetUpsert: { ...state.presets[0], parameters: { ...state.presets[0].parameters, maxTokens: 222 } } });
+  assert.equal(result.state, "saved"); assert.equal(ui.snapshot().revision, 1);
+  reads[0].resolve({ settings: stale });
+  assert.equal(await loading, null); assert.equal(fields.maxTokens, 64000);
+  assert.equal(ui.snapshot().presets[0].parameters.maxTokens, 222);
+  const current = ui.loadPreset("a"); await waitFor(() => reads.length === 2); reads[1].resolve({ settings: structuredClone(state) });
+  assert.equal((await current).maxTokens, 222); assert.equal(fields.maxTokens, 222);
+  ui.dispose();
+});
+
+test("the preset manager does not announce an application cancelled by a newer settings refresh", async t => {
+  const f = await presetApplication(t), opening = f.ui.elements.get("manage-presets").fire("click");
+  await waitFor(() => f.reads.length === 1); f.release(0); await opening;
+  const controls = () => f.ui.descendants(f.ui.elements.get("drawer-content"));
+  const pick = controls().find(control => control.getAttribute("aria-label") === "选择方案");
+  pick.value = "a"; const choosing = pick.fire("change"); await waitFor(() => f.reads.length === 2); f.release(1); await choosing;
+  const applying = controls().find(control => control.tagName === "BUTTON" && control.textContent === "应用到测试").fire("click");
+  await waitFor(() => f.reads.length === 3);
+  f.ui.event("settings_changed", { revision: 1 }); await waitFor(() => f.reads.length === 4);
+  f.release(3); f.release(2); await applying;
+  assert.equal(f.ui.elements.get("max-tokens").value, "64000");
+  assert.equal(controls().find(control => control.id === "phase-preset-status").textContent.includes("已应用"), false);
+});
+
 test("loading a preset copies its parameters; deleting the source cannot mutate current or captured parameters", async () => {
   const state = { revision: 0, manual: Object.fromEntries(["pelican", "candy", "fingerprint"].map(k => [k, parameterDefaults(k, "animate")])), presets: [{ id: "preset", kind: "candy", name: "Long", parameters: { maxTokens: 0, timeoutMs: 1800000, concurrency: 1 } }] };
   let fields; const ui = createSettingsUI({ api: async () => ({ settings: state }), readFields: () => fields, writeFields: value => { fields = value; } });

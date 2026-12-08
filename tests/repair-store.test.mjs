@@ -5,6 +5,7 @@ import { mkdir, writeFile, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { RunStore } from "../lib/store.mjs";
 import { failureInfo } from "../lib/diagnostics.mjs";
+import { summary } from "../lib/result.mjs";
 import { temporary, fakeGateway, startTestServer } from "./helpers.mjs";
 
 test("A100-002: malformed optional samples are isolated without breaking healthy list, bootstrap or detail", async t => {
@@ -50,4 +51,89 @@ for (const active of [true, false]) test(`startup repair write failure keeps ${a
   const recovered = new RunStore(dir); await recovered.init();
   assert.equal((await recovered.get(id)).status, active ? "interrupted" : "completed");
   assert.ok(recovered.sizes.get(id) >= Buffer.byteLength(await readFile(path, "utf8")), "Export and retention budgets include the repaired file's formatted metadata");
+});
+
+test('optional fingerprint thought counters cannot coerce strings, throw or corrupt aggregate counts', () => {
+  for (const value of [{ toString: null }, ['12'], '12', -1, 1.5, Number.MAX_SAFE_INTEGER + 1, null, undefined]) {
+    const run = { kind: 'fingerprint', samples: [{ state: 'complete', raw_text: '1,2', reasoningChars: value },
+      { state: 'complete', raw_text: '3,4', reasoningChars: 4 }, { state: 'complete', raw_text: '5,6', reasoningChars: 0 }] };
+    assert.equal(summary(run).reasoningChars, 4, 'Only nonnegative safe integer counts may contribute');
+    assert.equal(summary(run).contentChars, 9);
+  }
+  assert.equal(summary({ kind: 'fingerprint', samples: [{ state: 'complete', reasoningChars: 0 }, { state: 'complete', reasoningChars: 5 }] }).reasoningChars, 5);
+  assert.equal(summary({ kind: 'fingerprint', samples: [{ state: 'complete', reasoningChars: Number.MAX_SAFE_INTEGER }, { state: 'complete', reasoningChars: 0 }] }).reasoningChars, Number.MAX_SAFE_INTEGER);
+  assert.equal(summary({ kind: 'fingerprint', samples: [{ state: 'complete', reasoningChars: Number.MAX_SAFE_INTEGER }, { state: 'complete', reasoningChars: 1 }] }).reasoningChars, null, 'An unrepresentable aggregate remains unknown rather than displaying a rounded count');
+});
+
+test('malformed optional fingerprint thought counts remain visible after restart and HTTP detail preserves original records', async t => {
+  const dir = await temporary(t), base = { kind: 'fingerprint', status: 'completed', createdAt: new Date().toISOString(), model: 'fixture/one',
+    challenges: Array.from({ length: 3 }, () => ({ prompt: 'synthetic', expected_count: 3 })),
+    samples: Array.from({ length: 3 }, () => ({ state: 'complete', raw_text: '1,2,3', text: '1,2,3', count: 3, expected_count: 3, reasoningChars: 2 })) };
+  const originals = [];
+  for (const value of [0, { toString: null }, 'not-a-count']) {
+    const run = { ...structuredClone(base), id: randomUUID() }; run.samples[0].reasoningChars = value;
+    const path = join(dir, run.id, 'run.json'), bytes = JSON.stringify(run); await mkdir(join(dir, run.id)); await writeFile(path, bytes);
+    originals.push({ run, path, bytes });
+  }
+  const store = new RunStore(dir), recovery = await store.init();
+  assert.equal(recovery.unreadable, 0); assert.equal(store.list().length, 3);
+  for (const { run } of originals) {
+    assert.equal(store.list().find(item => item.id === run.id).reasoningChars, 4);
+    assert.deepEqual((await store.get(run.id)).samples, run.samples, 'Detail preserves optional raw metadata rather than rewriting the record');
+  }
+  const upstream = await fakeGateway(t), service = await startTestServer({ port: 0, dataDir: dir, gatewayUrl: upstream.url }); t.after(() => service.close());
+  const token = (await (await fetch(service.url)).text()).match(/name="pelican-token" content="([a-f0-9]+)"/)[1], headers = { 'x-pelican-token': token };
+  const list = await fetch(service.url + 'api/runs', { headers }); assert.equal(list.status, 200); assert.equal((await list.json()).runs.length, 3);
+  for (const { run, path, bytes } of originals) {
+    const response = await fetch(service.url + 'api/runs/' + run.id, { headers }); assert.equal(response.status, 200);
+    const detail = await response.json(); assert.equal(detail.reasoningChars, 4); assert.deepEqual(detail.samples, run.samples);
+    assert.equal(await readFile(path, 'utf8'), bytes, 'Read/recovery must not change the original saved answer');
+  }
+  assert.equal(upstream.seen.requests.length, 0);
+});
+
+test('legacy run and fingerprint usage are bounded on recovery and HTTP reads without changing source bytes', async t => {
+  const dir = await temporary(t), unknown = 'legacy-' + 'u'.repeat(256 * 1024);
+  const usage = { prompt_tokens: 10, completion_tokens: 0, total_tokens: null, [unknown]: 1,
+    completion_tokens_details: { reasoning_tokens: null, accepted_prediction_tokens: 0, [unknown]: 2 } };
+  const sampleUsage = { input_tokens: 5, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, [unknown]: 3,
+    output_tokens_details: { reasoning_tokens: null, [unknown]: 4 } };
+  const safeUsage = { prompt_tokens: 10, completion_tokens: 0, total_tokens: null, completion_tokens_details: { reasoning_tokens: null, accepted_prediction_tokens: 0 } };
+  const safeSampleUsage = { input_tokens: 5, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens_details: { reasoning_tokens: null } };
+  const records = ['candy', 'fingerprint'].map(kind => ({ id: randomUUID(), kind, model: 'fixture/one', status: 'completed', createdAt: new Date().toISOString(), content: 'retained answer', usage,
+    ...(kind === 'fingerprint' ? { samples: Array.from({ length: 3 }, () => ({ raw_text: '1,2,3', text: '1,2,3', state: 'complete', count: 3, expected_count: 3, usage: sampleUsage })),
+      challenges: Array.from({ length: 3 }, () => ({ prompt: 'synthetic', expected_count: 3 })) } : {}) }));
+  const originals = [];
+  for (const run of records) { const path = join(dir, run.id, 'run.json'), bytes = JSON.stringify(run); await mkdir(join(dir, run.id)); await writeFile(path, bytes); originals.push({ path, bytes }); }
+  const store = new RunStore(dir), recovery = await store.init(); assert.equal(recovery.unreadable, 0);
+  for (const run of records) {
+    const listed = store.list().find(item => item.id === run.id), detail = await store.get(run.id);
+    assert.equal(Object.hasOwn(listed.usage, unknown), false); assert.deepEqual(listed.usage, safeUsage);
+    assert.deepEqual(detail.usage, safeUsage); assert.deepEqual(store.getSync(run.id).usage, safeUsage); assert.equal(detail.content, run.content);
+    for (const sample of detail.samples || []) { assert.deepEqual(sample.usage, safeSampleUsage); assert.equal(sample.raw_text, '1,2,3'); }
+    assert.ok(Buffer.byteLength(JSON.stringify(listed)) < 16384); assert.ok(Buffer.byteLength(JSON.stringify(detail)) < 16384);
+  }
+  const upstream = await fakeGateway(t), service = await startTestServer({ port: 0, dataDir: dir, gatewayUrl: upstream.url }); t.after(() => service.close());
+  const page = await (await fetch(service.url)).text(), headers = { 'x-pelican-token': page.match(/name="pelican-token" content="([a-f0-9]+)"/)[1] };
+  for (const path of ['api/runs', ...records.map(run => 'api/runs/' + run.id)]) {
+    const response = await fetch(service.url + path, { headers }); assert.equal(response.status, 200);
+    const text = await response.text(); assert.ok(Buffer.byteLength(text) < 32768); assert.equal(text.includes(unknown), false);
+    const value = JSON.parse(text); if (value.samples) for (const sample of value.samples) assert.deepEqual(sample.usage, safeSampleUsage);
+  }
+  for (const { path, bytes } of originals) assert.equal(await readFile(path, 'utf8'), bytes, 'Read normalization is not an on-disk migration');
+  assert.equal(upstream.seen.requests.length, 0);
+});
+
+test('saving a directly supplied run bounds top-level and sample usage before returning and persisting it', async t => {
+  const dir = await temporary(t), store = new RunStore(dir); await store.init();
+  const unknown = 'injected-' + 'x'.repeat(256 * 1024), usage = { total_tokens: null, completion_tokens: 0, [unknown]: 1,
+    completion_tokens_details: { reasoning_tokens: null, [unknown]: 2 } };
+  const run = { id: randomUUID(), kind: 'fingerprint', model: 'fixture/one', status: 'completed', createdAt: new Date().toISOString(), usage,
+    challenges: Array.from({ length: 3 }, () => ({ prompt: 'synthetic', expected_count: 3 })),
+    samples: Array.from({ length: 3 }, () => ({ raw_text: '1,2,3', text: '1,2,3', state: 'complete', usage })) };
+  const original = JSON.stringify(run), saved = await store.save(run), safe = { total_tokens: null, completion_tokens: 0, completion_tokens_details: { reasoning_tokens: null } };
+  assert.equal(Object.hasOwn(saved.usage, unknown), false); assert.deepEqual(saved.usage, safe);
+  for (const sample of saved.samples) assert.deepEqual(sample.usage, safe);
+  for (const name of ['run.json', 'samples.json']) { const bytes = await readFile(join(dir, run.id, name), 'utf8'); assert.equal(bytes.includes(unknown), false); assert.ok(Buffer.byteLength(bytes) < 16384); }
+  assert.equal(JSON.stringify(run), original, 'The caller object retains its raw input');
 });

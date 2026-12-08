@@ -4,7 +4,7 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const clone = value => structuredClone(value);
 const kinds = ["pelican", "candy", "fingerprint"];
 export function createSettingsUI({ api, defaultPrompt = "", readFields, writeFields, setSaveStatus = () => {}, onStateChange = () => {}, timers = { setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: id => clearTimeout(id) } }) {
-  let kind = "pelican", revision = 0, sequence = 0, debounce, job = null, failedJob = null, pendingCommand = null, stopped = false, disposed = false, state = "saved", message = "", recoveryError = "";
+  let kind = "pelican", revision = 0, sequence = 0, presetGeneration = 0, debounce, job = null, failedJob = null, pendingCommand = null, stopped = false, disposed = false, state = "saved", message = "", recoveryError = "";
   let capabilities = { memory: false }, server = { manual: Object.fromEntries(kinds.map(k => [k, parameterDefaults(k, defaultPrompt)])), retention: { days: 7 }, progressNotice: { enabled: true }, presets: [], presetCatalog: [] };
   const drafts = new Map(), dirty = new Map();
   const status = (next, detail = "") => { state = next; message = detail; setSaveStatus({ state, message, revision, kind }); onStateChange(snapshot()); };
@@ -130,15 +130,17 @@ export function createSettingsUI({ api, defaultPrompt = "", readFields, writeFie
   }
   return {
     load(value, enabled = {}, error = "") {
+      presetGeneration++;
       capabilities = { ...enabled }; recoveryError = error; if (value) applyServer(value);
       if (recoveryError) { stopped = true; status("failed", `${recoveryError}；手动测试使用明确的默认值或当前草稿`); }
     },
-    switchKind(next) { if (next === kind) return; record(); kind = next; if (capabilities.memory) writeFields(clone(drafts.get(kind) || server.manual[kind]), kind); },
-    changed() { record(); timers.clearTimeout(debounce); if (!stopped && !disposed) debounce = timers.setTimeout(pump, 600); },
+    switchKind(next) { if (next === kind) return; presetGeneration++; record(); kind = next; if (capabilities.memory) writeFields(clone(drafts.get(kind) || server.manual[kind]), kind); },
+    changed() { presetGeneration++; record(); timers.clearTimeout(debounce); if (!stopped && !disposed) debounce = timers.setTimeout(pump, 600); },
     capture(k = kind) { if (k === kind && capabilities.memory) record(); return normalizeParameters(k, k === kind ? readFields(k) : drafts.get(k) || server.manual[k], { defaultPrompt }); },
     async flush() { timers.clearTimeout(debounce); pump(); return waitFeedback(); },
     snapshot,
     async refresh() {
+      presetGeneration++;
       const loaded = await bounded("api/settings", {}, 5000); if (loaded.recoveryError) throw new Error(loaded.recoveryError);
       applyServer(loaded.settings); return snapshot();
     },
@@ -170,6 +172,7 @@ export function createSettingsUI({ api, defaultPrompt = "", readFields, writeFie
     },
     resolveConflict(source) {
       if (job || !["local", "server"].includes(source) || state !== "conflict") return;
+      presetGeneration++;
       if (source === "server") { for (const k of dirty.keys()) drafts.set(k, clone(server.manual[k])); dirty.clear(); pendingCommand = null; writeFields(clone(server.manual[kind]), kind); }
       else if (failedJob && !failedJob.kind) pendingCommand = { patch: clone(failedJob.patch), base: clone(server), previewToken: failedJob.previewToken };
       failedJob = null;
@@ -183,18 +186,25 @@ export function createSettingsUI({ api, defaultPrompt = "", readFields, writeFie
       const feedback = await waitFeedback(command, command.feedback); return command.confirmed ? { state: 'saved', revision, message: '本组设置已保存到本地' } : feedback;
     },
     async loadPreset(id, { isCurrent = () => true } = {}) {
+      const request = ++presetGeneration;
+      if (!id) return null;
       if (!capabilities.presets) throw new Error("当前后端未开放参数预设");
-      const requestedKind = kind, loaded = await bounded("api/settings", {}, 5000);
+      const requestedKind = kind, fields = clone(readFields(kind));
+      const current = () => !disposed && request === presetGeneration && kind === requestedKind && isCurrent() && same(fields, readFields(kind));
+      let loaded;
+      try { loaded = await bounded("api/settings", {}, 5000); }
+      catch (error) { if (!current()) return null; throw error; }
+      if (!current()) return null;
       if (loaded.recoveryError) throw new Error(loaded.recoveryError);
+      if (loaded.settings.revision < revision) return null;
       const preset = loaded.settings.presets?.find(p => p.id === id);
       if (!preset || preset.kind !== requestedKind) throw new Error("预设已删除或不属于当前测试模式，当前输入已保留");
       const value = normalizeParameters(requestedKind, clone(preset.parameters), { defaultPrompt });
-      if (disposed || kind !== requestedKind || !isCurrent()) throw new Error("操作已结束或测试模式已切换，未载入方案");
       record(); applyServer(loaded.settings); writeFields(clone(value), kind); record();
       timers.clearTimeout(debounce); if (!stopped) debounce = timers.setTimeout(pump, 600);
       return clone(value);
     },
     read(path, options = {}) { return bounded(path, options, 5000); },
-    dispose() { disposed = true; timers.clearTimeout(debounce); job?.controller?.abort(); },
+    dispose() { presetGeneration++; disposed = true; timers.clearTimeout(debounce); job?.controller?.abort(); },
   };
 }
