@@ -1,7 +1,7 @@
 /* Shared favorites use the same saved runs and preview components as the test pages. */
 "use strict";
-globalThis.createFavoritesUI = function ({ $, node, text, button, iconButton, api, models, runs, modelLabel, active, makeUsage, renderUsage, mount, openResultDetail, confirmAction, isVisible, initialKind, rememberView, accountLabel = () => '', onAccountTarget, parseTimeoutSeconds, API_LABELS, resolveApi, apiSelectionText }) {
-  const apiChoices = Object.entries(API_LABELS);
+globalThis.createFavoritesUI = function ({ $, node, text, button, iconButton, api, models, runs, modelLabel, active, makeUsage, renderUsage, mount, openResultDetail, confirmAction, isVisible, initialKind, rememberView, accountLabel = () => '', onAccountTarget, parseTimeoutSeconds, API_LABELS, resolveApi, apiSelectionText, CLIENT_IDENTITY_CHOICES = [['default', '默认'], ['codex', 'Codex']] }) {
+  const apiChoices = Object.entries(API_LABELS), identityChoices = CLIENT_IDENTITY_CHOICES;
   const labels = { candy: "糖果", pelican: "动画" }, candyCards = new Map(), animationRows = new Map(), pendingActions = new WeakSet(), pendingPlans = new Set();
   let state = { favorites: [], plans: [], enabled: true, concurrency: 3 }, supported = false, kind = initialKind === "pelican" ? "pelican" : "candy", page = 0, opener = null, drawerVersion = 0, refreshTask = null, refreshAgain = false;
   let fieldNumber = 0, disposeDrawer = null, feedbackTimer;
@@ -400,12 +400,13 @@ globalThis.createFavoritesUI = function ({ $, node, text, button, iconButton, ap
 
   const parameterValues = favorite => ({ effort: favorite.effort || "", maxTokens: String(favorite.maxTokens ?? 64000),
     timeoutSeconds: favorite.timeoutSeconds ?? String((favorite.timeoutMs ?? 600000) / 1000), prompt: favorite.prompt || "",
-    generationApis: { pelican: favorite.generationApis?.pelican || 'auto', candy: favorite.generationApis?.candy || 'auto' } });
+    generationApis: { pelican: favorite.generationApis?.pelican || 'auto', candy: favorite.generationApis?.candy || 'auto' },
+    clientIdentities: { pelican: favorite.clientIdentities?.pelican || 'default', candy: favorite.clientIdentities?.candy || 'default' } });
   const numericError = (value, label) => !String(value).trim() || !Number.isSafeInteger(Number(value)) || Number(value) < 0
     ? `${label}需为非负整数，0 表示不设上限` : '';
   const timeoutError = value => { try { parseTimeoutSeconds(value); return ''; } catch (error) { return error.message; } };
   const parameterError = value => value.prompt.length > 12000 ? "提示词最多 12000 个字符" : numericError(value.maxTokens, "输出上限") || timeoutError(value.timeoutSeconds);
-  const parameterPatch = value => ({ effort: value.effort, maxTokens: Number(value.maxTokens), timeoutMs: parseTimeoutSeconds(value.timeoutSeconds), prompt: value.prompt, generationApis: { ...value.generationApis } });
+  const parameterPatch = value => ({ effort: value.effort, maxTokens: Number(value.maxTokens), timeoutMs: parseTimeoutSeconds(value.timeoutSeconds), prompt: value.prompt, generationApis: { ...value.generationApis }, clientIdentities: { ...value.clientIdentities } });
   const parametersChanged = (first, second) => JSON.stringify(parameterValues(first)) !== JSON.stringify(parameterValues(second));
 
   function manageEditor(draft) {
@@ -472,12 +473,15 @@ globalThis.createFavoritesUI = function ({ $, node, text, button, iconButton, ap
     const hint = node("p", "help", "输出上限或生成超时填 0 = 不设对应上限"); hint.title = "实际仍受模型、供应商和网关限制"; content.append(hint);
     const prompt = field("动画提示词", "textarea", values.prompt); prompt.control.rows = 5; prompt.control.maxLength = 12000; content.append(prompt.row);
     const pelicanApi = selectField('动画请求接口', apiChoices, values.generationApis.pelican), candyApi = selectField('糖果请求接口', apiChoices, values.generationApis.candy);
-    const apiHelp = node('p', 'help api-selection-help'); content.append(pelicanApi.row, candyApi.row, apiHelp);
-    const read = () => ({ effort: effort.control.value, maxTokens: tokens.control.value, timeoutSeconds: timeout.control.value, prompt: prompt.control.value, generationApis: { pelican: pelicanApi.control.value, candy: candyApi.control.value } });
+    const apiHelp = node('p', 'help api-selection-help');
+    const pelicanIdentity = selectField('动画客户端身份', identityChoices, values.clientIdentities.pelican), candyIdentity = selectField('糖果客户端身份', identityChoices, values.clientIdentities.candy);
+    const identityRow = node('div', 'editor-columns'); identityRow.append(pelicanIdentity.row, candyIdentity.row);
+    content.append(pelicanApi.row, candyApi.row, apiHelp, identityRow);
+    const read = () => ({ effort: effort.control.value, maxTokens: tokens.control.value, timeoutSeconds: timeout.control.value, prompt: prompt.control.value, generationApis: { pelican: pelicanApi.control.value, candy: candyApi.control.value }, clientIdentities: { pelican: pelicanIdentity.control.value, candy: candyIdentity.control.value } });
     const returnToParent = () => parent.onReturn(read());
     const done = button("完成编辑", returnToParent, "primary"); back(`返回${parent.label}`, returnToParent); footer(done, "返回后由上一级统一保存", `返回${parent.label}`, returnToParent);
     function validate() { const current = read(), message = parameterError(current); fieldError(tokens, numericError(current.maxTokens, "输出上限")); fieldError(timeout, timeoutError(current.timeoutSeconds)); fieldError(prompt, current.prompt.length > 12000 ? "提示词最多 12000 个字符" : ""); done.disabled = Boolean(message) || JSON.stringify(current) === JSON.stringify(values); text(apiHelp, `动画：${apiSelectionText(resolveApi(pelicanApi.control.value, model, Number(tokens.control.value)))}\n糖果：${apiSelectionText(resolveApi(candyApi.control.value, model, Number(tokens.control.value)))}`); }
-    for (const item of [effort, tokens, timeout, prompt, pelicanApi, candyApi]) { item.control.addEventListener("input", validate); item.control.addEventListener('change', validate); }
+    for (const item of [effort, tokens, timeout, prompt, pelicanApi, candyApi, pelicanIdentity, candyIdentity]) { item.control.addEventListener("input", validate); item.control.addEventListener('change', validate); }
     validate();
   }
 
@@ -514,14 +518,16 @@ globalThis.createFavoritesUI = function ({ $, node, text, button, iconButton, ap
     const parameterFields = node("div", "editor-columns"); parameterFields.append(tokens.row, timeout.row);
     const prompt = field("动画提示词", "textarea", values.prompt); prompt.control.rows = 3; prompt.control.maxLength = 12000;
     parameters.append(node("h3", "", "模型参数"), effort.row, parameterFields, node("p", "help", "输出上限或生成超时填 0 = 不设对应上限"));
-    const requestApi = selectField('请求接口', apiChoices, values.generationApis[targetKind]), apiHelp = node('p', 'help api-selection-help'); parameters.append(requestApi.row, apiHelp);
+    const requestApi = selectField('请求接口', apiChoices, values.generationApis[targetKind]), apiHelp = node('p', 'help api-selection-help');
+    const clientIdentity = selectField('客户端身份', identityChoices, values.clientIdentities[targetKind]);
+    parameters.append(requestApi.row, apiHelp, clientIdentity.row);
     if (targetKind === 'pelican') parameters.append(prompt.row);
     content.append(parameters);
-    const readParameters = () => ({ effort: effort.control.value, maxTokens: tokens.control.value, timeoutSeconds: timeout.control.value, prompt: prompt.control.value, generationApis: { ...values.generationApis, [targetKind]: requestApi.control.value } });
+    const readParameters = () => ({ effort: effort.control.value, maxTokens: tokens.control.value, timeoutSeconds: timeout.control.value, prompt: prompt.control.value, generationApis: { ...values.generationApis, [targetKind]: requestApi.control.value }, clientIdentities: { ...values.clientIdentities, [targetKind]: clientIdentity.control.value } });
     const save = action("保存计划", async version => {
       if (!validate()) return;
       await post("api/schedules/save", { ...(plan ? { id: plan.id } : {}), name: `${titleOf(favorite)} · ${labels[targetKind]}`.slice(0, 80), favoriteIds: [favorite.id], kinds: [targetKind],
-        ...(parametersChanged(readParameters(), baseline) ? { parameters: { ...parameterPatch(readParameters()), api: requestApi.control.value } } : {}),
+        ...(parametersChanged(readParameters(), baseline) ? { parameters: { ...parameterPatch(readParameters()), api: requestApi.control.value, clientIdentity: clientIdentity.control.value } } : {}),
         mode: mode.control.value, times: mode.control.value === "times" ? readTimes() : plan?.times || ["09:00"],
         ...(mode.control.value === "interval" ? { intervalMinutes: Number(interval.control.value), allDay: allDay.control.checked,
           ...(allDay.control.checked ? {} : { start: start.control.value, end: end.control.value }) } : {}),
@@ -563,7 +569,7 @@ globalThis.createFavoritesUI = function ({ $, node, text, button, iconButton, ap
       text($("drawer-footer").querySelector(".help"), dirty ? "有未保存修改" : ""); return !message;
     }
     save.refreshDisabled = validate;
-    for (const item of [mode, times, interval, start, end, zone, effort, tokens, timeout, prompt, requestApi]) { item.control.addEventListener("input", validate); item.control.addEventListener("change", validate); }
+    for (const item of [mode, times, interval, start, end, zone, effort, tokens, timeout, prompt, requestApi, clientIdentity]) { item.control.addEventListener("input", validate); item.control.addEventListener("change", validate); }
     allDay.control.addEventListener("change", validate); enable.control.addEventListener("change", validate); validate();
   }
 

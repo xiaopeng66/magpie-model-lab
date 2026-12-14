@@ -7,6 +7,7 @@ import { createBatchRetest } from "../ui/batch-retest.mjs";
 import { openRetestDrawer } from "../ui/retest.mjs";
 import { failureInfo, requestDiagnosticReport } from "../lib/diagnostics.mjs";
 import { API_LABELS, resolveApi, apiSelectionText } from '../lib/api-protocol.mjs';
+import { CLIENT_IDENTITY_CHOICES, clientIdentityLabel, readClientIdentity } from '../lib/client-identity.mjs';
 import { createResultInsights } from "../ui/result-insights.mjs";
 import { createSettingsUI } from "../ui/settings.mjs";
 import { mergeProgress, createRuntimeClock, createRunProgressView } from "../ui/run-progress.mjs";
@@ -93,7 +94,7 @@ export async function uiHarness({ bootstrap, detail, create, cleanup, open, open
     const field = [...html.matchAll(/<input\b[^>]*>/g)].find(match => match[0].includes(`id="${name}"`));
     if (field) elements.get(name).value = field[0].match(/\bvalue="([^"]*)"/)?.[1] || "";
   }
-  for (const [name, value] of [["history-filter", ""], ["fp-api", "auto"], ["fp-tier", "default"]]) if (elements.has(name)) elements.get(name).value = value;
+  for (const [name, value] of [["history-filter", ""], ["fp-api", "auto"], ["fp-tier", "default"], ["client-identity", "default"]]) if (elements.has(name)) elements.get(name).value = value;
   const app = new Element("main"), document = { getElementById: (id) => elements.get(id), createElement: (tag) => Object.assign(new Element(tag), { ownerDocument: document }), createElementNS: (_namespace, tag) => Object.assign(new Element(tag), { ownerDocument: document }),
     querySelector: selector => selector === "main.app" ? app : selector.includes("pelican-token") ? { content: token } : selector === '.view-tab[aria-selected="true"]'
       ? [...elements].find(([id, element]) => id.endsWith("-tab") && element.getAttribute("aria-selected") === "true")?.[1] : null, documentElement: new Element("html"), activeElement: null };
@@ -164,7 +165,7 @@ export async function uiHarness({ bootstrap, detail, create, cleanup, open, open
     constructor(...args) { super(...(args.length ? args : [now()])); }
     static now() { return now(); }
   }
-  runInNewContext(source, { Date: TestDate, performance: { now: monotonicNow }, crypto: webcrypto, URL: TestURL, Blob, document, fetch, window, parent, history, structuredClone, batchKey, historyBatches, historyTime, recentTestBatches, renderDailyHistory, createBatchRetest, openRetestDrawer, failureInfo, requestDiagnosticReport, API_LABELS, resolveApi, apiSelectionText, createResultInsights, createSettingsUI, mergeProgress, createRuntimeClock, createRunProgressView, createAccountTargets, createExperimentControls, repeatedResultGroups, createPresetManager, generationTimeoutFromSeconds, createRunNotes, createLabTools, createChangelog, targetLabel, normalizeTarget, readGrade, suiteCatalog, historyMatches, AbortController,
+  runInNewContext(source, { Date: TestDate, performance: { now: monotonicNow }, crypto: webcrypto, URL: TestURL, Blob, document, fetch, window, parent, history, structuredClone, batchKey, historyBatches, historyTime, recentTestBatches, renderDailyHistory, createBatchRetest, openRetestDrawer, failureInfo, requestDiagnosticReport, API_LABELS, resolveApi, apiSelectionText, CLIENT_IDENTITY_CHOICES, clientIdentityLabel, readClientIdentity, createResultInsights, createSettingsUI, mergeProgress, createRuntimeClock, createRunProgressView, createAccountTargets, createExperimentControls, repeatedResultGroups, createPresetManager, generationTimeoutFromSeconds, createRunNotes, createLabTools, createChangelog, targetLabel, normalizeTarget, readGrade, suiteCatalog, historyMatches, AbortController,
     ...(trackCollections ? { Map: TestMap, Set: TestSet } : {}),
     navigator: { clipboard: { writeText: writeClipboard || (async value => copied.push(value)) } }, location, matchMedia: () => ({ matches: false }), CSS: { supports: () => true },
     URLSearchParams, Response, TextDecoder, ResizeObserver, ...(intersection ? { IntersectionObserver } : {}), innerWidth: viewport.width, innerHeight: viewport.height, setInterval(callback, delay) { intervals.set(callback, delay); }, setTimeout(callback) { timers.set(++nextTimer, callback); return nextTimer; }, clearTimeout(id) { timers.delete(id); },
