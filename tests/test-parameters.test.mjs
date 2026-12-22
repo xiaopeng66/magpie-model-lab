@@ -16,7 +16,7 @@ test("generation modes default to automatic interface selection and accept expli
     assert.equal(parameterDefaults(kind).api, "auto");
     const base = kind === "pelican" ? { prompt: "animate" } : {};
     assert.equal(normalizeParameters(kind, base).api, "auto");
-    for (const api of ["responses", "chat_completions", "messages"]) assert.equal(normalizeParameters(kind, { ...base, api }).api, api);
+    for (const api of ["responses", "chat_completions", "messages", "gemini"]) assert.equal(normalizeParameters(kind, { ...base, api }).api, api);
     assert.throws(() => normalizeParameters(kind, { api: "unknown" }), error => error.status === 400);
   }
 });

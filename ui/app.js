@@ -3,11 +3,13 @@ import { renderDailyHistory } from './history-preview.mjs';
 import { createBatchRetest } from './batch-retest.mjs';
 import { openRetestDrawer } from './retest.mjs';
 import { failureInfo, requestDiagnosticReport } from '../lib/diagnostics.mjs';
-import { API_LABELS, resolveApi, apiSelectionText } from '../lib/api-protocol.mjs';
+import { API_LABELS, resolveApi, apiSelectionText, actualRunApi } from '../lib/api-protocol.mjs';
 import { createResultInsights } from './result-insights.mjs';
 import { createSettingsUI } from './settings.mjs';
 import { mergeProgress, createRuntimeClock, createRunProgressView } from './run-progress.mjs';
 import { createAccountTargets } from './account-targets.mjs';
+import { createRequestControls } from './request-controls.mjs';
+import { CLIENT_LABELS, ROUTE_LABELS, chooseClient, clientText, pairEvidence, planRequests } from '../lib/request-plan.mjs';
 import { createExperimentControls, repeatedResultGroups } from './experiments.mjs';
 import { createRunNotes } from './run-notes.mjs';
 import { targetLabel, normalizeTarget } from '../lib/targets.mjs';
@@ -15,8 +17,9 @@ import { readGrade, suiteCatalog } from '../lib/suites.mjs';
 import { historyMatches } from '../lib/history-index.mjs';
 import { createLabTools } from './lab-tools.mjs';
 import { createPresetManager } from './presets.mjs';
-import { generationTimeoutFromSeconds } from '../lib/test-parameters.mjs';
+import { generationTimeoutFromSeconds, MESSAGES_ZERO_MAX_TOKENS } from '../lib/test-parameters.mjs';
 import { createChangelog } from './changelog.mjs';
+import { hostedPreview } from '../lib/preview.mjs';
 
 (() => {
   "use strict";
@@ -46,11 +49,12 @@ import { createChangelog } from './changelog.mjs';
   const concurrencyDrafts = { current: "2", fingerprint: "3", candy: "3" };
   const rememberedEfforts = { pelican: {}, candy: {}, fingerprint: {} };
   const annotationByRun = new Map(), annotationRevisions = new Map();
+  const comparisonPairs = new Map();
   const annotationLocalRevisions = new Map(); let notesAvailable = false, historyFilters = {};
   let annotationRevision = 0, annotationsAvailable = false, annotationsError = "", cleanupPaused = false, localSettingsPanel = null, localRetentionDraft = null;
   let updateParameterRecovery = null;
   const settingsKind = view => view === "current" ? "pelican" : view;
-  const tokenLabel = value => value === 0 ? "不设输出上限" : `${value ?? 64000} Token`;
+  const tokenLabel = run => run.maxTokens === 0 ? actualRunApi(run) === 'messages' ? `Messages 上限 ${MESSAGES_ZERO_MAX_TOKENS} Token` : "输出上限按上游默认" : `${run.maxTokens ?? 64000} Token`;
   const timeoutLabel = value => value === 0 ? "不设超时" : `超时 ${(value ?? 600000) / 1000} 秒`;
   const concurrencyLabel = run => run.concurrency === 0 ? "不设并行上限" : `并行 ${run.concurrency ?? (run.kind === "fingerprint" || run.kind === "candy" ? 3 : 2)}`;
   const kindLabel = kind => ({ pelican: "动画", fingerprint: "指纹", candy: "糖果" })[kind || "pelican"];
@@ -92,7 +96,11 @@ import { createChangelog } from './changelog.mjs';
   };
   const iconButton = (name, label, action) => { const out = button("", action, "icon-button"); setIcon(out, name, label); return out; };
   const notice = (text) => { $("notice").textContent = text; $("notice").hidden = !text; };
-  const error = (text) => { $("form-error").textContent = text; $("form-error").hidden = !text; if (text) { if ($("setup-sidebar").hidden) notice(text); else $("form-error").focus(); } };
+  function expandSetup(expanded) {
+    $('setup-toggle').setAttribute('aria-expanded', String(expanded));
+    $('setup-label').textContent = expanded ? '收起测试设置' : '展开测试设置';
+  }
+  const error = (text) => { $("form-error").textContent = text; $("form-error").hidden = !text; if (text) { if ($("setup-sidebar").hidden) notice(text); else { expandSetup(true); $("form-error").focus(); } } };
   const seconds = (value) => value === null || value === undefined ? "—" : (value / 1000).toFixed(1) + " s";
   const when = (value) => new Date(value).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
   const batchWhen = value => new Date(value).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
@@ -102,24 +110,26 @@ import { createChangelog } from './changelog.mjs';
     const strip = node("div", "usage-strip"); strip.fields = {};
     for (const [key, label] of [["reasoning", "思考"], ["output", "输出"]]) {
       const item = node("span", "usage-metric"), value = node("span", "usage-value", "—");
-      item.append(node("span", "usage-label", label), value); strip.append(item); strip.fields[key] = { item, value, label };
+      const number = node('span', 'usage-number'), tokenUnit = node('span', 'usage-unit', 'Token');
+      number.append(value, tokenUnit); item.append(node('span', 'usage-label', label), number);
+      strip.append(item); strip.fields[key] = { item, value, label, tokenUnit };
     }
-    strip.unit = node("span", "usage-unit", "Token"); strip.append(strip.unit); return strip;
+    return strip;
   }
   function renderUsage(strip, run = {}) {
     const tokens = run.tokens || { reasoning: run.usage?.completion_tokens_details?.reasoning_tokens ?? run.usage?.output_tokens_details?.reasoning_tokens ?? run.usage?.reasoning_tokens,
       output: run.usage?.completion_tokens ?? run.usage?.output_tokens };
-    for (const [key, { item, value, label }] of Object.entries(strip.fields)) {
+    for (const [key, { item, value, label, tokenUnit }] of Object.entries(strip.fields)) {
       const reported = Number.isSafeInteger(tokens[key]) && tokens[key] >= 0, partial = reported && tokens.partial?.includes(key);
       const chars = key === "reasoning" ? run.reasoningChars ?? run.reasoning?.length : run.contentChars ?? run.content?.length;
       const count = reported ? tokens[key] : chars, unit = reported ? "Token" : "字";
       const known = reported || Number.isFinite(count) && count > 0;
+      tokenUnit.hidden = !reported;
       const compact = known ? count >= 1000 ? compactCount.format(count) : count.toLocaleString() : "—";
       text(value, known ? `${partial ? "≥" : ""}${compact}${reported ? "" : " 字"}` : "—");
       item.title = known ? `${label}：${count.toLocaleString()} ${unit}${partial ? "（仅汇总已返回用量的采样）" : ""}${reported ? key === "output" ? "；接口原值，可能包含思考 Token" : "" : "；接口未提供 Token，显示已收到的文本字符数"}` : `${label}：尚无用量数据`;
       item.setAttribute("aria-label", item.title);
     }
-    strip.unit.hidden = ![tokens.reasoning, tokens.output].some(value => Number.isSafeInteger(value) && value >= 0);
   }
   function makeStats(card, firstLabel) {
     const stats = node("div", "card-stats"); card.metrics = [];
@@ -139,6 +149,7 @@ import { createChangelog } from './changelog.mjs';
   async function request(path, options = {}) {
     const response = await fetch(path, { ...options, headers: { ...options.headers, "x-pelican-token": token } });
     if (response.status === 403 && (await response.clone().json().catch(() => ({}))).reload) {
+      if (requestControls.enabled && (creating || path.startsWith('api/runs/planned'))) throw Object.assign(new Error('服务已更换，请核对后刷新页面'), { status: 403 });
       if (!reconnecting) {
         reconnecting = true;
         const params = new URLSearchParams(location.search);
@@ -160,9 +171,11 @@ import { createChangelog } from './changelog.mjs';
 
   async function api(path, options = {}) {
     const response = await request(path, { ...options, headers: { "content-type": "application/json", ...options.headers } });
-    const body = await response.json();
-    if (!response.ok) throw Object.assign(new Error(body.error || `请求失败 ${response.status}`), { status: response.status });
-    return body;
+    if (!response.ok) {
+      const body = await response.json().catch(() => null);
+      throw Object.assign(new Error(body?.error || `请求失败 ${response.status}`), { status: response.status });
+    }
+    return response.json();
   }
 
   const runtimeClock = createRuntimeClock({ now: () => performance.now() });
@@ -175,6 +188,7 @@ import { createChangelog } from './changelog.mjs';
       ...(kind === "pelican" ? { prompt: $("prompt").value, api: $("generation-api").value || "auto" } : kind === "fingerprint" ? { api: $("fp-api").value || "auto", strict: $("fp-strict").checked, serviceTier: $("fp-tier").value || "default" } : { api: $("generation-api").value || "auto" }),
       ...(Object.keys(efforts).length ? { effortByModel: efforts } : {}) };
   }, writeFields(value, kind) {
+    requestControls.setMode(kind, value.clientMode);
     for (const [id, key] of [["max-tokens", "maxTokens"], ["generation-timeout", "timeoutMs"], ["concurrency", "concurrency"]]) $(id).value = Number.isFinite(value[key]) ? String(id === "generation-timeout" ? value[key] / 1000 : value[key]) : "";
     if (kind === "pelican") { $("prompt").value = value.prompt; promptSummary(); }
     if (kind === "pelican" || kind === "candy") $("generation-api").value = value.api || "auto";
@@ -338,6 +352,7 @@ import { createChangelog } from './changelog.mjs';
     for (const model of matches) {
       const label = node("label", "model-option");
       const input = document.createElement("input"); input.type = "checkbox"; input.value = model.id; input.checked = selected.has(model.id);
+      input.dataset.modelId = model.id; input.dataset.catalogFocus = "model";
       input.addEventListener("change", () => {
         if (input.checked) selected.set(model.id, settingsUI.snapshot().capabilities.memory ? rememberedEfforts[settingsKind(executionView)]?.[model.id] || "" : ""); else { selected.delete(model.id); selectedAccounts.delete(model.id); accountTargets.remove(model.id); }
         error(""); renderSelected();
@@ -345,7 +360,9 @@ import { createChangelog } from './changelog.mjs';
       input.setAttribute("aria-label", `${modelLabel(model, true)} (${model.id})`); label.title = model.id;
       const labelText = node("span", "model-text"); labelText.append(node("strong", "model-name", modelLabel(model, false)));
       if (!provider) labelText.append(node("small", "model-provider", model.providerName || model.provider));
-      label.append(input, labelText); container.append(label);
+      label.append(input, labelText);
+      if (requestControls.enabled) label.append(requestControls.modelBadge(model));
+      container.append(label);
     }
     if (!matches.length) container.append(node("p", "help model-count", !models.size ? "模型列表暂不可用，请刷新" : "没有匹配的模型"));
     text($("model-visible-count"), `${matches.length} 个可选`);
@@ -354,34 +371,41 @@ import { createChangelog } from './changelog.mjs';
   function renderSelected() {
     updateApiHelp();
     $("selection-count").textContent = `已选 ${selected.size}`;
+    $('setup-count').textContent = $('selection-count').textContent;
     $("clear-selection").disabled = !selected.size;
     $("favorite-selected").disabled = !selected.size || !favoritesAvailable || addingFavorites;
-    const container = $("selected-models"); container.replaceChildren();
+    const container = $("selected-models");
+    requestControls.resetRows();
+    const accountOpener = [...container.querySelectorAll('.account-target-button')].find(button => button.getAttribute('aria-expanded') === 'true');
+    container.replaceChildren();
     for (const [id, effort] of selected) {
       const model = models.get(id); if (!model) continue;
       const row = node("div", "selected-row");
       const label = node("span", "selected-name"); label.title = modelLabel(model, true);
       label.append(node("span", "selected-model-title", modelLabel(model, false)), node("span", "selected-provider", model.providerName || model.provider)); row.append(label);
       const select = document.createElement("select"); select.setAttribute("aria-label", `${modelLabel(model, true)} 的思考档位`);
+      select.dataset.modelId = id; select.dataset.catalogFocus = "effort";
       for (const level of ["", ...model.efforts, ...(effort && !model.efforts.includes(effort) ? [effort] : [])]) { const option = node("option", "", level && !model.efforts.includes(level) ? `${level}（当前不支持）` : level || "默认"); option.value = level; select.append(option); }
-      select.value = effort; select.addEventListener("change", () => { selected.set(id, select.value); rememberedEfforts[settingsKind(executionView)][id] = select.value; settingsUI.changed(); });
+      select.value = effort; select.addEventListener("change", () => { selected.set(id, select.value); rememberedEfforts[settingsKind(executionView)][id] = select.value; settingsUI.changed(); requestControls.update(); });
       const remove = iconButton("close", `移除 ${id}`, () => {
         const position = [...selected.keys()].indexOf(id);
         selected.delete(id); selectedAccounts.delete(id); accountTargets.remove(id); renderSelected(); renderModels();
         const remaining = [...container.querySelectorAll('.icon-button')];
         (remaining[Math.min(position, remaining.length - 1)] || $('model-search')).focus({ preventScroll: true });
       });
+      remove.dataset.modelId = id; remove.dataset.catalogFocus = "remove";
       row.append(select, remove); container.append(row);
       if (accountTargets.supported) {
-        const value = accountTargets.label(id), control = button("", () => accountTargets.open(model, control), 'account-target-button');
-        control.dataset.modelId = id;
+        const value = accountTargets.label(id), control = accountOpener?.dataset.modelId === id ? accountOpener : button("", () => accountTargets.open(models.get(id), control), 'account-target-button');
+        control.dataset.modelId = id; control.dataset.catalogFocus = "account";
         const chevron = document.createElementNS("http://www.w3.org/2000/svg", "svg"), use = document.createElementNS("http://www.w3.org/2000/svg", "use");
         chevron.setAttribute("class", "icon"); chevron.setAttribute("aria-hidden", "true"); use.setAttribute("href", "#i-chevron"); chevron.append(use);
-        control.append(node("span", "account-target-label", "账号"), node("span", "account-target-value", value), chevron);
-        control.setAttribute('aria-label', `${modelLabel(model, true)} 的账号选择：${value}`); control.setAttribute('aria-haspopup', 'dialog'); control.setAttribute('aria-expanded', 'false'); control.title = value; row.append(control);
+        control.replaceChildren(node("span", "account-target-label", "账号"), node("span", "account-target-value", value), chevron);
+        control.setAttribute('aria-label', `${modelLabel(model, true)} 的账号选择：${value}`); control.setAttribute('aria-haspopup', 'dialog'); control.setAttribute('aria-expanded', String(control === accountOpener)); control.title = value; row.append(control);
       }
       if (!accountTargets.supported && executionView === "fingerprint" && $("fp-pin").checked) {
         const accountRow = node("div", "account-row"), account = node("input"), datalist = node("datalist");
+        account.dataset.modelId = id; account.dataset.catalogFocus = "account-id";
         datalist.id = `accounts-${[...selected.keys()].indexOf(id)}`;
         account.setAttribute("list", datalist.id); account.setAttribute("aria-label", `${modelLabel(model, true)} 的固定账号`);
         account.placeholder = "账号 ID，可选"; account.value = selectedAccounts.get(id) || ""; account.maxLength = 256;
@@ -389,8 +413,10 @@ import { createChangelog } from './changelog.mjs';
         account.addEventListener("input", () => selectedAccounts.set(id, account.value.trim()));
         accountRow.append(account, datalist); row.append(accountRow);
       }
+      if (requestControls.enabled) requestControls.addRow(id, row);
     }
     experimentControls.update();
+    requestControls.update();
   }
 
   function renderAccountOptions(datalist) {
@@ -587,10 +613,11 @@ import { createChangelog } from './changelog.mjs';
     const candy = executionView === "candy";
     const generate = $("generate");
     $("animation-settings").hidden = fingerprint || candy; $("fingerprint-settings").hidden = !fingerprint; $("fp-options").hidden = !fingerprint; $("candy-settings").hidden = !candy; $("generation-api-row").hidden = fingerprint;
+    $('fp-api-row').hidden = !fingerprint;
     updateApiHelp();
     text($("test-mode-label"), candy ? "糖果测试" : fingerprint ? "模型指纹" : "鹈鹕动画");
     generate.hidden = ["history", "favorites"].includes(activeView);
-    generate.disabled = generate.hidden || !initialized || creating || (fingerprint && !fingerprintAvailable) || (candy && !candyAvailable);
+    generate.disabled = generate.hidden || !initialized || creating || requestControls.uncertain || (fingerprint && !fingerprintAvailable) || (candy && !candyAvailable);
     text($("generate-label"), creating ? "创建中…" : candy ? "开始测试" : fingerprint ? "开始检测" : "开始生成");
     $("fingerprint-unavailable").hidden = fingerprintAvailable;
     $("bank-refresh").disabled = !fingerprintAvailable || bankUpdating;
@@ -602,11 +629,33 @@ import { createChangelog } from './changelog.mjs';
   }
 
   function updateApiHelp() {
+    requestControls.update();
+    renderApiHelp();
+  }
+
+  function renderApiHelp() {
     const target = $('generation-api-help');
     const configured = $(executionView === 'fingerprint' ? 'fp-api' : 'generation-api').value || 'auto';
     const maxTokens = $('max-tokens').value.trim() ? Number($('max-tokens').value) : undefined;
     const choices = [...selected.keys()].map(id => models.get(id)).filter(Boolean);
     target.hidden = false;
+    if (requestControls.enabled) {
+      const items = requestControls.plan?.items || [];
+      const apis = [...new Set(items.map(item => item.apiSelection.api))];
+      const limits = [];
+      if (maxTokens === 0) {
+        if (apis.includes('messages')) limits.push(`Messages 请求 max_tokens=${MESSAGES_ZERO_MAX_TOKENS} Token`);
+        const others = apis.filter(api => api !== 'messages').map(api => API_LABELS[api]);
+        if (others.length) limits.push(`${others.join('／')} 不指定上限，由上游决定`);
+      }
+      const auto = '自动匹配：根据账号的直连接口和客户端选择协议；没有直连接口时按模型目录走网关。';
+      const manual = `手动指定 ${API_LABELS[configured]}，不会切换接口。`;
+      const missing = items.some(item => item.clientSelection.reason === 'protocol');
+      text(target, (configured === 'auto' ? auto + (apis.length ? `本次接口：${apis.map(api => API_LABELS[api]).join('、')}。` : '') : manual)
+        + (missing ? '缺少该直连接口的账号走 Magpie 网关。' : '')
+        + (limits.length ? `输出上限为 0：${limits.join('；')}。` : ''));
+      return;
+    }
     text(target, choices.length ? choices.slice(0, 4).map(model => `${modelLabel(model, false)}：${apiSelectionText(resolveApi(configured, model, maxTokens))}`).join('\n') + (choices.length > 4 ? `\n另有 ${choices.length - 4} 个模型，${configured === 'auto' ? '均按各自目录标记选择' : '均使用相同的手动接口设置'}。` : '') : '选择模型后显示实际请求接口与依据。自动优先 Responses → Chat → Messages；无目录标记时默认 Chat。');
   }
 
@@ -754,10 +803,31 @@ import { createChangelog } from './changelog.mjs';
     if (incoming.fingerprint?.samples) value.fingerprint = { ...incoming.fingerprint, samples: incoming.fingerprint.samples.map(sampleProgress) };
     return value;
   }
+  function indexRun(run) {
+    runs.set(run.id, run);
+    const pairId = run.clientSelection?.pairId;
+    if (!pairId) return;
+    if (!comparisonPairs.has(pairId)) comparisonPairs.set(pairId, new Set());
+    comparisonPairs.get(pairId).add(run.id);
+  }
+  function pairedRun(run) {
+    const ids = comparisonPairs.get(run.clientSelection?.pairId);
+    if (ids?.size === 2) return runs.get([...ids].find(id => id !== run.id));
+  }
+  function executionLabel(run) {
+    return [clientText(run), API_LABELS[run.api], pairEvidence(run, pairedRun(run))].filter(Boolean).join(' · ');
+  }
+  function staleQueueTransition(prior, incoming) {
+    if (!active(prior) || !active(incoming) || prior.status === incoming.status) return false;
+    // A fresh progress revision distinguishes a real readmission from a delayed initial snapshot.
+    if (incoming.status === 'queued') return incoming.progress?.phase !== 'queued' ||
+      !(incoming.progress.revision > (prior.progress?.revision ?? 0));
+    return incoming.progress?.revision < prior.progress?.revision;
+  }
   function updateRun(value, updateHistory = true) {
     if (removed.has(value.id)) return;
     const prior = runs.get(value.id) || {};
-    if (prior.status && value.status === "queued" && prior.status !== "queued") return;
+    if (staleQueueTransition(prior, value)) return;
     if (prior.status && !active(prior) && ["queued", "running"].includes(value.status)) return;
     const changed = Object.hasOwn(value, "status") && value.status !== prior.status;
     if (value.kind === "fingerprint" && Number.isFinite(value.revision) && Number.isFinite(prior.revision) && value.revision < prior.revision) return;
@@ -765,7 +835,7 @@ import { createChangelog } from './changelog.mjs';
     value = mergeRunProgress(prior, value); Object.assign(prior, value); runtimeClock.observe(prior, value.runtimeTiming);
     if (!active(prior)) delete prior.runtimeTiming;
     if (changed && !active(prior)) { prior.loaded = false; prior.loadError = ""; }
-    runs.set(value.id, prior);
+    indexRun(prior);
     const addedToViews = [];
     for (const [name, view] of Object.entries(views)) {
       if ((name === 'history' ? historyKeys.get(prior.id) : batchKey(prior)) === view.batchId && (name === "history" || name === "favorites" || (prior.kind || "pelican") === (name === "current" ? "pelican" : name)) && !view.ids.includes(value.id)) {
@@ -774,6 +844,8 @@ import { createChangelog } from './changelog.mjs';
       refreshView(name);
     }
     renderShown(value.id);
+    const peer = pairedRun(prior);
+    if (peer && (changed || value.routing)) renderShown(peer.id);
     for (const name of addedToViews) showBatch(views[name].batchId, name, false);
     if (historyChanged && updateHistory) renderHistory();
     else renderRunningBatches();
@@ -793,7 +865,10 @@ import { createChangelog } from './changelog.mjs';
         removed.delete(id); removed.add(id);
         if (removed.size > removedRunLimit) removed.delete(removed.values().next().value);
       } else removed.delete(id);
+      const pairId = runs.get(id)?.clientSelection?.pairId, pair = comparisonPairs.get(pairId);
+      if (pair?.delete(id) && !pair.size) comparisonPairs.delete(pairId);
       runs.delete(id); runtimeClock.forget(id); pendingRenders.delete(id);
+      if (pair?.size === 1) renderShown([...pair][0]);
       annotationByRun.delete(id); annotationRevisions.delete(id); annotationLocalRevisions.delete(id);
       const gif = gifDrafts.get(id); gifDrafts.delete(id);
       if (gif?.objectUrl) { URL.revokeObjectURL(gif.objectUrl); gif.objectUrl = ""; }
@@ -1034,7 +1109,7 @@ import { createChangelog } from './changelog.mjs';
     text(card.title, name);
     card.title.title = `${run.modelName || run.model || name}${run.model ? `\n${run.model}` : ""}`;
     text(card.provider, provider); card.provider.title = provider;
-    const caption = runCaption(run);
+    const caption = [runCaption(run), executionLabel(run)].filter(Boolean).join(' · ');
     if (caption && !card.context) { card.context = node('p', 'help phase-run-context'); card.provider.after(card.context); }
     if (card.context) { card.context.hidden = !caption; text(card.context, caption); }
     if (card.disclose) {
@@ -1148,7 +1223,7 @@ import { createChangelog } from './changelog.mjs';
     detail.stats = makeStats(detail, kind === "fingerprint" ? "首次响应" : "首次正文");
     detail.parameters = node("p", "help detail-evidence"); detail.file = node("p", "path");
     detail.insights = createResultInsights(document, { onSource: openSourceRecord, timeZone: historyTimeZone });
-    content.append(node("h3", "detail-name", name), metadata, detail.usage, detail.insights.root, tabs);
+    content.append(node("h3", "detail-name", name), metadata, tabs);
     if (detail.gifPanel) content.append(detail.gifPanel);
     detail.progressView = createRunProgressView(document, { readState: () => {
       const current = runs.get(id); return current ? { run: current, timings: runtimeClock.read(current), noticesEnabled: settingsUI.snapshot().progressNotice.enabled, connected: progressConnected } : null;
@@ -1182,6 +1257,7 @@ import { createChangelog } from './changelog.mjs';
       content.append(detail.preview.zone); previewCards.set(detail.preview.zone, detail.preview);
       previewObserver?.observe(detail.preview.zone); footer.append(card.play);
     }
+    content.append(detail.stats, detail.usage);
     if (kind === "candy") {
       detail.headline = node("div", "record-headline"); detail.answer = node("strong"); detail.verdict = node("span");
       detail.headline.append(detail.answer, detail.verdict); content.append(detail.headline);
@@ -1192,7 +1268,7 @@ import { createChangelog } from './changelog.mjs';
     content.append(detail.retry);
     if (kind === "fingerprint") { detail.ranking = node("div", "fingerprint-ranking"); content.append(detail.ranking); }
     if (notesAvailable) { detail.notes = notesUI.open(id); content.append(detail.notes.root); }
-    content.append(detail.stats, detail.parameters, detail.file);
+    content.append(detail.parameters, detail.insights.root, detail.file);
     if (!card && kind === "candy") {
       detail.cancel = button("取消本次", async () => {
         if (!active(run) || detail.cancel.disabled) return;
@@ -1339,6 +1415,17 @@ import { createChangelog } from './changelog.mjs';
     };
   }
 
+  function animationFrame(run, title) {
+    const frame = node('iframe');
+    frame.title = title;
+    frame.setAttribute('sandbox', 'allow-scripts');
+    frame.referrerPolicy = 'no-referrer';
+    const nonce = document.querySelector('meta[name="pelican-preview-nonce"]')?.content;
+    if (run.html && nonce && /\/_magpie\/service\/(?:index\.html)?$/.test(location.pathname)) frame.srcdoc = hostedPreview(run, nonce);
+    else frame.src = run.previewUrl;
+    return frame;
+  }
+
   function renderResultDetail() {
     const detail = resultDetail, run = runs.get(detail?.id); if (!run) return;
     const { mode, kind, card, preview } = detail;
@@ -1352,8 +1439,8 @@ import { createChangelog } from './changelog.mjs';
     renderUsage(detail.usage, run); renderStats(detail, run);
     text(detail.elapsed, `耗时 ${detail.metrics[0].textContent}`);
     detail.phase.hidden = !active(run); text(detail.phase, active(run) ? states[run.status] : "");
-    const parameters = [run.model, run.effort || "默认档位", tokenLabel(run.maxTokens), timeoutLabel(run.timeoutMs), concurrencyLabel(run)].join(" · ");
-    const generationApi = ({ responses: "Responses", chat_completions: "Chat Completions", messages: "Messages" })[run.api] || "Chat Completions";
+    const parameters = [run.model, run.effort || "默认档位", tokenLabel(run), timeoutLabel(run.timeoutMs), concurrencyLabel(run)].join(" · ");
+    const generationApi = API_LABELS[actualRunApi(run)] || '接口未知';
     let output = run.content || "", placeholder = run.loadError ? "读取失败" : active(run) ? "等待结果…" : run.loaded ? "暂无输出" : "正在读取…";
     if (kind === "pelican") {
       if (mode !== "content") output = run.html || "";
@@ -1363,9 +1450,8 @@ import { createChangelog } from './changelog.mjs';
       if (preview.url !== url) { preview.frame?.remove(); preview.frame = null; }
       preview.zone.hidden = !url; preview.url = url;
       if (url && !preview.frame) {
-        preview.frame = node("iframe"); preview.frame.title = `${card.title.textContent} 的动画预览`;
-        preview.frame.setAttribute("sandbox", "allow-scripts"); preview.frame.referrerPolicy = "no-referrer";
-        preview.frame.src = url; preview.zone.append(preview.frame); fitPreview(preview);
+        preview.frame = animationFrame(run, `${card.title.textContent} 的动画预览`);
+        preview.zone.append(preview.frame); fitPreview(preview);
       }
       detail.source.hidden = Boolean(url); card.play.hidden = run.status !== "completed" || mode !== "preview";
       text(detail.parameters, `${parameters} · ${generationApi}`); text(detail.file, run.files?.html || run.files?.response);
@@ -1379,7 +1465,7 @@ import { createChangelog } from './changelog.mjs';
           row.append(node("span", "", `${index + 1}. ${name}`), node("span", "", Number.isFinite(item.probability) ? `${(item.probability * 100).toFixed(1)}%` : Number.isFinite(item.score) ? `分数 ${item.score.toFixed(2)}` : "—")); detail.ranking.append(row); }
       }
       const probability = info.probability == null ? "概率不可用" : `库内概率 ${(info.probability * 100).toFixed(1)}%`;
-      text(detail.parameters, `${parameters} · ${run.api || "自动接口"}\n${probability} · ${info.verified ? "路由已核实" : "路由未核实"}\n参考库 ${run.bank?.builtAt || "—"}\n${run.bank?.sha256 || ""}\n候选仅供参考库内比较，不能证明模型身份。`);
+      text(detail.parameters, `${parameters} · ${generationApi}\n${probability} · ${info.verified ? "路由已核实" : "路由未核实"}\n参考库 ${run.bank?.builtAt || "—"}\n${run.bank?.sha256 || ""}\n候选仅供参考库内比较，不能证明模型身份。`);
       text(detail.file, run.files?.samples || run.files?.metadata);
     } else {
       if (detail.cancel) detail.cancel.hidden = !active(run);
@@ -1392,7 +1478,7 @@ import { createChangelog } from './changelog.mjs';
       text(detail.parameters, `${runCaption(run) ? runCaption(run) + '。' : ''}${ruleLabel}，推理过程需人工复核。\n请求接口：${generationApi}`);
     }
     text(detail.source, mode === "preview" ? placeholder : output || placeholder);
-    text(detail.parameters, `${detail.parameters.textContent}\n${apiSelectionText(run.apiSelection)}`);
+    text(detail.parameters, `${detail.parameters.textContent}\n${executionLabel(run)}\n${apiSelectionText(run.apiSelection)}`);
     detail.copyDiagnostic.disabled = !run.loaded || Boolean(run.loadError);
     detail.copyText = output; detail.copy.disabled = !output;
     text(detail.message, run.error || run.loadError || preview?.error || card?.previewError || "");
@@ -1419,23 +1505,31 @@ import { createChangelog } from './changelog.mjs';
 
   async function loadDetail(id) {
     const run = runs.get(id); if (!run || run.loading) return;
-    const startedActive = active(run);
-    run.loading = true;
+    const startedActive = active(run), request = {};
+    run.loading = request;
     try {
       const detail = await api(`api/runs/${id}`);
-      if (runs.get(id) !== run) return;
+      if (runs.get(id) !== run || run.loading !== request) return;
       applyAnnotation(detail.annotation);
       if (run.kind === "fingerprint" && Number.isFinite(run.revision) && Number.isFinite(detail.revision) && detail.revision < run.revision) { run.loading = false; run.loaded = false; renderShown(id); return; }
       if (!active(run) && active(detail)) {
         run.loading = false; renderShown(id); return;
       }
-      if (run.status === "running" && detail.status === "queued") { detail.status = "running"; detail.startedAt = run.startedAt; }
+      if (staleQueueTransition(run, detail)) { detail.status = run.status; detail.startedAt = run.startedAt; }
       if ((detail.usageRevision || 0) < (run.usageRevision || 0)) {
         for (const key of ["usage", "tokens", "usageRevision"]) detail[key] = run[key];
       }
       // A detail snapshot may have been captured before later streaming chunks arrived.
       for (const [field, count] of run.kind === "fingerprint" ? [] : [["content", "contentChars"], ["reasoning", "reasoningChars"]]) {
         if (typeof detail[field] !== "string") continue;
+        if (active(detail) && (detail.outputRevision || 0) < (run.lastReplacement?.[field] || 0)) {
+          detail[field] = run[field]; detail[count] = run[count];
+          continue;
+        }
+        if (active(detail) && detail.outputRevision > (run.outputRevision || 0)) {
+          detail[count] = detail[field].length;
+          continue;
+        }
         const previous = run[field] || "", total = run[count] || previous.length;
         const snapshotLength = detail[field].length;
         if (active(detail) && total > snapshotLength) {
@@ -1444,11 +1538,14 @@ import { createChangelog } from './changelog.mjs';
           detail[count] = total;
         } else detail[count] = snapshotLength;
       }
+      if (active(detail) && run.outputRevision > (detail.outputRevision || 0)) detail.outputRevision = run.outputRevision;
+      const statusChanged = detail.status !== run.status;
       const merged = mergeRunProgress(run, detail); Object.assign(run, merged, { loaded: true, loading: false, loadError: "" }); runtimeClock.observe(run, detail.runtimeTiming);
       if (!active(run)) delete run.runtimeTiming;
+      if (statusChanged) renderHistory();
       renderShown(id);
     } catch (err) {
-      if (runs.get(id) !== run) return;
+      if (runs.get(id) !== run || run.loading !== request) return;
       run.loading = false; run.loadError = startedActive && !active(run) ? "" : err.message;
       if (!run.loadError) run.loaded = false;
       renderShown(id);
@@ -1481,9 +1578,8 @@ import { createChangelog } from './changelog.mjs';
     if (run.status === "completed" && run.previewUrl && !card.stopped && visibleCard(card)) {
       if (!card.frame) {
         card.placeholder.hidden = true;
-        card.frame = document.createElement("iframe"); card.frame.title = `${run.modelName || run.model} 的鹈鹕动画`;
-        card.frame.setAttribute("sandbox", "allow-scripts"); card.frame.referrerPolicy = "no-referrer";
-        card.frame.src = run.previewUrl; card.zone.append(card.frame); fitPreview(card); previewObserver?.observe(card.zone);
+        card.frame = animationFrame(run, `${run.modelName || run.model} 的鹈鹕动画`);
+        card.zone.append(card.frame); fitPreview(card); previewObserver?.observe(card.zone);
       }
       return;
     }
@@ -1518,7 +1614,12 @@ import { createChangelog } from './changelog.mjs';
           const liveIds = new Set(value.runs.map(run => run.id));
           for (const id of removed) if (!liveIds.has(id)) removed.delete(id);
           removeRuns([...knownIds].filter(id => !liveIds.has(id)), false);
-          for (const run of value.runs) updateRun(run, false); renderHistory();
+          for (const run of value.runs) {
+            const prior = runs.get(run.id);
+            if (prior && active(prior) && active(run) && run.kind !== 'fingerprint') { prior.loaded = false; prior.loading = false; }
+            updateRun(run, false);
+          }
+          renderHistory();
           applyAnnotationProjection(value.annotations);
           if (settingsUI.snapshot().capabilities.memory) settingsUI.invalidate();
           const current = runs.get(resultDetail?.id); if (current && active(current)) { current.loaded = false; loadDetail(current.id); }
@@ -1541,6 +1642,12 @@ import { createChangelog } from './changelog.mjs';
             if (value.progress) run.progress = mergeProgress(run.progress, value.progress);
             if (value.runtimeTiming) runtimeClock.observe(run, value.runtimeTiming);
             for (const [field, count] of [["content", "contentChars"], ["reasoning", "reasoningChars"]]) {
+              if ((value.outputRevision || 0) < (run.outputRevision || 0)) continue;
+              if (typeof value.replace?.[field] === "string" && value.outputRevision > (run.outputRevision || 0)) {
+                run[field] = value.replace[field]; run[count] = run[field].length;
+                (run.lastReplacement ||= {})[field] = value.outputRevision;
+                continue;
+              }
               const chunk = value[field] || "", total = value[count];
               // A detail snapshot can already contain this chunk when the SSE message arrives late.
               if (!Number.isFinite(total)) run[field] = (run[field] || "") + chunk;
@@ -1550,6 +1657,7 @@ import { createChangelog } from './changelog.mjs';
                 run[count] = total;
               }
             }
+            if (value.outputRevision > (run.outputRevision || 0)) run.outputRevision = value.outputRevision;
             if (value.firstContentMs != null) run.firstContentMs = value.firstContentMs;
             if (value.tokens && (value.usageRevision || 0) >= (run.usageRevision || 0)) {
               run.tokens = value.tokens; run.usage = value.usage; run.usageRevision = value.usageRevision || 0;
@@ -1584,6 +1692,7 @@ import { createChangelog } from './changelog.mjs';
     return ids.map(id => cards.get(`favorites:${id}`)).filter(Boolean);
   }
   const favoritesUI = createFavoritesUI({ $, node, text, button, iconButton, api, models, runs, modelLabel, active, makeUsage, renderUsage, mount: mountFavoriteRuns, openResultDetail, confirmAction, isVisible: () => activeView === "favorites", initialKind: query.get("automatic"), rememberView, accountLabel: targetLabel, parseTimeoutSeconds: generationTimeoutFromSeconds, API_LABELS, resolveApi, apiSelectionText,
+    CLIENT_LABELS, ROUTE_LABELS, chooseClient, clientText, planRequests,
     onAccountTarget: async (favorite, origin) => { const model = models.get(favorite.modelId); if (!model) return notice('原模型当前不可用，请刷新目录'); return accountTargets.open(model, origin, { initial: [{ mode: 'auto' }], onApply: async accounts => {
       const existing = await api('api/favorites'), targets = accounts.map(account => normalizeTarget({ modelId: favorite.modelId, account }));
       if (targets.some(target => existing.favorites.some(item => item.targetKey === target.targetKey))) throw new Error('所选账号目标已在收藏中，请选择新的账号目标');
@@ -1595,9 +1704,14 @@ import { createChangelog } from './changelog.mjs';
   const presetManager = createPresetManager({ document, $, settingsUI, openDrawer: (...args) => favoritesUI.openDrawer(...args), closeDrawer: () => favoritesUI.closeDrawer(), confirmAction,
     getKind: () => settingsKind(executionView), models: () => [...models.values()], defaultPrompt: () => defaults });
   const experimentControls = createExperimentControls({ $, kind: () => settingsKind(executionView), targetCount: () => accountTargets.targets(selected, executionView === 'fingerprint' && $('fp-pin').checked ? selectedAccounts : null).length });
+  const requestControls = createRequestControls({ $, node, api, kind: () => settingsKind(executionView), models, accounts: accountTargets,
+    targets: () => accountTargets.targets(selected), experiments: experimentControls, crypto, onChange: () => { settingsUI.cancelPreset(); updateApiHelp(); } });
+  $('check-history').addEventListener('click', () => setView('history'));
+  $('new-operation').addEventListener('click', () => { requestControls.setUncertain(false); error(''); updateSettings(); $('generate').focus(); });
   const notesUI = createRunNotes({ document, api, read: id => ({ annotation: annotationByRun.get(id), runRevision: annotationLocalRevisions.get(id) || 0 }), apply: applyAnnotation });
   const labTools = createLabTools({ document, $, api, settingsUI, openDrawer: (...args) => favoritesUI.openDrawer(...args), closeDrawer: () => favoritesUI.closeDrawer(), confirmAction,
     models: () => [...models.values()], records: () => [...runs.values()], readFilters: () => historyFilters,
+    hasNotes: () => [...annotationByRun.values()].some(item => item.note),
     filteredIds: () => [...runs.values()].filter(run => (!$('history-source').value || ($('history-source').value === 'automatic' ? run.source === 'automatic' : $('history-source').value === 'favorites' ? run.favoriteId && run.source !== 'automatic' : !run.favoriteId && run.source !== 'automatic')) && historyMatches(run, annotationByRun.get(run.id), { ...historyFilters, text: $('history-search').value, ...($('history-filter').value ? { kind: $('history-filter').value } : {}) })).map(run => run.id),
     setFilters: (filters, clear) => { historyFilters = filters; if (clear) $('history-search').value = ''; renderHistory(); }, onUpdated: async () => { await favoritesUI.refresh(); renderHistory(); } });
   $('history-tools').addEventListener('click', () => labTools.openHistoryFilters());
@@ -1620,11 +1734,36 @@ import { createChangelog } from './changelog.mjs';
   $("history-filter").addEventListener("change", renderHistory);
   $("history-source").addEventListener("change", renderHistory);
   $('history-search').addEventListener('input', renderHistory);
-  for (const name of ['current', 'fingerprint', 'candy']) $(`${name}-history-link`).addEventListener('click', () => openManualHistory(name));
+  $('setup-toggle').addEventListener('click', () => expandSetup($('setup-toggle').getAttribute('aria-expanded') !== 'true'));
+  $('request-jump').addEventListener('click', () => {
+    $('request-settings').scrollIntoView({ block: 'nearest' });
+    $(executionView === 'fingerprint' ? 'fp-api' : 'generation-api').focus({ preventScroll: true });
+  });
+  for (const name of ['current', 'fingerprint', 'candy']) {
+    $(`${name}-history-link`).addEventListener('click', () => openManualHistory(name));
+    const recent = $(`${name}-recent`), scroll = $(views[name].scroll);
+    const jump = button('历史批次', () => {
+      recent.scrollIntoView({ block: 'start', inline: 'nearest' });
+      recent.focus({ preventScroll: true });
+    }, 'quiet desk-jump');
+    recent.setAttribute('tabindex', '-1'); jump.setAttribute('aria-controls', recent.id);
+    $(`${name}-batch-actions`).append(jump);
+    const back = button('返回本批次', () => {
+      scroll.scrollTop = 0; scroll.scrollIntoView({ block: 'nearest' }); scroll.focus({ preventScroll: true });
+    }, 'quiet desk-jump desk-jump-up');
+    back.setAttribute('aria-controls', scroll.id); $(`${name}-history-footer`).append(back);
+  }
   $("favorite-selected").addEventListener("click", async () => {
     const control = $("favorite-selected"); if (control.disabled || addingFavorites || !validateNumber("max-tokens", "输出上限") || !validateNumber("generation-timeout", "生成超时")) return;
     const originView = activeView; addingFavorites = true; control.disabled = true; control.setAttribute("aria-busy", "true");
-    try { await favoritesUI.addSelected(accountTargets.supported ? accountTargets.targets(selected, executionView === 'fingerprint' && $('fp-pin').checked ? selectedAccounts : null) : [...selected], { maxTokens: Number($("max-tokens").value), timeoutMs: generationTimeoutFromSeconds($("generation-timeout").value), prompt: $("prompt").value, ...(executionView === 'fingerprint' ? { fingerprint: { api: $('fp-api').value || 'auto' } } : { generationApis: { [settingsKind(executionView)]: $('generation-api').value || 'auto' } }) }); if (activeView === originView) setView("favorites"); }
+    try {
+      const targets = accountTargets.supported ? accountTargets.targets(selected, executionView === 'fingerprint' && $('fp-pin').checked ? selectedAccounts : null) : [...selected];
+      const parameters = executionView === 'fingerprint'
+        ? { fingerprint: { api: $('fp-api').value || 'auto', strict: $('fp-strict').checked, serviceTier: $('fp-tier').value || 'default' } }
+        : { generationApis: { [settingsKind(executionView)]: $('generation-api').value || 'auto' } };
+      await favoritesUI.addSelected(targets, { maxTokens: Number($("max-tokens").value), timeoutMs: generationTimeoutFromSeconds($("generation-timeout").value), prompt: $("prompt").value, ...parameters });
+      if (activeView === originView) setView("favorites");
+    }
     catch (err) { error(err.message); } finally { addingFavorites = false; control.removeAttribute("aria-busy"); control.disabled = !selected.size || !favoritesAvailable; }
   });
   function renderBank(value) {
@@ -1809,22 +1948,42 @@ import { createChangelog } from './changelog.mjs';
     }
     if (Date.now() >= nextCatalogRefresh) refreshCatalog(false);
   }
+  function setCatalogStatus(message) {
+    if (!requestControls.enabled) return;
+    requestControls.catalogError(message);
+    renderApiHelp();
+  }
   async function refreshCatalog(manual) {
     const control = $("refresh-models"); if (control.disabled) return; control.disabled = true;
+    setCatalogStatus('正在刷新模型和账号，请稍候');
+    let focusTarget;
     try {
       const { models: list } = await api('api/models');
       if (!Array.isArray(list)) throw new Error('模型目录格式无效');
-      if (JSON.stringify(list) !== JSON.stringify([...models.values()])) updateModels(list);
+      if (requestControls.enabled) await accountTargets.refresh(new Map(list.map(model => [model.id, model])));
+      if (JSON.stringify(list) !== JSON.stringify([...models.values()])) {
+        const { modelId, catalogFocus } = document.activeElement?.dataset || {};
+        updateModels(list);
+        if (catalogFocus) {
+          const container = $(catalogFocus === 'model' ? 'model-list' : 'selected-models');
+          focusTarget = [...container.querySelectorAll('input, select, button')].find(item => item.dataset.modelId === modelId && item.dataset.catalogFocus === catalogFocus)
+            || (models.size ? $('model-search') : control);
+        }
+      }
+      setCatalogStatus('');
       if (manual) notice('');
-    } catch (err) { if (manual) notice(err.message); }
-    finally { nextCatalogRefresh = Date.now() + catalogInterval; control.disabled = false; }
+    } catch (err) {
+      setCatalogStatus('目录刷新失败，请重新刷新模型和账号。' + err.message);
+      if (manual) notice(err.message);
+    }
+    finally { nextCatalogRefresh = Date.now() + catalogInterval; control.disabled = false; focusTarget?.focus({ preventScroll: true }); }
   }
   $("refresh-models").addEventListener("click", () => refreshCatalog(true));
   function validateNumber(id, label) {
     const control = $(id), value = Number(control.value);
     try {
       if (id === 'generation-timeout') generationTimeoutFromSeconds(control.value);
-      else if (!control.value.trim() || !Number.isSafeInteger(value) || value < 0) throw new Error(`${label}需为非负整数，0 表示不设上限`);
+      else if (!control.value.trim() || !Number.isSafeInteger(value) || value < 0) throw new Error(`${label}需为非负整数，0 表示${id === 'max-tokens' ? '不设自定义输出上限' : '不设上限'}`);
     } catch (err) { $("advanced-settings").open = true; control.setAttribute("aria-invalid", "true"); error(err.message); control.focus(); return false; }
     control.removeAttribute("aria-invalid"); return true;
   }
@@ -1833,36 +1992,58 @@ import { createChangelog } from './changelog.mjs';
     if (["history", "favorites"].includes(activeView) || $("generate").disabled) return;
     error("");
     if (!selected.size) { error("请选择至少一个模型"); return; }
-    if (executionView === "current" && !$("prompt").value.trim()) { togglePrompt(true); error("请填写测试提示词"); $("prompt").setAttribute("aria-invalid", "true"); return; }
+    if (executionView === "current" && !$("prompt").value.trim()) { togglePrompt(true); error("请填写测试提示词"); $("prompt").setAttribute("aria-invalid", "true"); $('prompt').focus(); return; }
     $("prompt").removeAttribute("aria-invalid");
     for (const [id, label] of [["max-tokens", "输出上限"], ["generation-timeout", "生成超时"], ["concurrency", "每批并行数"]]) {
       if (!validateNumber(id, label)) return;
     }
     const mode = executionView; let parameters;
+    try { experimentControls.capture(); $('repeat-count').removeAttribute('aria-invalid'); }
+    catch (err) { $('advanced-settings').open = true; error(err.message); $('repeat-count').setAttribute('aria-invalid', 'true'); $('repeat-count').focus(); return; }
     try { parameters = settingsUI.capture(settingsKind(mode)); }
     catch (err) { error(err.message); return; }
     const unsupported = [...selected].find(([id, effort]) => effort && !models.get(id)?.efforts.includes(effort));
     if (unsupported) { error(`${models.get(unsupported[0])?.name || unsupported[0]} 不支持保存的思考档位，请选择当前支持的档位`); return; }
-    settingsUI.flush(); creating = true; updateSettings();
+    settingsUI.flush(); creating = true; $('generate').disabled = true;
     try {
       const { effortByModel, ...captured } = parameters, experiment = experimentControls.capture();
       const targets = accountTargets.targets(selected, mode === 'fingerprint' && $('fp-pin').checked ? selectedAccounts : null);
-      const body = await api("api/runs", { method: "POST", body: JSON.stringify({
+      const body = await requestControls.submit({
         ...captured, ...experiment, ...(mode !== "current" ? { kind: mode } : {}), ...(accountTargets.supported ? { targets } : { models: [...selected].map(([id, effort]) => ({ id, effort,
           ...(mode === "fingerprint" && $("fp-pin").checked && selectedAccounts.get(id) ? { account: selectedAccounts.get(id) } : {}) })) }),
-      }) });
+      });
       for (const run of body.runs) updateRun(run, false); renderHistory();
       showBatch(batchKey(body.runs[0]), mode); notice("");
       if (mode === "fingerprint" && body.runs[0].bank) renderBank({ state: "ready", meta: body.runs[0].bank });
-    } catch (err) { error(err.message); }
+    } catch (err) {
+      if (requestControls.enabled && err.status === 409) await refreshCatalog(false);
+      error(err.message); err.field?.focus();
+    }
     finally { creating = false; updateSettings(); }
   });
+  const dailyCancelChanged = '每日批次已变化，本次未取消。已刷新历史，请核对后再次取消。';
   for (const view of Object.values(views).filter(view => view !== views.favorites)) $(view.cancel).addEventListener("click", async () => {
     const control = $(view.cancel); if (control.disabled) return; control.disabled = true;
+    const daily = batchCancel && view.batchId?.startsWith('daily:');
     try {
-      if (batchCancel && view.batchId && !view.batchId.startsWith("daily:")) { const body = await api(`api/batches/${view.batchId}/cancel`, { method: "POST" }); for (const run of body.runs) updateRun(run); }
-      else for (const id of [...view.ids]) if (active(runs.get(id) || {})) updateRun(await api(`api/runs/${id}/cancel`, { method: "POST" }));
-    } catch (err) { notice(err.message); } finally { control.disabled = false; }
+      if (batchCancel && view.batchId) {
+        const body = daily
+          ? await api("api/batches/cancel", { method: "POST", body: JSON.stringify({ runIds: view.ids }) })
+          : await api(`api/batches/${view.batchId}/cancel`, { method: "POST" });
+        for (const run of body.runs) updateRun(run, false);
+        renderHistory();
+        if (daily && $('notice').textContent === dailyCancelChanged) notice('');
+      } else for (const id of [...view.ids]) if (active(runs.get(id) || {})) updateRun(await api(`api/runs/${id}/cancel`, { method: "POST" }));
+    } catch (err) {
+      if (!daily || err.status !== 409) { notice(err.message); return; }
+      try {
+        const known = [...runs.keys()], latest = await api('api/runs');
+        const live = new Set(latest.runs.map(run => run.id));
+        removeRuns(known.filter(id => !live.has(id)), false);
+        for (const run of latest.runs) updateRun(run, false);
+        renderHistory(); notice(dailyCancelChanged);
+      } catch { notice('本次未取消，无法更新历史。请刷新页面后核对任务。'); }
+    } finally { control.disabled = false; }
   });
   addEventListener("message", (event) => {
     const data = event.data;
@@ -1897,6 +2078,7 @@ import { createChangelog } from './changelog.mjs';
     $("connection").setAttribute("aria-label", "正在连接"); $("connection").title = "正在连接";
     try {
     const boot = await api("api/bootstrap"); initialized = true;
+    requestControls.load(boot);
     notesAvailable = boot.notesAvailable === true; $('history-search-row').hidden = !notesAvailable; $('history-tools').hidden = !notesAvailable; accountTargets.load(boot.accountsAvailable); labTools.load(boot); $('fp-pin-row').hidden = accountTargets.supported;
     cleanupPaused = boot.cleanupPaused === true; annotationsAvailable = boot.annotationsAvailable === true; annotationsError = boot.annotationsError || ""; applyAnnotationProjection(boot.annotations);
     defaults = boot.defaultPrompt; if (!boot.settingsCapabilities?.memory) $("prompt").value = defaults;
@@ -1919,8 +2101,9 @@ import { createChangelog } from './changelog.mjs';
     $("toggle-data-dir").title = boot.dataDir; $("data-dir").hidden = true;
     if (!batchCleanup) historyNotice("单批删除需要重新开启插件；当前仍可查看历史和使用批量清理。");
     historyTimeZone = boot.historyTimeZone;
-    updateModels(boot.models); nextCatalogRefresh = Date.now() + catalogInterval; for (const run of boot.runs) { runs.set(run.id, run); runtimeClock.observe(run); } renderHistory(); favoritesUI.init(boot);
+    updateModels(boot.models); nextCatalogRefresh = Date.now() + catalogInterval; for (const run of boot.runs) { indexRun(run); runtimeClock.observe(run); } renderHistory(); favoritesUI.init(boot);
     const startupErrors = [boot.error, boot.favoritesError ? `${boot.favoritesError}。自动测试已停用，原配置已保留；历史和手动测试仍可使用。恢复配置后请重新开启插件。` : "",
+      boot.recovery?.unreadable ? `${boot.recovery.unreadable} 份历史无法读取，已跳过，原文件保留。请检查保存目录中的运行记录。` : "",
       boot.recovery?.repairWarnings ? `${boot.recovery.repairWarnings} 份历史的启动恢复未能写入磁盘，已有输出仍可读取。请检查保存目录权限与剩余空间后重新开启插件。` : ""].filter(Boolean);
     if (startupErrors.length) notice(startupErrors.join("；"));
     for (const [name, kind, param] of [["current", "pelican", "run"], ["fingerprint", "fingerprint", "fingerprint"], ["candy", "candy", "candy"]]) {
@@ -1932,7 +2115,9 @@ import { createChangelog } from './changelog.mjs';
     const historyRun = query.get("history"), historyId = historyKeys.get(historyRun);
     if (historyId) { showBatch(historyId, "history"); dailyPreview?.revealRun?.(historyRun); }
     events();
+    $('startup-status').hidden = true;
     } catch (err) {
+      $('startup-status').hidden = false;
       initialized = false; updateSettings(); notice(err.message); $("connection").setAttribute("aria-label", "连接失败"); $("connection").title = "连接失败";
       if (!reconnecting) $("notice").append(button("重试连接", bootstrap, "quiet retry-connection"));
     } finally { bootstrapping = false; }

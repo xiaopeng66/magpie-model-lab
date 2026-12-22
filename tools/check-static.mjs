@@ -24,7 +24,10 @@ const browserBuild = await Bun.build({ entrypoints: [join(root, 'ui/app.js'), jo
 assert.equal(browserBuild.success, true, JSON.stringify(browserBuild.logs));
 assert.equal(browserBuild.logs.length, 0);
 const html = await readFile(join(root, "ui/index.html"), "utf8");
-const css = await readFile(join(root, "ui/style.css"), "utf8");
+const styles = [...html.matchAll(/<link rel="stylesheet" href="([\w.-]+\.css)"/g)].map(match => match[1]);
+assert.ok(styles.includes('style.css') && styles.includes('workbench.css'), 'Missing workbench stylesheet');
+const styleFiles = styles.map(name => join(root, 'ui', name));
+const css = (await Promise.all(styleFiles.map(file => readFile(file, 'utf8')))).join('\n');
 const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(match => match[1]);
 assert.equal(new Set(ids).size, ids.length, "Duplicate HTML IDs");
 const uses = [...html.matchAll(/<use\s+href="#([^"]+)"/g)].map(match => match[1]);
@@ -49,7 +52,7 @@ const bootCSS = boot.match(/<style>([\s\S]*?)<\/style>/)?.[1];
 assert.ok(bootCSS, "Missing entry page styles");
 await mkdir(output, { recursive: true });
 await writeFile(join(output, "boot.css"), bootCSS);
-const styleBuild = await Bun.build({ entrypoints: [join(root, "ui/style.css"), join(root, "ui/polish.css"), join(root, "ui/enhancements.css"), join(output, "boot.css")], target: "browser", write: false });
+const styleBuild = await Bun.build({ entrypoints: [...styleFiles, join(output, "boot.css")], target: "browser", write: false });
 assert.equal(styleBuild.success, true, JSON.stringify(styleBuild.logs));
 assert.equal(styleBuild.logs.length, 0);
 const theme = block => Object.fromEntries([...block.matchAll(/(--[\w-]+)\s*:\s*(#[0-9a-f]{6})\s*;/gi)].map(match => [match[1], match[2]]));
@@ -83,6 +86,6 @@ for (const file of documents) {
     links++;
   }
 }
-const report = { at: new Date().toISOString(), version: metadata.version, javascriptFiles: javascript.length, browserModuleBuild: { success: browserBuild.success, logs: browserBuild.logs.length }, htmlIDs: ids.length, svgUses: uses.length, cssVariables: declared.size, cssBuild: { success: styleBuild.success, logs: styleBuild.logs.length }, contrast, localDocLinks: links };
+const report = { at: new Date().toISOString(), version: metadata.version, javascriptFiles: javascript.length, browserModuleBuild: { success: browserBuild.success, logs: browserBuild.logs.length }, htmlIDs: ids.length, svgUses: uses.length, cssVariables: declared.size, cssBuild: { styles, success: styleBuild.success, logs: styleBuild.logs.length }, contrast, localDocLinks: links };
 await writeFile(join(root, ".test-data", `audit-${metadata.version}-static.json`), JSON.stringify(report, null, 2) + "\n");
 console.log(JSON.stringify(report, null, 2));

@@ -10,17 +10,36 @@ const run = { id: '70158f4b-7844-459d-85dc-3c1cdd0d0164', batchId: '70158f4b-784
   upstreamStatus: 403, requestId: 'fixture-trace', error: 'private prompt should not be copied', content: 'private model output', requestDiagnostic: { version: 1, stage: 'headers', httpStatus: 403, bodyReceived: true, modelEventReceived: false } };
 const boot = { models: [model], runs: [], defaultPrompt: 'animate', candyAvailable: true, fingerprintAvailable: true, favoritesAvailable: true, favorites: { favorites: [favorite], plans: [], enabled: true, concurrency: 3 } };
 
+test('the API explanation follows client changes and only describes the limit of the planned protocol', async t => {
+  const target = { ...model, nativeEndpoints: ['chat_completions'], routes: { gateway: true, apis: ['chat_completions', 'messages'], clients: ['claude'] } };
+  const ui = await uiHarness({ bootstrap: { ...boot, models: [target], requestPlanVersion: 1 } }); t.after(() => ui.closeStream());
+  const get = id => ui.elements.get(id);
+  await waitFor(() => ui.descendants(get('model-list'), 'input').length);
+  const pick = ui.descendants(get('model-list'), 'input')[0]; pick.checked = true; await pick.fire('change');
+  get('max-tokens').value = '0'; await get('max-tokens').fire('input');
+  assert.match(get('generation-api-help').textContent, /Chat Completions/);
+  assert.doesNotMatch(get('generation-api-help').textContent, /64000/);
+  get('client-environment').value = 'match'; await get('client-environment').fire('change');
+  assert.match(get('generation-api-help').textContent, /Messages.*64000/);
+  assert.doesNotMatch(get('generation-api-help').textContent, /Chat/);
+  get('generation-api').value = 'gemini'; await get('generation-api').fire('change');
+  assert.match(get('generation-api-help').textContent, /Gemini.*网关/);
+  assert.doesNotMatch(get('generation-api-help').textContent, /64000/);
+});
+
 test('manual API explanation updates before generation on selection, token change and mode switch', async t => {
   const ui = await uiHarness({ bootstrap: boot }); t.after(() => ui.closeStream());
   await waitFor(() => ui.descendants(ui.elements.get('model-list'), 'input').length);
   const pick = ui.descendants(ui.elements.get('model-list'), 'input')[0]; pick.checked = true; await pick.fire('change');
   assert.match(ui.elements.get('generation-api-help').textContent, /Messages/);
   ui.elements.get('max-tokens').value = '0'; await ui.elements.get('max-tokens').fire('input');
-  assert.match(ui.elements.get('generation-api-help').textContent, /max_tokens.*Chat/);
+  assert.match(ui.elements.get('generation-api-help').textContent, /Messages.*64000/);
+  assert.doesNotMatch(ui.elements.get('generation-api-help').textContent, /转换为 Chat|改用 Chat/);
   await ui.elements.get('fingerprint-tab').fire('click');
   ui.elements.get('max-tokens').value = '0'; await ui.elements.get('max-tokens').fire('input');
   assert.equal(ui.elements.get('generation-api-help').hidden, false);
-  assert.match(ui.elements.get('generation-api-help').textContent, /max_tokens.*Chat/);
+  assert.match(ui.elements.get('generation-api-help').textContent, /Messages.*64000/);
+  assert.doesNotMatch(ui.elements.get('generation-api-help').textContent, /转换为 Chat|改用 Chat/);
 });
 
 test('saving a plan sends the selected API and preserves a different animation API', async t => {

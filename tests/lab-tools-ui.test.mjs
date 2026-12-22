@@ -11,7 +11,7 @@ async function setup(t, { api = async () => ({}), confirmAction = async () => tr
   ui.elements.get('favorite-drawer').hidden = false;
   const close = () => { onClose?.(); onClose = null; body.replaceChildren(); footer.replaceChildren(); ui.elements.get('favorite-drawer').hidden = true; };
   const tools = createLabTools({ document: ui.document, $: id => ui.elements.get(id), api, settingsUI: { snapshot: () => ({ capabilities: {}, queue: null }), flush: async () => ({ state: 'saved' }), refresh: async () => {}, savePatch: async () => ({ state: 'saved' }), ...settingsUI }, openDrawer: (_title, _origin, _mode, callback) => { close(); onClose = callback; ui.elements.get('favorite-drawer').hidden = false; return body; }, closeDrawer: close, confirmAction,
-    models: () => [{ provider: 'fixture', id: 'fixture/one' }], records, filteredIds: () => ['record'], readFilters: () => ui.filters || {}, setFilters: value => { ui.filters = value; }, onUpdated: async () => {} });
+    models: () => [{ provider: 'fixture', id: 'fixture/one' }], records, hasNotes: () => records().some(record => record.note), filteredIds: () => ['record'], readFilters: () => ui.filters || {}, setFilters: value => { ui.filters = value; }, onUpdated: async () => {} });
   tools.load({ configAvailable: true, notesAvailable: true });
   const find = label => [...ui.descendants(body, 'button'), ...ui.descendants(footer, 'button')].find(button => button.textContent === label);
   return { ui, tools, body, find, close };
@@ -85,6 +85,23 @@ test('invalid dates are shown beside the filter and do not apply conditions', as
   const env = await setup(t); env.tools.openHistoryFilters();
   const from = env.ui.descendants(env.body, 'input').find(input => input.getAttribute('aria-label') === '开始日期 · 含当天'); from.value = 'invalid-date';
   await env.find('应用筛选').fire('click'); assert.equal(env.ui.filters, undefined); assert.ok(env.ui.descendants(env.body).some(node => /日期.*无效/.test(node.textContent)));
+});
+
+test('history route, effective client and comparison filters survive reopening and clear together', async t => {
+  const env = await setup(t); env.tools.openHistoryFilters();
+  const select = label => env.ui.descendants(env.body, 'select').find(control => control.getAttribute('aria-label') === label);
+  assert.ok(select('请求通道'));
+  assert.ok(select('实际客户端'));
+  assert.ok([...select('实际客户端').children].some(option => option.value === 'antigravity'));
+  assert.ok(select('对照角色'));
+  select('请求通道').value = 'direct'; select('实际客户端').value = 'antigravity'; select('对照角色').value = 'primary';
+  await env.find('应用筛选').fire('click');
+  assert.equal(env.ui.filters.route, 'direct'); assert.equal(env.ui.filters.client, 'antigravity'); assert.equal(env.ui.filters.role, 'primary');
+  env.tools.openHistoryFilters();
+  assert.equal(select('请求通道').value, 'direct'); assert.equal(select('实际客户端').value, 'antigravity'); assert.equal(select('对照角色').value, 'primary');
+  await env.find('清除筛选').fire('click');
+  assert.deepEqual(env.ui.filters, {});
+  assert.equal(select('请求通道').value, ''); assert.equal(select('实际客户端').value, ''); assert.equal(select('对照角色').value, '');
 });
 
 test('history date filters retain the selected local dates and UTC boundaries when reopened and applied again', async t => {

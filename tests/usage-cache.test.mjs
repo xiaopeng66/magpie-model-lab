@@ -10,8 +10,108 @@ import { summary } from '../lib/result.mjs';
 import { sampleFingerprint } from '../lib/fingerprint-sample.mjs';
 import { temporary, fakeGateway, startTestServer, waitFor } from './helpers.mjs';
 import { fingerprintGateway, numberReply } from './fingerprint-helpers.mjs';
+import { Runner } from '../lib/runner.mjs';
+import { RunStore } from '../lib/store.mjs';
+
+const reported = { input_tokens: 8, output_tokens: 4, total_tokens: 12 };
+for (const [api, frame] of [
+  ['chat_completions', { choices: [{ delta: { refusal: 'declined' } }], usage: reported }],
+  ['responses', { type: 'response.failed', response: { status: 'failed', error: { message: 'failed' }, usage: reported } }],
+  ['messages', { type: 'error', error: { message: 'failed' }, usage: reported }],
+  ['gemini', { candidates: [{ finishReason: 'SAFETY' }], usageMetadata: { promptTokenCount: 8, candidatesTokenCount: 4, totalTokenCount: 12 } }],
+]) test(`${api} keeps usage reported by a failed final event without accepting the response`, async t => {
+  const { dir, usage } = await ledger(t), store = new RunStore(dir); await store.init();
+  const upstream = await fingerprintGateway(t, { handler({ res, chunk }) {
+    res.writeHead(200, { 'content-type': 'text/event-stream' }); chunk(frame); res.end();
+  } });
+  const runner = new Runner({ store, usage, gateway: new Gateway({ url: upstream.url }) });
+  t.after(() => runner.close());
+  const [run] = await runner.submit({ kind: 'candy', api, models: [{ id: 'fixture/chat' }] });
+  await waitFor(() => runner.get(run.id).status === 'error' && !runner.busy(run.id));
+  assert.equal(usage.summary().knownRequests, 1);
+  assert.equal(usage.summary().tokens, 12);
+  assert.equal(tokenUsage(runner.get(run.id)).total, 12);
+});
+
+for (const kind of ['candy', 'fingerprint']) test(`${kind} Messages text chunks do not queue repeated ledger writes`, async t => {
+  const { dir, usage } = await ledger(t), store = new RunStore(dir); await store.init();
+  const upstream = await fingerprintGateway(t, { handler({ res, chunk }) {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    chunk({ type: 'message_start', message: { usage: { input_tokens: 20, output_tokens: 0 } } });
+    for (let index = 0; index < 32; index++) {
+      chunk({ type: 'content_block_delta', delta: { type: 'text_delta', text: ' ' } });
+    }
+    chunk({ type: 'content_block_delta', delta: { type: 'text_delta', text: kind === 'candy' ? '最终答案：21' : numberReply() } });
+    chunk({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 400 } });
+    chunk({ type: 'message_stop' }); res.end();
+  } });
+  const bank = { load: async () => ({ meta: {}, detector: { analyze: () => ({ decision: 'scored' }) } }), close: async () => {} };
+  const runner = new Runner({ store, usage, bank, gateway: new Gateway({ url: upstream.url }) });
+  t.after(() => runner.close());
+  const [run] = await runner.submit({ kind, api: 'messages', models: [{ id: 'fixture/messages' }] });
+  await waitFor(() => !['queued', 'running'].includes(runner.runs.get(run.id).status) && !runner.busy(run.id), 15000);
+  const requests = kind === 'candy' ? 1 : 3;
+  assert.equal(runner.get(run.id).status, 'completed');
+  assert.equal(usage.summary().knownRequests, requests);
+  assert.equal(usage.summary().tokens, 420 * requests);
+  assert.ok(usage.file.data.revision <= 6 * requests, `${usage.file.data.revision} ledger writes for ${requests} requests with only two usage updates each`);
+});
 
 const clock = () => Date.parse('2026-11-24T07:00:00Z');
+
+test('a burst of changing usage is durable at settlement without one disk commit per token', async t => {
+  const { dir, usage } = await ledger(t);
+  const first = await issue(usage, { input_tokens: 20, output_tokens: 0 });
+  const second = await issue(usage, { total_tokens: 10 });
+  const before = usage.file.data.revision, pending = [];
+  for (let revision = 2; revision <= 101; revision++) {
+    pending.push(usage.observe(first, { input_tokens: 20, output_tokens: revision }, revision));
+    pending.push(usage.observe(second, { total_tokens: 10 + revision }, revision));
+  }
+  pending.push(usage.observe(first, { output_tokens: 2 }, 102));
+  pending.push(usage.observe(second, { total_tokens: 9999 }, 99));
+  await usage.complete(first);
+  await usage.complete(second);
+  await Promise.all(pending);
+  const saved = JSON.parse(await readFile(join(dir, '.budgets/state.json'), 'utf8'));
+  assert.ok(saved.entries[first].settledAt && saved.entries[second].settledAt);
+  assert.equal(saved.entries[first].tokens, 121);
+  assert.equal(saved.entries[second].tokens, 111);
+  assert.equal(usage.summary().usageNeedsReview, 1);
+  t.diagnostic(`${saved.revision - before} ledger commits including both settlements`);
+  assert.ok(saved.revision - before <= 5, `${saved.revision - before} writes delayed settlement of two requests`);
+});
+
+test('a ledger capacity error for one observation does not discard a preceding update that fits', async t => {
+  const { dir, usage } = await ledger(t);
+  const first = await issue(usage), second = await issue(usage);
+  const initial = await readFile(join(dir, '.budgets/state.json'));
+  usage.file.maxBytes = initial.length + 60;
+  const counts = { input_tokens: 20, output_tokens: 15 };
+  const outcomes = await Promise.allSettled([usage.observe(first, counts, 1), usage.observe(second, counts, 1)]);
+  assert.equal(outcomes[0].status, 'fulfilled');
+  assert.equal(outcomes[1].reason?.status, 413);
+  const saved = JSON.parse(await readFile(join(dir, '.budgets/state.json'), 'utf8'));
+  assert.equal(saved.entries[first].tokens, 35);
+  assert.equal(saved.entries[second].tokens, null);
+});
+
+test('usage batches respect settlement order and close drains accepted observations only', async t => {
+  const { dir, usage } = await ledger(t);
+  const first = await issue(usage), second = await issue(usage);
+  const accepted = [usage.observe(first, { total_tokens: 20 }, 1), usage.complete(first), usage.observe(second, { total_tokens: 40 }, 1)];
+  const closing = usage.close();
+  await assert.rejects(usage.observe(second, { total_tokens: 55 }, 2), /关闭/);
+  await closing;
+  await Promise.all(accepted);
+  const previous = JSON.parse(await readFile(join(dir, '.budgets/state.previous.json'), 'utf8'));
+  const saved = JSON.parse(await readFile(join(dir, '.budgets/state.json'), 'utf8'));
+  assert.ok(previous.entries[first].settledAt);
+  assert.equal(previous.entries[first].tokens, 20);
+  assert.equal(previous.entries[second].tokens, null);
+  assert.equal(saved.entries[second].tokens, 40);
+});
+
 async function ledger(t) {
   const dir = await temporary(t), usage = new UsageLedger(dir, { now: clock, timeZone: 'UTC' });
   await usage.init(); t.after(() => usage.close()); return { dir, usage };

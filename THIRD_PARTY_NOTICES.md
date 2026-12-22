@@ -58,6 +58,16 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## Client simulation request features
+
+The built-in Codex, Claude Code, and Antigravity request identity values in
+`lib/client-simulation.mjs` are adapted from the MIT-licensed client profiles
+in [KaranocaVe/magpie-fingerprint](https://github.com/KaranocaVe/magpie-fingerprint),
+locally inspected at plugin version 0.1.4. The MIT notice for xqy2006 above
+also applies to those profile values. The transport and simplified application
+logic are implemented here. No other plugin, client executable, recorded user
+headers, tool definitions, or workspace context is bundled.
+
 ## fzstd 0.1.1
 
 The vendored SDK contains this MIT-licensed decoder. Runtimes with a built-in

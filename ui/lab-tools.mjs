@@ -1,7 +1,7 @@
 import { generationTimeoutFromSeconds } from '../lib/test-parameters.mjs';
 import { accountLabel } from '../lib/targets.mjs';
 
-export function createLabTools({ document, $, api, settingsUI, openDrawer, closeDrawer, confirmAction, models, records, filteredIds, readFilters, setFilters, onUpdated }) {
+export function createLabTools({ document, $, api, settingsUI, openDrawer, closeDrawer, confirmAction, models, records, filteredIds, readFilters, setFilters, hasNotes, onUpdated }) {
   let capabilities = {}, generation = 0;
   const node = (tag, value, className = '') => { const out = document.createElement(tag); out.className = className; if (value !== undefined) out.textContent = value; return out; };
   const button = (value, action, className = '') => { const out = node('button', value, className); out.type = 'button'; out.addEventListener('click', action); return out; };
@@ -45,13 +45,13 @@ export function createLabTools({ document, $, api, settingsUI, openDrawer, close
     body.append(node('p', '同时作用于本插件的手动批次和自动计划。每批并行数仍在测试设置中调整。', 'help'));
     const grid = columns(body);
     const first = field(grid, '供应商并行上限', base.providerConcurrency, 'number');
-    const second = field(grid, '固定账号并行上限', base.accountConcurrency, 'number');
+    const second = field(grid, '账号并行上限', base.accountConcurrency, 'number');
     const third = intervalField(grid, '请求间隔 · 秒', base.minIntervalMs);
     third.parentElement.classList.add('phase-form-wide');
-    body.append(node('p', '并行上限按每个供应商、每个固定账号分别计算；间隔限制相邻请求的启动时间。0 表示不额外限制。', 'help'));
+    body.append(node('p', '分别限制每个供应商、账号；包含已确定 Key 的直连自动目标。间隔限制请求启动时间。0 表示不额外限制。', 'help'));
     const defaultActions = node('div', undefined, 'phase-settings-actions'), defaultFeedback = status(body);
     const saveDefaults = button('保存默认限制', () => persist(async current => {
-      const value = { providerConcurrency: integer(first, '供应商并行上限'), accountConcurrency: integer(second, '固定账号并行上限'), minIntervalMs: intervalValue(third, '请求间隔') };
+      const value = { providerConcurrency: integer(first, '供应商并行上限'), accountConcurrency: integer(second, '账号并行上限'), minIntervalMs: intervalValue(third, '请求间隔') };
       if (!same(defaults(current), defaults(base)) && !same(defaults(current), value)) throw Error('默认设置已被其他页面修改；输入已保留，请重新打开并核对');
       return { ...writable(current), ...value };
     }, defaultFeedback, () => { base = structuredClone(snapshot()); ruleFeedback.textContent = ''; defaultFeedback.textContent = '默认限制已保存，接下来发出的请求使用这些限制。'; }), 'primary');
@@ -273,6 +273,7 @@ export function createLabTools({ document, $, api, settingsUI, openDrawer, close
   }
   function configSettings(content) {
     const body = section(content, '转移模型与测试设置'), share = check(body, '导出时去除账号绑定，方便分享', true), feedback = status(body);
+    if (settingsUI.snapshot().capabilities.clientPresets) body.append(node('p', '包含客户端环境的方案或收藏需使用 v1.1.4 或更高版本导入。', 'help'));
     body.append(node('p', '包含模型、常用参数和自动计划。分享时接收者需要重新选择账号；账号专属限制也会省略。', 'help'));
     body.append(node('p', '配置文件不包含历史记录、登录凭据或用量统计。', 'help'));
     const save = button('保存配置 JSON', async () => { save.disabled = true; try { const result = await post('api/config/save', { shareMode: share.checked }); feedback.textContent = result.cancelled ? '已取消保存' : `配置已保存 · ${result.path}`; } catch (error) { feedback.textContent = error.message; } finally { save.disabled = false; } });
@@ -319,6 +320,13 @@ export function createLabTools({ document, $, api, settingsUI, openDrawer, close
         preview = result; previewHost.replaceChildren();
         previewHost.append(node('p', `已核对 ${preview.differences.length} 个目标。`, 'help'));
         if (preview.pausedPlanIds.length) previewHost.append(node('p', `${preview.pausedPlanIds.length} 个新建或受影响的计划会在导入后暂停。`, 'help'));
+        for (const { sourceRef, kind } of preview.pausedPlans || []) {
+          previewHost.append(node('p', `${targetLabels.get(sourceRef) || '目标'} · ${planLabels[kind] || '自动计划'} · 导入后暂停`, 'help'));
+        }
+        for (const policy of preview.clearedPolicies || []) {
+          const title = policy.preset ? `方案“${policy.preset}”` : `${targetLabels.get(policy.sourceRef)} · ${planLabels[policy.kind]}`;
+          previewHost.append(node('p', `覆盖后将清除${title}的客户端设置。`, 'form-error'));
+        }
         for (const { sourceRef, action } of preview.differences) {
           previewHost.append(node('p', `${targetLabels.get(sourceRef) || '目标'}：${actionLabels[action] || '待核对'}`, 'help'));
         }
@@ -410,19 +418,23 @@ export function createLabTools({ document, $, api, settingsUI, openDrawer, close
 
   function openHistoryFilters() {
     const panel = opening('筛选历史', $('history-tools')), body = panel.content;
-    body.append(node('p', '组合条件筛选历史。模型和账号可填名称或标识，也可按备注内容查找。', 'help'));
+    body.append(node('p', '组合条件筛选历史。模型和账号可填名称或标识。', 'help'));
     const filters = readFilters(), filterBody = section(body, '筛选条件'), grid = columns(filterBody);
     const model = field(grid, '模型名称或标识', filters.model), account = field(grid, '账号名称或标识', filters.account), from = field(grid, '开始日期 · 含当天', dateDisplay(filters.from), 'date'), to = field(grid, '结束日期 · 不含当天', dateDisplay(filters.to), 'date');
     const result = select(grid, '结果或诊断', [['', '全部结果'], ['completed', '完成'], ['error', '失败'], ['cancelled', '取消'], ['interrupted', '中断'], ['match', '答案匹配'], ['mismatch', '答案不匹配'], ['review', '待复核'], ['timeout', '超时'], ['rate-limit', '限流'], ['authentication', '认证'], ['storage', '本地保存失败']], filters.result || '');
     const protectedValue = select(grid, '保护状态', [['', '全部'], ['yes', '受保护'], ['no', '未保护']], filters.protected === true ? 'yes' : filters.protected === false ? 'no' : '');
+    const route = select(grid, '请求通道', [['', '全部通道'], ['direct', '直连'], ['gateway', 'Magpie 网关'], ['unknown', '待核对']], filters.route || '');
+    const client = select(grid, '实际客户端', [['', '全部客户端'], ['standard', '标准 API'], ['codex', 'Codex'], ['claude', 'Claude Code'], ['antigravity', 'Antigravity'], ['unknown', '待核对']], filters.client || '');
+    const role = select(grid, '对照角色', [['', '全部角色'], ['single', '无标准对照'], ['primary', '客户端主测'], ['control', '标准 API 对照'], ['unknown', '待核对']], filters.role || '');
     const note = field(grid, '备注包含文字', filters.note), filterStatus = status(filterBody), actions = node('div', undefined, 'phase-settings-actions'); filterBody.append(actions);
+    note.parentElement.hidden = !filters.note && !hasNotes();
     actions.append(button('应用筛选', () => {
       try {
-        const value = { model: model.value, account: account.value, result: result.value, note: note.value, from: dateValue(from), to: dateValue(to), ...(protectedValue.value ? { protected: protectedValue.value === 'yes' } : {}) };
+        const value = { model: model.value, account: account.value, result: result.value, route: route.value, client: client.value, role: role.value, note: note.value, from: dateValue(from), to: dateValue(to), ...(protectedValue.value ? { protected: protectedValue.value === 'yes' } : {}) };
         if (value.from && value.to && value.from >= value.to) throw Error('结束日期需晚于开始日期');
         setFilters(value); filterStatus.textContent = `${filteredIds().length} 条记录符合筛选，关闭面板即可查看。`;
       } catch (error) { filterStatus.textContent = error.message; }
-    }, 'primary'), button('清除筛选', () => { setFilters({}, true); for (const input of [model, account, from, to, note]) input.value = ''; result.value = protectedValue.value = ''; filterStatus.textContent = '筛选已清除'; }));
+    }, 'primary'), button('清除筛选', () => { setFilters({}, true); for (const input of [model, account, from, to, note, result, protectedValue, route, client, role]) input.value = ''; note.parentElement.hidden = !hasNotes(); filterStatus.textContent = '筛选已清除'; }));
   }
   return { load(boot) { capabilities = boot; }, appendLocal, openHistoryFilters };
 }

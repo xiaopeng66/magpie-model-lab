@@ -1,6 +1,34 @@
 export const releaseNotes = [
   {
-    version: '1.1.3', date: '2026-12-13',
+    version: '1.1.4', date: '2026-12-22',
+    url: 'https://github.com/xiaopeng66/magpie-model-lab/releases/tag/v1.1.4',
+    summary: '模型实验室新增按模型和账号直连的客户端模拟，改进发送预估、停止测试、自动调度和用量记录，并修复网页及 Docker 访问问题。',
+    emphasizeLabels: true, thanks: ['unisong', 'Je-233', 'shangyuan006'],
+    sections: [
+      { heading: '更新', items: [
+        '客户端模拟：直连 Responses、Messages、Gemini 可分别模拟 Codex、Claude Code、Antigravity，网关与 Chat 使用标准 API。',
+        '请求对照：指纹测试可在同一账号和接口下增加标准请求，比较模拟前后的结果。',
+        '参数与计划：常用方案和自动计划可分别保存客户端选择，导入配置时可预览受影响的计划。',
+      ] },
+      { heading: '优化', items: [
+        '发送预估：按目标列出直连或网关、实际接口、客户端和最多请求数，目录刷新后同步更新说明。',
+        '接口选择：自动匹配考虑账号端点和客户端，手动指定接口保持原协议，找不到对应直连端点时使用该接口的网关标准请求。',
+        '历史与复测：可按通道、客户端和对照角色筛选，复测只发送选中的记录并核对原绑定。',
+        '用量统计：合并重复的流式用量写入，保留拒绝或失败时上游明确返回的 Token 数。',
+      ] },
+      { heading: '修复', items: [
+        '停止测试：及时中断停滞的响应读取，避免批量停止时误发排队请求或指纹测试取消后仍显示排队。',
+        '自动调度：调低并行数后限制尚未发出的请求，修改计划后撤销失效的排队任务，避免密集日程因旧调度记录累积而停跑。',
+        '配置迁移：只暂停受变动影响的计划，保留已执行时刻和暂停状态，避免重启或导入后重复发送。',
+        '直连识别：按可用 Key 和接口地址判断，修正模型别名和自定义 Messages 路径，HTTPS 仍使用默认证书校验。',
+        '输出上限：填 0 时 Messages 保留原接口并发送 64000 上限，Chat、Responses 和 Gemini 省略自定义上限。',
+        '结果判定：使用 Responses 同一条消息的完整最终答案纠正中间文本，避免糖果测试误判。',
+        '网页与 Docker：修复代理子路径下列表、按钮和动画无法加载的问题，并改进 Linux 异常退出后的目录锁恢复。',
+      ] },
+    ],
+  },
+  {
+    version: '1.1.3', date: '2026-12-13', publishedAt: '2026-12-12T16:55:35Z',
     url: 'https://github.com/xiaopeng66/magpie-model-lab/releases/tag/v1.1.3',
     summary: '修复模型实验室的多实例加载、Windows 后台运行环境与 GIF 导出进程清理。',
     sections: [{ heading: '修复', items: [

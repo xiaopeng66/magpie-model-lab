@@ -9,6 +9,41 @@ const progress = (event = "start", at = "2026-11-22T01:00:00Z") => advanceProgre
 const run = extra => ({ id: "one", batchId: "one", model: "fixture/one", kind: "candy", status: "running", createdAt: "2026-11-22T01:00:00Z", timeoutMs: 600000, progress: progress(), ...extra });
 const timing = (revision, elapsedMs, silenceMs = elapsedMs, remainingMs = 600000 - elapsedMs) => ({ progressRevision: revision, elapsedMs, silenceMs, remainingMs });
 
+test('a requeue received first in the detail response also updates the history row', async t => {
+  const queued = run({ status: 'queued', progress: { ...newProgress(), revision: 2 } });
+  const ui = await uiHarness({ bootstrap: { models: [], runs: [run()], defaultPrompt: 'animate', candyAvailable: true }, detail: () => queued });
+  t.after(() => ui.closeStream());
+  const control = await waitFor(() => ui.descendants(ui.elements.get('candy-results'), 'button').find(e => e.textContent === '查看详情'));
+  await control.fire('click');
+  await waitFor(() => ui.descendants(ui.elements.get('drawer-content')).some(item => item.textContent.includes('尚未开始计时')));
+  ui.flushFrames();
+  const row = ui.descendants(ui.elements.get('history-list')).find(item => item.className === 'history-row');
+  assert.match(row.title, /排队中/);
+  await ui.elements.get('drawer-close').fire('click');
+});
+
+test('a newer requeue clears the running badge and late snapshots cannot undo it', async t => {
+  const initial = run({ runtimeTiming: timing(1, 1000) });
+  const queued = run({ status: 'queued', progress: { ...newProgress(), revision: 2 } });
+  const ui = await uiHarness({ bootstrap: { models: [], runs: [initial], defaultPrompt: 'animate', candyAvailable: true }, detail: () => initial });
+  t.after(() => ui.closeStream());
+  const state = () => ui.descendants(ui.elements.get('candy-results'), 'article')[0]?.dataset.state;
+  await waitFor(() => state() === 'running');
+  ui.event('run', { run: queued });
+  await waitFor(() => state() === 'queued', 1000);
+  ui.event('run', { run: initial });
+  const open = ui.descendants(ui.elements.get('candy-results'), 'button').find(e => e.textContent === '查看详情');
+  await open.fire('click'); ui.flushFrames();
+  assert.equal(state(), 'queued');
+  assert.ok(ui.descendants(ui.elements.get('drawer-content')).some(item => item.textContent.includes('尚未开始计时')));
+  ui.event('run', { run: run({ progress: { ...progress(), revision: 3 }, runtimeTiming: timing(3, 0) }) });
+  await waitFor(() => state() === 'running');
+  ui.event('run', { run: queued });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(state(), 'running');
+  await ui.elements.get('drawer-close').fire('click');
+});
+
 test("120 seconds without valid model data only adds a notice and respects queue, terminal and disabled states", () => {
   const current = run({ timeoutMs: 0 });
   assert.equal(describeProgress(current, { timings: timing(1, 119999, 119999, null) }).stalled, false);

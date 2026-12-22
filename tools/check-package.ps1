@@ -11,11 +11,10 @@ foreach ($helper in @('json-save/SaveJson.exe', 'gifenc/CopyGif.ps1')) {
 }
 if ($RequireWindowsSignatures) { & (Join-Path $PSScriptRoot 'sign-windows-helpers.ps1') -VerifyOnly }
 $pelicanExpected = @{}
-foreach ($pelicanItem in @('package.json','index.mjs','serve.mjs','lib','page','ui','vendor','docs/usage.md','docs/favorites-guide.md','docs/publishing.md','tools','tests','README.md','CHANGELOG.md','LICENSE','THIRD_PARTY_NOTICES.md','.gitignore','.gitattributes')) {
-  foreach ($pelicanFile in Get-ChildItem -LiteralPath (Join-Path $pelicanRoot $pelicanItem) -File -Recurse -Force) {
-    $pelicanName = $pelicanFile.FullName.Substring($pelicanRoot.Length + 1).Replace('\','/')
-    $pelicanExpected[$pelicanName] = (Get-FileHash -LiteralPath $pelicanFile.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-  }
+. (Join-Path $PSScriptRoot 'package-files.ps1')
+foreach ($pelicanFile in Get-LabPackageFile $pelicanRoot) {
+  $pelicanName = $pelicanFile.FullName.Substring($pelicanRoot.Length + 1).Replace('\','/')
+  $pelicanExpected[$pelicanName] = (Get-FileHash -LiteralPath $pelicanFile.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 $pelicanZip = [System.IO.Compression.ZipFile]::OpenRead($pelicanArchive)
 $pelicanAlgorithm = [System.Security.Cryptography.SHA256]::Create()

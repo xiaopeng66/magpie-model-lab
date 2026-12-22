@@ -6,8 +6,33 @@ import { enhancementSetup } from './enhancement-helpers.mjs';
 import { waitFor } from './helpers.mjs';
 import { DEFAULT_QUEUE } from '../lib/queue-policy.mjs';
 
-for (const kind of ['pelican', 'candy', 'fingerprint']) for (const scope of ['run', 'batch', 'shutdown']) {
-  test(`${kind} ${scope} cancellation settles a request whose policy change is still being saved for readmission`, async t => {
+test('a request sent back to the queue reports a fresh waiting phase before its only fetch', async t => {
+  const { runner, settings, seen } = await enhancementSetup(t);
+  const events = [], start = runner.usage.start.bind(runner.usage);
+  runner.subscribe(event => {
+    if (event.type === 'run') events.push({ status: event.run.status, phase: event.run.progress.phase,
+      revision: event.run.progress.revision, elapsed: event.run.runtimeTiming?.elapsedMs, sends: seen.length });
+  });
+  t.mock.method(runner.usage, 'start', async (...args) => {
+    const result = await start(...args);
+    await settings.save({ expectedRevision: settings.snapshot().revision, patch: { queue: { ...structuredClone(DEFAULT_QUEUE), providerConcurrency: 2 } } });
+    return result;
+  }, { times: 1 });
+  const [run] = await runner.submit({ kind: 'pelican', prompt: 'policy change', targets: [{ modelId: 'fixture/one' }] });
+  await waitFor(() => runner.get(run.id).status === 'completed');
+  const states = events.filter((event, index) => event.status !== events[index - 1]?.status);
+  assert.deepEqual(states.map(event => event.status), ['queued', 'running', 'queued', 'running', 'completed']);
+  assert.equal(states[2].phase, 'queued');
+  assert.equal(states[2].elapsed, undefined);
+  assert.equal(states[2].sends, 0);
+  assert.ok(states[1].revision < states[2].revision && states[2].revision < states[3].revision);
+  assert.equal(seen.length, 1);
+  assert.equal(runner.usage.summary().knownRequests, 1);
+});
+
+const phases = [['pelican', 'saving'], ['candy', 'saving'], ['fingerprint', 'saving'], ['fingerprint', 'requeued']];
+for (const [kind, phase] of phases) for (const scope of ['run', 'batch', 'shutdown']) {
+  test(`${kind} ${scope} cancellation settles a request during readmission (${phase})`, async t => {
     const bank = { load: async () => ({ meta: { sha256: 'a'.repeat(64), builtAt: 'test', sdkVersion: '0.2.0' }, detector: { analyze() { throw new Error('A cancelled sample must never be scored'); } } }), close: async () => {} };
     const { runner, settings, store, seen, dir } = await enhancementSetup(t, { runnerOptions: { bank } });
     let changed = false, entered = false, release;
@@ -21,15 +46,24 @@ for (const kind of ['pelican', 'candy', 'fingerprint']) for (const scope of ['ru
       }
       return result;
     });
-    t.mock.method(store, 'save', async run => {
-      if (!entered && run.physicalRequests?.some(request => request.state === 'released')) { entered = true; await gate; }
-      return save(run);
-    });
-    const [run] = await runner.submit({ kind, prompt: 'test cancellation', concurrency: 1, targets: [{ modelId: 'fixture/one' }] });
+    const cancel = run => scope === 'shutdown' ? runner.close() : scope === 'batch' ? runner.cancelBatch(run.batchId) : runner.cancel(run.id);
     let cancelling;
+    if (phase === 'saving') {
+      t.mock.method(store, 'save', async run => {
+        if (!entered && run.physicalRequests?.some(request => request.state === 'released')) { entered = true; await gate; }
+        return save(run);
+      });
+    } else {
+      runner.subscribe(event => {
+        if (event.type !== 'run' || entered || !changed || event.run.status !== 'queued') return;
+        entered = true;
+        cancelling = cancel(event.run);
+      });
+    }
+    const [run] = await runner.submit({ kind, prompt: 'test cancellation', concurrency: 1, targets: [{ modelId: 'fixture/one' }] });
     try {
       await waitFor(() => entered);
-      cancelling = scope === 'shutdown' ? runner.close() : scope === 'batch' ? runner.cancelBatch(run.batchId) : runner.cancel(run.id);
+      if (phase === 'saving') cancelling = cancel(run);
     } finally { release(); }
     const result = await cancelling;
     const expectedStatus = scope === 'shutdown' ? 'interrupted' : 'cancelled';

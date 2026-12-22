@@ -14,9 +14,13 @@ export function formatReleaseNotes(release) {
       if (command.label) blocks.push(command.label);
       blocks.push(`\`\`\`sh\n${command.code}\n\`\`\``);
     }
-    if (section.items?.length) blocks.push(section.items.map(item => `- ${item}`).join('\n'));
+    if (section.items?.length) blocks.push(section.items.map(item => {
+      const text = release.emphasizeLabels ? item.replace(/^([^：]+)：/, '**$1**：') : item;
+      return `- ${text}`;
+    }).join('\n'));
     if (section.links?.length) blocks.push(section.links.map(item => `[${item.label}](${item.url})`).join(' · '));
   }
+  if (release.thanks?.length) blocks.push(`**感谢**：${release.thanks.map(name => `@${name}`).join('、')}`);
   return blocks.join('\n\n') + '\n';
 }
 

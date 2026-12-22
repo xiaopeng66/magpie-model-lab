@@ -45,6 +45,7 @@ input[type="checkbox"] { width: 14px; height: 14px; }
 .usage-label { color: var(--muted); font-size: inherit; }
 .usage-value { overflow: visible; text-overflow: clip; color: var(--fg); font-weight: 550; }
 .usage-unit { color: var(--muted); font-size: inherit; }
+.usage-number { display: inline-flex; gap: 4px; white-space: nowrap; align-items: baseline; }
 .source-view { font-size: 11px; line-height: 1.75; }
 .favorite-candy-grid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 240px), 1fr)); grid-auto-rows: 1fr; gap: 12px; align-items: stretch; }
 .favorite-candy-card { display: flex; flex-direction: column; max-width: 300px; padding: 12px; gap: 0; }

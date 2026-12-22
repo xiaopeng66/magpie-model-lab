@@ -53,6 +53,50 @@ test("zero timeout keeps generation alive past the default and still allows canc
   await waitFor(() => upstream.seen.aborted === 1);
 });
 
+for (const kind of ['candy', 'fingerprint']) for (const body of ['sse', 'json', 'error']) {
+  test(`${kind} ${body} closes stalled response readers even when the transport ignores abort after headers`, async t => {
+    const dir = await temporary(t), upstream = await fingerprintGateway(t);
+    const store = new RunStore(dir); await store.init();
+    const bank = { load: async () => ({ meta: {}, detector: {} }), close: async () => {} };
+    const readers = new Set(), sent = [], cancelled = [];
+    const directTransport = {
+      capabilities: () => ({ verified: true, apis: ['chat_completions'] }),
+      send({ signal }) {
+        sent.push(signal);
+        const chunk = body === 'sse' ? 'data: {"choices":[{"delta":{"content":"1, 2, "}}]}\n\n' : '{';
+        let source;
+        return new Response(new ReadableStream({
+          start(controller) { source = controller; readers.add(controller); controller.enqueue(new TextEncoder().encode(chunk)); },
+          cancel() { readers.delete(source); cancelled.push(signal.aborted); },
+        }), { status: body === 'error' ? 503 : 200, headers: { 'content-type': body === 'sse' ? 'text/event-stream' : 'application/json' } });
+      },
+    };
+    const runner = new Runner({ store, bank, gateway: new Gateway({ url: upstream.url, configDir: dir, directTransport }) });
+    const count = kind === 'fingerprint' ? 2 : 1, timeout = body === 'json';
+    const expected = timeout && kind === 'fingerprint' ? 3 : count;
+    const [run] = await runner.submit({ kind, concurrency: count, models: [{ id: 'fixture/chat' }], timeoutMs: timeout ? 350 : 0 });
+    try {
+      await waitFor(() => {
+        const live = runner.get(run.id);
+        return (live.samples || [live]).filter(value => value.requestDiagnostic?.bodyReceived).length >= count;
+      });
+      const stopped = timeout ? null : runner.cancelBatch(run.batchId);
+      await waitFor(() => cancelled.length === expected, 3000);
+      await stopped;
+      await waitFor(() => !runner.busy(run.id) && !runner.queue.length);
+      assert.equal(sent.length, expected);
+      assert.ok(cancelled.every(Boolean));
+      const saved = runner.get(run.id);
+      assert.equal(saved.status, timeout ? 'error' : 'cancelled');
+      if (timeout) assert.ok((saved.samples || [saved]).every(value => value.failureKind === 'timeout'));
+      if (body === 'sse') assert.ok((saved.samples || [saved]).slice(0, count).every(value => (value.raw_text ?? value.content) === '1, 2, '));
+    } finally {
+      for (const reader of readers) reader.close();
+      await runner.close();
+    }
+  });
+}
+
 test("invalid and overflowing timeouts are rejected before generation or persistence", async t => {
   const { runner, upstream } = await setup(t);
   for (const timeoutMs of [-1, 1.5, "600000", Infinity, 2147483648]) {
@@ -60,6 +104,32 @@ test("invalid and overflowing timeouts are rejected before generation or persist
   }
   assert.equal(runner.list().length, 0);
   assert.equal(upstream.seen.requests.length, 0);
+});
+
+for (const kind of ['candy', 'fingerprint']) test(`${kind} generation deadline stops before optional route lookup`, async t => {
+  const dir = await temporary(t), upstream = await fingerprintGateway(t, { bank: referenceFixture(),
+    handler: ({ complete }) => kind === 'candy' ? complete('最终答案：21') : complete() });
+  const store = new RunStore(join(dir, 'runs')); await store.init();
+  const bank = new FingerprintBank({ dir: join(dir, 'bank'), source: upstream.url + '/data/' }); await bank.init();
+  const gateway = new Gateway({ url: upstream.url, configDir: dir });
+  let lookups = 0;
+  gateway.route = async (_session, signal) => {
+    lookups++;
+    await new Promise(resolve => setTimeout(resolve, 540));
+    signal.throwIfAborted();
+    return { model: 'fixture/chat', provider: 'fixture' };
+  };
+  const runner = new Runner({ store, bank, gateway });
+  t.after(async () => { await runner.close(); await bank.close(); });
+  const [run] = await runner.submit({ kind, models: [{ id: 'fixture/chat' }], timeoutMs: 350, concurrency: 3, ...(kind === 'fingerprint' ? { strict: true } : {}) });
+  await waitFor(() => !['queued', 'running'].includes(runner.get(run.id).status));
+  const saved = await store.get(run.id);
+  assert.equal(lookups, kind === 'candy' ? 1 : 3);
+  if (kind === 'candy') assert.equal(saved.candy?.verdict, 'match', saved.error);
+  else for (const sample of saved.samples) {
+    assert.equal(sample.state, 'complete', sample.error || undefined);
+    assert.equal(sample.provenance.model, 'fixture/chat');
+  }
 });
 
 test("fingerprint samples honor their saved per-request timeout", async t => {

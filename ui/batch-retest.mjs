@@ -14,7 +14,7 @@ export function createBatchRetest(document, { onRetest, onSource }) {
     }
   };
   button.type = sourceLink.type = "button"; button.hidden = source.hidden = true;
-  button.title = "核对保存的模型、题面和参数后，创建新的手动测试批次";
+  button.title = "逐条核对原模型、通道、接口、客户端与题面后复测，仅运行勾选的记录";
   source.append(sourceNote, sourceLink);
   sourceLink.addEventListener("click", () => onSource?.(sourceId));
   button.addEventListener("click", () => { if (!button.disabled) return onRetest?.(records.map(run => run.id), button); });

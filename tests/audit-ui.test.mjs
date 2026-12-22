@@ -64,6 +64,29 @@ test("012: a missing head is created after the actual html root rather than a co
   assert.ok(output.endsWith('</script></head><body>fixture</body></html>'));
 });
 
+test('hosted cards and details use an offline sandbox without a nested service navigation', async context => {
+  const nonce = 'abcdef0123456789'.repeat(2);
+  const html = FIXTURE_HTML.replace('<head>', '<script>const sample="<script>";</script><head>');
+  const ui = await uiHarness({ bootstrap: boot([summary({ ...completed, previewUrl: undefined })]), detail: () => ({ ...completed, html }),
+    pathname: '/site/_magpie/plugin/sample/_magpie/service/index.html', previewNonce: nonce });
+  context.after(() => ui.closeStream());
+  await openDetails(ui);
+  for (const container of ['results', 'drawer-content']) {
+    const frame = await waitFor(() => ui.descendants(ui.elements.get(container), 'iframe')[0]);
+    assert.equal(frame.getAttribute('sandbox'), 'allow-scripts');
+    assert.equal(frame.referrerPolicy, 'no-referrer');
+    assert.ok(!frame.src);
+    assert.match(frame.srcdoc, /^<!doctype html><meta http-equiv="Content-Security-Policy" content="default-src 'none';/);
+    assert.ok(frame.srcdoc.indexOf("connect-src 'none'") < frame.srcdoc.indexOf('<script'));
+    assert.ok(frame.srcdoc.includes(`</script><head><script nonce="${nonce}">`));
+    assert.ok(frame.srcdoc.includes(`nonce="${nonce}">const sample="<script>";`));
+    assert.ok(frame.srcdoc.includes(`nonce="${nonce}">document.body.dataset.playing`));
+    assert.ok(!frame.srcdoc.includes('key=fixture'));
+  }
+  await controls(ui, ui.elements.get('drawer-content')).find(element => element.textContent === 'HTML 源码').fire('click');
+  assert.equal(ui.descendants(ui.elements.get('drawer-content'), 'pre')[0].textContent, html);
+});
+
 test("018: trend refresh retains each surviving button and returns a removed focus to its summary", async t => {
   const ui = await uiHarness({ bootstrap: boot([]) }); t.after(() => ui.closeStream());
   await waitFor(() => ui.descendants(ui.elements.get("model-list"), "input").length);

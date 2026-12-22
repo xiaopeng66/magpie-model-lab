@@ -14,6 +14,44 @@ const presetState = () => ({ revision: 0,
   manual: Object.fromEntries(["pelican", "candy", "fingerprint"].map(kind => [kind, parameterDefaults(kind, "animate")])),
   retention: { days: 7 }, progressNotice: { enabled: true },
   presets: [111, 222].map((maxTokens, index) => ({ id: ["a", "b"][index], name: ["A", "B"][index], kind: "pelican", parameters: { ...parameterDefaults("pelican", "animate"), maxTokens } })) });
+test('client presets are opt-in, versioned, and do not switch the current client until applied', async context => {
+  const state = presetState(), writes = [];
+  state.presets[1].parameters.clientMode = 'standard';
+  const ui = await uiHarness({ bootstrap: { models: [], runs: [], defaultPrompt: 'animate', requestPlanVersion: 1, settings: state,
+    settingsCapabilities: { memory: true, presets: true, clientPresets: true } },
+    settings: async (path, options) => {
+      assert.match(path, /\?parameterVersion=2$/);
+      if (!options.body) return { settings: structuredClone(state) };
+      const { patch } = JSON.parse(options.body);
+      writes.push(patch); state.revision++;
+      if (patch.manual) { Object.assign(state.manual, patch.manual); return { revision: state.revision, changed: patch }; }
+      const preset = { ...patch.presetUpsert, id: 'new' };
+      state.presets.push(preset);
+      return { revision: state.revision, changed: {}, preset };
+    } });
+  context.after(() => ui.closeStream());
+  const get = name => ui.elements.get(name);
+  const edit = async (name, value) => { get(name).value = value; await get(name).fire('change'); };
+  await waitFor(() => !get('manage-presets').hidden);
+  await edit('client-environment', 'codex');
+  await edit('preset-select', 'a');
+  assert.equal(get('client-environment').value, 'codex');
+  await edit('preset-select', 'b');
+  assert.equal(get('client-environment').value, 'standard');
+  await get('manage-presets').fire('click');
+  const field = label => ui.descendants(get('drawer-content')).find(item => item.getAttribute('aria-label') === label);
+  const save = field('保存客户端环境');
+  assert.ok(save);
+  assert.equal(save.checked, false);
+  save.checked = true; await save.fire('change');
+  field('方案客户端环境').value = 'claude'; await field('方案客户端环境').fire('change');
+  field('方案名称').value = 'C'; await field('方案名称').fire('input');
+  await ui.descendants(get('drawer-footer'), 'button').find(item => item.textContent === '保存为新方案').fire('click');
+  assert.deepEqual(writes.filter(patch => patch.presetUpsert).map(patch => patch.presetUpsert.parameters.clientMode), ['claude'],
+    ui.descendants(get('drawer-content')).find(item => item.id === 'phase-preset-status').textContent);
+  assert.equal(get('client-environment').value, 'standard');
+  assert.equal(state.manual.pelican.clientMode, undefined);
+});
 async function presetApplication(t) {
   const state = presetState(), reads = [], writes = [];
   const ui = await uiHarness({ bootstrap: { models: [], runs: [], defaultPrompt: "animate", candyAvailable: true, settings: state, settingsCapabilities: { memory: true, presets: true } },
@@ -198,9 +236,10 @@ test("preset management uses the existing drawer and sends a parameter snapshot 
   } });
   await waitFor(() => !ui.elements.get("manage-presets").hidden); await ui.elements.get("manage-presets").fire("click");
   const controls = ui.descendants(ui.elements.get("drawer-content")), name = controls.find(e => e.getAttribute("aria-label") === "方案名称"); name.value = "Animation"; await name.fire("input");
-  const requestApi = controls.find(e => e.getAttribute("aria-label") === "方案请求接口"); requestApi.value = "messages"; await requestApi.fire("change");
+  const requestApi = controls.find(e => e.getAttribute("aria-label") === "方案请求接口");
+  assert.ok(requestApi.children.some(option => option.value === 'gemini'), 'saved parameter presets must expose the Gemini protocol'); requestApi.value = "gemini"; await requestApi.fire("change");
   await ui.descendants(ui.elements.get("drawer-footer"), "button").find(e => e.textContent === "保存为新方案").fire("click"); assert.equal(saved.kind, "pelican"); assert.equal(saved.parameters.timeoutMs, 600000); assert.equal(saved.parameters.prompt, "animate"); assert.equal(Object.hasOwn(saved, "models"), false); assert.equal(Object.hasOwn(saved.parameters, "account"), false);
-  assert.equal(saved.parameters.api, "messages");
+  assert.equal(saved.parameters.api, "gemini");
 });
 
 for (const action of ['new', 'switch', 'delete']) for (const cancel of ['button', 'Escape'])

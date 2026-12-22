@@ -16,6 +16,15 @@ const values = (ui, root) => {
   return ui.descendants(root).filter(item => item.className === "usage-value").map(item => unit && /^≥?[\d,.]/.test(item.textContent) && !item.textContent.endsWith(" 字") ? `${item.textContent} ${unit.textContent}` : item.textContent);
 };
 
+test('a token number and its unit share a single wrapping group, independent of character counts', async () => {
+  const ui = await uiHarness({ bootstrap: { ...boot, runs: [{ ...runs[0], tokens: { reasoning: 0, output: null } }] } });
+  const strip = await waitFor(() => row(ui, 'results'));
+  const unit = ui.descendants(strip).find(item => item.className === 'usage-unit' && !item.hidden);
+  assert.equal(unit.parent.className, 'usage-number');
+  assert.equal(unit.parent.children[0].textContent, '0');
+  assert.deepEqual(values(ui, strip), ['0 Token', '12 字']);
+});
+
 test("three test cards show both progress channels and retain reported tokens in history", async () => {
   const details = new Map(runs.map(run => [run.id, run]));
   const ui = await uiHarness({ bootstrap: boot, detail: id => ({ ...details.get(id) }) });
@@ -100,6 +109,78 @@ test("favorite candy progress updates in place while the record drawer uses the 
   assert.deepEqual(values(ui, strip), ["38 字", "12 字"]);
   assert.equal(ui.descendants(ui.elements.get(container), "button").find(item => item.className === "candy-bar"), bar); assert.ok(bar.focused);
   await bar.fire("click"); assert.deepEqual(values(ui, row(ui, "drawer-content")), ["40 Token", "60 Token"]);
+});
+
+test('a delayed detail snapshot and old deltas cannot undo a shorter corrected answer', async () => {
+  const pending = Promise.withResolvers();
+  const ui = await uiHarness({ bootstrap: boot, detail: () => pending.promise });
+  await waitFor(() => ui.descendants(ui.elements.get('candy-results'), 'article').length);
+  await ui.descendants(ui.elements.get('candy-results'), 'button').find(button => button.attributes['aria-label'] === '糖果详情').fire('click');
+  const id = runs[2].id;
+  ui.event('delta', { id, replace: { content: '最终答案：21', reasoning: '新' }, outputRevision: 1, contentChars: 7, reasoningChars: 1 });
+  const source = () => ui.descendants(ui.elements.get('drawer-content')).some(item => item.textContent === '最终答案：21');
+  await waitFor(() => { ui.flushFrames(); return source(); });
+  pending.resolve({ ...runs[2], content: 'old answer 20', reasoning: 'old thinking' });
+  ui.event('delta', { id, content: 'wrong', contentChars: 17 });
+  await new Promise(resolve => setTimeout(resolve, 20)); ui.flushFrames();
+  assert.ok(source());
+  assert.deepEqual(values(ui, row(ui, 'candy-results')), ['1 字', '7 字']);
+});
+
+const activeCandy = { ...runs[2], contentChars: 7, reasoningChars: 5 };
+const originalCandy = { ...activeCandy, content: '最终答案：20', reasoning: 'draft' };
+
+async function pendingCandyDetail(detail) {
+  const ui = await uiHarness({ bootstrap: { ...boot, runs: [activeCandy] }, detail });
+  await waitFor(() => row(ui, 'candy-results'));
+  await ui.elements.get('candy-results').querySelector('.detail-button').fire('click');
+  const source = ui.elements.get('drawer-content').querySelector('pre');
+  const loaded = () => !ui.elements.get('drawer-tools').querySelectorAll('button').find(button => button.textContent === '复制请求诊断').disabled;
+  const emit = async value => {
+    ui.event('delta', { id: activeCandy.id, ...value });
+    await waitFor(() => ui.pendingFrames()); ui.flushFrames();
+  };
+  const read = async () => {
+    await waitFor(loaded);
+    const output = source.textContent;
+    await ui.elements.get('drawer-content').querySelectorAll('button').find(button => button.textContent === '思考').fire('click');
+    return { content: output, reasoning: source.textContent, counts: values(ui, row(ui, 'candy-results')) };
+  };
+  return { ui, emit, read, loaded };
+}
+
+for (const field of ['reasoning', 'content']) for (const suffix of ['', '!']) test(`a ${field}-only correction preserves the other channel's delayed prefix ${suffix ? 'with' : 'without'} a streamed suffix`, async () => {
+  const pending = Promise.withResolvers();
+  const { emit, read } = await pendingCandyDetail(() => pending.promise);
+  const other = field === 'content' ? 'reasoning' : 'content';
+  const expected = { [field]: 'new', [other]: originalCandy[other] + suffix };
+  await emit({ replace: { [field]: 'new' }, outputRevision: 1, [`${other}Chars`]: originalCandy[other].length, [`${field}Chars`]: 3 });
+  if (suffix) await emit({ [other]: suffix, outputRevision: 1, [`${other}Chars`]: expected[other].length });
+  await emit({ content: 'stale', reasoning: 'stale', contentChars: 12, reasoningChars: 10 });
+  pending.resolve(originalCandy);
+  assert.deepEqual(await read(), { ...expected, counts: [`${expected.reasoning.length} 字`, `${expected.content.length} 字`] });
+});
+
+test('a newer full detail supersedes earlier corrections and rejects their late deltas', async () => {
+  const pending = Promise.withResolvers();
+  const { emit, read, loaded } = await pendingCandyDetail(() => pending.promise);
+  await emit({ replace: { reasoning: 'draft revision' }, outputRevision: 1, reasoningChars: 14 });
+  pending.resolve({ ...activeCandy, outputRevision: 2, content: '21', reasoning: 'done' });
+  await waitFor(loaded);
+  await emit({ content: 'stale', reasoning: 'stale', contentChars: 12, reasoningChars: 19, outputRevision: 1 });
+  assert.deepEqual(await read(), { content: '21', reasoning: 'done', counts: ['4 字', '2 字'] });
+});
+
+test('a reconnect during a pending detail reloads both channels even when the summary lengths are unchanged', async () => {
+  const pending = Promise.withResolvers(); let requests = 0;
+  const latest = { ...activeCandy, content: '最终答案：21', reasoning: 'fixed', outputRevision: 2 };
+  const { ui, emit, read } = await pendingCandyDetail(() => ++requests === 1 ? pending.promise : latest);
+  ui.event('hello', { runs: [activeCandy] });
+  await waitFor(() => requests === 2);
+  pending.resolve(originalCandy);
+  await emit({ outputRevision: 2, contentChars: 7, reasoningChars: 5 });
+  assert.deepEqual(await read(), { content: latest.content, reasoning: latest.reasoning, counts: ['5 字', '7 字'] });
+  assert.equal(requests, 2);
 });
 
 test("a delayed detail snapshot cannot replace more recent usage-only updates", async () => {

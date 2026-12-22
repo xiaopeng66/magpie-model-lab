@@ -42,7 +42,7 @@ function Invoke-Case([string]$Name, [scriptblock]$Work) {
 function New-TestProject([string]$Name, [switch]$MissingIndex) {
   $root = Assert-TestPath (Join-Path $toolsTestRoot $Name)
   foreach ($dir in @('lib','page','ui','vendor','docs','tests','tools')) { New-Item -ItemType Directory -Path (Join-Path $root $dir) -Force | Out-Null }
-  foreach ($relative in @('package.json','serve.mjs','docs/usage.md','docs/favorites-guide.md','docs/publishing.md','README.md','CHANGELOG.md','LICENSE','THIRD_PARTY_NOTICES.md','.gitignore','.gitattributes')) { Write-TestFile (Join-Path $root $relative) ('fixture ' + $relative) }
+  foreach ($relative in @('package.json','serve.mjs','docs/usage.md','docs/favorites-guide.md','docs/publishing.md','docs/runtime-verification.md','README.md','CHANGELOG.md','LICENSE','THIRD_PARTY_NOTICES.md','.gitignore','.gitattributes')) { Write-TestFile (Join-Path $root $relative) ('fixture ' + $relative) }
   Write-TestFile (Join-Path $root 'package.json') '{"name":"fixture-model-lab","version":"1.0.4"}'
   if (-not $MissingIndex) { Write-TestFile (Join-Path $root 'index.mjs') 'new-version' }
   $helperHashes = [ordered]@{}
@@ -52,7 +52,7 @@ function New-TestProject([string]$Name, [switch]$MissingIndex) {
     $helperHashes[$helper] = (Get-FileHash -LiteralPath $helperPath -Algorithm SHA256).Hash.ToLowerInvariant()
   }
   Write-TestFile (Join-Path $root 'vendor/windows-helpers.json') ($helperHashes | ConvertTo-Json)
-  foreach ($name in @('package.ps1','check-package.ps1','replace-local.ps1','sign-windows-helpers.ps1')) {
+  foreach ($name in @('package.ps1','check-package.ps1','package-files.ps1','replace-local.ps1','sign-windows-helpers.ps1')) {
     $source = Join-Path $toolsProject ('tools/' + $name)
     if (Test-Path -LiteralPath $source) { Copy-Item -LiteralPath $source -Destination (Join-Path $root ('tools/' + $name)) }
   }
@@ -188,6 +188,26 @@ public static class LabTestJournalLock {
       Check $rejected 'A command with no exit code was accepted using a prior success'
       Check ($ErrorActionPreference -eq 'Stop') 'An invalid CLI changed the caller error preference'
     }
+  }
+  Invoke-Case 'Package excludes generated files without Git and rejects an injected ignored file' {
+    $root = New-TestProject 'package-filter'
+    $out = Assert-TestPath (Join-Path $toolsTestRoot 'package-filter-out')
+    $ignored = @('tests/example.log','ui/.env','lib/.env.local','tools/trace.tmp','vendor/test.tgz','tests/dir/node_modules/mod/file.js','tools/screenshots/a.png','lib/dist/file.js','tests/.test-data/old','tools/.local-data/file',
+      'tests/.env/fixture.txt','tests/logs.LOG/fixture.txt','tests/cache.tmp/fixture.txt','ui/package.tgz/nested.js')
+    foreach ($name in $ignored) { Write-TestFile (Join-Path $root $name) 'ignored' }
+    Write-TestFile (Join-Path $root 'tests/example.test.mjs') 'included'
+    & (Join-Path $root 'tools/package.ps1') -OutputDirectory $out | Out-Null
+    $archive = Join-Path $out 'magpie-pelican-bench-1.0.4.zip'
+    $zip = [IO.Compression.ZipFile]::Open($archive, [IO.Compression.ZipArchiveMode]::Update)
+    try {
+      Check ($null -ne $zip.GetEntry('tests/example.test.mjs')) 'Test source omitted'
+      foreach ($name in $ignored) { Check ($null -eq $zip.GetEntry($name)) "Ignored file included: $name" }
+      $zip.CreateEntry('tests/example.log') | Out-Null
+    } finally { $zip.Dispose() }
+    $rejected = $false
+    try { & (Join-Path $root 'tools/check-package.ps1') -Archive $archive -VerifyOnly | Out-Null }
+    catch { $rejected = $_.Exception.Message -like '*Unexpected archive entry*' }
+    Check $rejected 'Unexpected ignored entry passed verification'
   }
   Invoke-Case '015 failure leaves no final or temporary ZIP' {
     $root = New-TestProject 'package-failure' -MissingIndex; $out = Assert-TestPath (Join-Path $toolsTestRoot 'package-failure-out')

@@ -20,6 +20,67 @@ const footer = ui => ui.elements.get("drawer-footer");
 const field = (ui, label) => ui.descendants(drawer(ui), "label").find(row => row.children[0]?.textContent === label)?.children[1];
 async function open(ui) { await waitFor(() => ui.descendants(ui.elements.get("model-list"), "input").length); await ui.elements.get("favorites-tab").fire("click"); }
 
+test('an existing plan defaults to standard direct API and built-in simulation can be selected independently', async () => {
+  const calls = [], direct = { ...model, nativeEndpoints: ['responses'] };
+  const state = { ...boot.favorites, favorites: [{ ...favorite, routes: { gateway: true, apis: ['responses'], clients: ['codex'] } }] };
+  const ui = await uiHarness({ bootstrap: { ...boot, models: [direct], favorites: state, requestPlanVersion: 1 }, favorites: (path, body) => { calls.push([path, body]); return state; } });
+  await open(ui);
+  await buttons(ui, ui.elements.get('favorite-candy-grid')).find(element => element.getAttribute('aria-label') === '设置 Fixture 的糖果计划').fire('click');
+  const client = field(ui, '客户端环境');
+  assert.equal(client.value, 'standard');
+  assert.equal(client.children.some(option => option.value === ''), false);
+  assert.equal(client.children.find(option => option.value === 'codex').disabled, false);
+  assert.equal(client.children.find(option => option.value === 'claude').disabled, true);
+  assert.ok(ui.descendants(drawer(ui)).some(element => /下次预计使用直连/.test(element.textContent)));
+  client.value = 'codex'; await client.fire('change');
+  await buttons(ui, footer(ui)).find(element => element.textContent === '保存计划').fire('click');
+  assert.equal(calls.find(([path]) => path === 'api/schedules/save')[1].parameters.clientMode, 'codex');
+});
+
+test('automatic plans disable interface matching when the selected target cannot simulate a client', async () => {
+  const scenarios = [
+    { name: 'auto uses the account Chat endpoint without native endpoint markers', model: { ...model }, routes: { gateway: true, apis: ['chat_completions'], clients: [] }, api: 'auto', maxTokens: 64000, disabled: true, codexDisabled: true, claudeDisabled: true, apiHelp: /直连接口选择 Chat Completions/ },
+    { name: 'account Gemini endpoint overrides a stale Chat label', model: { ...model, nativeEndpoints: ['chat_completions'] }, routes: { gateway: true, apis: ['gemini'], clients: ['antigravity'] }, api: 'auto', maxTokens: 0, disabled: false, codexDisabled: true, claudeDisabled: true, apiHelp: /直连接口选择 Gemini/, expected: /Gemini.*直连.*Antigravity/ },
+    { name: 'gateway Responses', model: { ...model, nativeEndpoints: ['responses'] }, routes: { gateway: true, reason: 'unverified' }, api: 'responses', maxTokens: 64000, disabled: true, codexDisabled: true, claudeDisabled: true },
+    { name: 'direct Chat Completions', model: { ...model, nativeEndpoints: ['chat_completions'] }, routes: { gateway: true, apis: ['chat_completions'], clients: [] }, api: 'chat_completions', maxTokens: 64000, disabled: true, codexDisabled: true, claudeDisabled: true },
+    { name: 'direct Messages at zero uses its default output limit', model: { ...model, nativeEndpoints: ['messages'] }, routes: { gateway: true, apis: ['messages'], clients: ['claude'] }, api: 'messages', maxTokens: 0, disabled: false, codexDisabled: true, claudeDisabled: false, apiHelp: /Messages.*64000/, expected: /Messages.*直连.*Claude Code/ },
+    { name: 'direct Messages with a positive output limit', model: { ...model, nativeEndpoints: ['messages'] }, routes: { gateway: true, apis: ['messages'], clients: ['claude'] }, api: 'messages', maxTokens: 64000, disabled: false, codexDisabled: true, claudeDisabled: false, expected: /Messages.*直连.*Claude Code/ },
+    { name: 'direct Responses', model: { ...model, nativeEndpoints: ['responses'] }, routes: { gateway: true, apis: ['responses'], clients: ['codex'] }, api: 'responses', maxTokens: 64000, disabled: false, codexDisabled: false, claudeDisabled: true, expected: /Responses.*直连.*Codex/ },
+    { name: 'manual Responses without native endpoint markers', model: { ...model }, routes: { gateway: true, apis: ['responses'], clients: ['codex'] }, api: 'responses', maxTokens: 64000, disabled: false, codexDisabled: false, claudeDisabled: true, expected: /Responses.*直连.*Codex/ },
+  ];
+  for (const scenario of scenarios) {
+    const calls = [], target = { ...favorite, maxTokens: scenario.maxTokens, generationApis: { candy: scenario.api }, routes: scenario.routes,
+      ...(scenario.disabled ? { clientModes: { candy: 'match' } } : {}) };
+    const state = { ...boot.favorites, favorites: [target] };
+    const ui = await uiHarness({ bootstrap: { ...boot, models: [scenario.model], favorites: state, requestPlanVersion: 1 }, favorites: (path, body) => { calls.push([path, body]); return state; } });
+    await open(ui);
+    await buttons(ui, ui.elements.get('favorite-candy-grid')).find(element => element.getAttribute('aria-label') === '设置 Fixture 的糖果计划').fire('click');
+    const client = field(ui, '客户端环境'), match = client.children.find(option => option.value === 'match');
+    assert.equal(match.disabled, scenario.disabled, scenario.name);
+    assert.equal(client.children.find(option => option.value === 'codex').disabled, scenario.codexDisabled, scenario.name);
+    assert.equal(client.children.find(option => option.value === 'claude').disabled, scenario.claudeDisabled, scenario.name);
+    if (scenario.apiHelp) assert.match(ui.descendants(drawer(ui)).find(element => String(element.className || '').split(/\s+/).includes('api-selection-help')).textContent, scenario.apiHelp, scenario.name);
+    if (scenario.disabled) {
+      const help = ui.descendants(drawer(ui)).find(element => element.textContent.includes('仅影响糖果计划'));
+      assert.match(help.textContent, /当前无法按所选客户端运行/);
+      assert.match(help.textContent, /到点时运行前核对仍不通过，本时段不会发送请求/);
+      assert.match(help.textContent, /记为“请求失败”并显示原因/);
+      assert.equal(buttons(ui, footer(ui)).find(element => element.textContent === '保存计划').disabled, true, scenario.name);
+      const reset = buttons(ui, drawer(ui)).find(element => element.textContent === '改为标准 API');
+      assert.equal(reset.hidden, false, scenario.name);
+      await reset.fire('click');
+      assert.equal(client.value, 'standard', scenario.name);
+      assert.equal(buttons(ui, footer(ui)).find(element => element.textContent === '保存计划').disabled, false, scenario.name);
+      assert.equal(calls.some(([path]) => path === 'api/schedules/save'), false, scenario.name);
+    } else {
+      client.value = 'match'; await client.fire('change');
+      assert.match(ui.descendants(drawer(ui)).map(element => element.textContent).join(' '), scenario.expected);
+      await buttons(ui, footer(ui)).find(element => element.textContent === '保存计划').fire('click');
+      assert.equal(calls.find(([path]) => path === 'api/schedules/save')[1].parameters.clientMode, 'match', scenario.name);
+    }
+  }
+});
+
 test("animation positioning resumes after a hidden frame and resets on return from every test page", async () => {
   const animationPlan = { ...plan, kinds: ["pelican"] };
   const latest = { ...run, kind: "pelican", plans: [{ id: plan.id, triggerKey: plan.today.slots[1].key }] };
@@ -63,6 +124,7 @@ test("automatic candy shows generating before any verdict and exactly the planne
   const ui = await uiHarness({ bootstrap: boot, detail: () => ({ ...run, content: "thinking" }) }); await open(ui);
   const grid = ui.elements.get("favorite-candy-grid");
   assert.equal(ui.elements.get("favorites-tab").textContent, "自动测试");
+  assert.equal(ui.elements.get("favorites-tab").getAttribute("aria-selected"), "true");
   assert.ok(find(ui, grid, "生成中")); assert.equal(find(ui, grid, "结果已过期或参数已变更"), undefined);
   const slots = buttons(ui, grid).filter(e => e.className === "candy-bar");
   assert.equal(slots.length, 3); assert.equal(slots[0].dataset.verdict, "running");

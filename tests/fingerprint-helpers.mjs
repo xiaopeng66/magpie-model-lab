@@ -48,7 +48,7 @@ export async function fingerprintGateway(t, { handler, models = ["responses", "c
       return;
     }
     let text = ""; for await (const bytes of req) text += bytes;
-    const payload = JSON.parse(text); seen.requests.push({ path: url.pathname, payload, headers: req.headers });
+    const payload = JSON.parse(text); seen.requests.push({ path: url.pathname, url: req.url, payload, headers: req.headers });
     seen.active++; seen.peak = Math.max(seen.peak, seen.active);
     let finished = false;
     res.on("close", () => { seen.active--; if (!finished) seen.aborted++; });

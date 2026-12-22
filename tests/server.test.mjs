@@ -2,11 +2,49 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { request } from "node:http";
 import { createServer } from "node:net";
+import { randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { startTestServer, fakeGateway, temporary, waitFor, FIXTURE_HTML } from "./helpers.mjs";
 
 const httpService = await import("../lib/server.mjs").catch(() => ({}));
+
+test("an automatic history record missing its model cannot block bootstrap or healthy records", async t => {
+  const dir = await temporary(t), upstream = await fakeGateway(t);
+  const broken = randomUUID(), healthy = randomUUID(), createdAt = new Date().toISOString();
+  const saved = { source: "automatic", favoriteId: randomUUID(), kind: "candy", status: "completed", createdAt, scheduledAt: createdAt };
+  const damaged = JSON.stringify({ ...saved, id: broken, content: "retained output" });
+  for (const id of [broken, healthy]) {
+    await mkdir(join(dir, id));
+    await writeFile(join(dir, id, "run.json"), id === broken ? damaged : JSON.stringify({ ...saved, id, model: "fixture/one" }));
+  }
+  const service = await startTestServer({ port: 0, dataDir: dir, gatewayUrl: upstream.url, bankSource: dir });
+  t.after(() => service.close());
+  const page = await (await fetch(service.url)).text();
+  const headers = { "x-pelican-token": page.match(/name="pelican-token" content="([a-f0-9]+)"/)[1] };
+  const response = await fetch(service.url + "api/bootstrap", { headers });
+  assert.equal(response.status, 200);
+  const boot = await response.json();
+  assert.equal(boot.recovery.unreadable, 1);
+  assert.deepEqual(boot.runs.map(run => run.id), [healthy]);
+  assert.ok(boot.models.length);
+  assert.equal(await readFile(join(dir, broken, "run.json"), "utf8"), damaged);
+  assert.equal(upstream.seen.requests.length, 0);
+});
+
+function requestText(url, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const req = request(url, { agent: false, headers }, response => {
+      let text = "";
+      response.setEncoding("utf8");
+      response.on("data", chunk => { text += chunk; });
+      response.once("end", () => resolve({ status: response.statusCode, text }));
+      response.once("error", reject);
+    });
+    req.once("error", reject);
+    req.end();
+  });
+}
 
 async function setup(t, handler) {
   assert.equal(typeof httpService.startServer, "function", "Authenticated plugin service is missing");
@@ -61,7 +99,30 @@ test('all browser entry modules and their imports are available as public JavaSc
     for (const match of source.matchAll(/^import\s+.*?\s+from\s+['"]([^'"]+)['"]/gm)) pending.push(new URL(match[1], url));
   }
   assert.ok(visited.size > 10);
+  for (const file of ['app.js', 'favorites.js', 'history-preview.mjs']) {
+    const old = await fetch(service.url + file), current = await fetch(service.url + 'ui/' + file);
+    assert.equal(old.status, 200); assert.equal(current.status, 200);
+    assert.equal(await old.text(), await current.text());
+  }
+  assert.match(html, /重新加载/);
   assert.equal(upstream.seen.requests.length, 0);
+});
+
+test('each service document grants its sandbox preview a fresh nonce without enabling inline UI scripts', async context => {
+  const { service, headers } = await setup(context);
+  const values = new Set();
+  for (const path of ['', 'index.html']) {
+    const response = await fetch(service.url + path);
+    const document = await response.text();
+    const nonce = document.match(/name="pelican-preview-nonce" content="([a-f0-9]{32})"/)?.[1];
+    assert.ok(nonce);
+    assert.notEqual(nonce, headers['x-pelican-token']);
+    const scripts = response.headers.get('content-security-policy').match(/script-src [^;]+/)[0];
+    assert.ok(scripts.includes(`'nonce-${nonce}'`));
+    assert.doesNotMatch(scripts, /unsafe-inline|unsafe-eval|data:|blob:/);
+    values.add(nonce);
+  }
+  assert.equal(values.size, 2);
 });
 
 test("private APIs reject anonymous, wrong-token and foreign-origin requests", async (t) => {
@@ -267,7 +328,7 @@ test("occupied service port waits in background and binds after the old host rel
   assert.equal(service.listening, false);
   await new Promise((resolve) => occupying.close(resolve));
   assert.equal(await service.ready, port);
-  assert.equal((await fetch(service.url)).status, 200);
+  assert.equal((await requestText(service.url)).status, 200);
 });
 
 test("waiting host does not interrupt the old host's runs and restores its final result after binding", async (t) => {
@@ -286,8 +347,9 @@ test("waiting host does not interrupt the old host's runs and restores its final
   await writeFile(path, JSON.stringify({ ...run, status: "completed", content: FIXTURE_HTML, html: FIXTURE_HTML }));
   await new Promise((resolve) => occupying.close(resolve));
   await service.ready;
-  const html = await (await fetch(service.url)).text();
+  const { text: html } = await requestText(service.url);
   const token = html.match(/name="pelican-token" content="([a-f0-9]+)"/)[1];
-  const boot = await (await fetch(service.url + "api/bootstrap", { headers: { "x-pelican-token": token } })).json();
+  const { text } = await requestText(service.url + "api/bootstrap", { "x-pelican-token": token });
+  const boot = JSON.parse(text);
   assert.equal(boot.runs[0].status, "completed");
 });

@@ -10,6 +10,7 @@ export function createSettingsUI({ api, defaultPrompt = "", readFields, writeFie
   const status = (next, detail = "") => { state = next; message = detail; setSaveStatus({ state, message, revision, kind }); onStateChange(snapshot()); };
   const snapshot = () => ({ ...clone(server), revision, capabilities: { ...capabilities }, dirty: [...dirty.keys()], state, message, recoveryError });
   const bounded = async (path, options, milliseconds, controller = new AbortController()) => {
+    if (capabilities.clientPresets && ['api/settings', 'api/settings/save'].includes(path)) path += '?parameterVersion=2';
     let timer, rejectAbort;
     const abandon = new Promise((_, reject) => {
       rejectAbort = () => reject(Object.assign(new Error("设置请求已放弃，需读取服务器状态确认"), { abandoned: true }));
@@ -57,8 +58,11 @@ export function createSettingsUI({ api, defaultPrompt = "", readFields, writeFie
     const patch = current.patch;
     if (patch.presetUpsert) {
       const wanted = patch.presetUpsert, found = (remote.presets || []).find(p => wanted.id ? p.id === wanted.id : p.kind === wanted.kind && p.name === wanted.name.trim());
-      if (found && found.name === wanted.name.trim() && same(found.parameters, wanted.parameters)) return "applied";
       const old = current.base.presets.find(p => wanted.id ? p.id === wanted.id : p.kind === wanted.kind && p.name === wanted.name.trim());
+      const expected = { ...wanted.parameters };
+      if (expected.clientMode === null) delete expected.clientMode;
+      else if (old?.parameters.clientMode && !Object.hasOwn(expected, 'clientMode')) expected.clientMode = old.parameters.clientMode;
+      if (found && found.name === wanted.name.trim() && same(found.parameters, expected)) return "applied";
       return same(found, old) ? "unchanged" : "conflict";
     }
     if (patch.presetDelete) return remote.presets.some(p => p.id === patch.presetDelete.id) ? same(remote.presets.find(p => p.id === patch.presetDelete.id), current.base.presets.find(p => p.id === patch.presetDelete.id)) ? "unchanged" : "conflict" : "applied";
@@ -136,6 +140,7 @@ export function createSettingsUI({ api, defaultPrompt = "", readFields, writeFie
     },
     switchKind(next) { if (next === kind) return; presetGeneration++; record(); kind = next; if (capabilities.memory) writeFields(clone(drafts.get(kind) || server.manual[kind]), kind); },
     changed() { presetGeneration++; record(); timers.clearTimeout(debounce); if (!stopped && !disposed) debounce = timers.setTimeout(pump, 600); },
+    cancelPreset() { presetGeneration++; },
     capture(k = kind) { if (k === kind && capabilities.memory) record(); return normalizeParameters(k, k === kind ? readFields(k) : drafts.get(k) || server.manual[k], { defaultPrompt }); },
     async flush() { timers.clearTimeout(debounce); pump(); return waitFeedback(); },
     snapshot,
@@ -199,7 +204,7 @@ export function createSettingsUI({ api, defaultPrompt = "", readFields, writeFie
       if (loaded.settings.revision < revision) return null;
       const preset = loaded.settings.presets?.find(p => p.id === id);
       if (!preset || preset.kind !== requestedKind) throw new Error("预设已删除或不属于当前测试模式，当前输入已保留");
-      const value = normalizeParameters(requestedKind, clone(preset.parameters), { defaultPrompt });
+      const value = normalizeParameters(requestedKind, clone(preset.parameters), { defaultPrompt, preset: capabilities.clientPresets === true });
       record(); applyServer(loaded.settings); writeFields(clone(value), kind); record();
       timers.clearTimeout(debounce); if (!stopped) debounce = timers.setTimeout(pump, 600);
       return clone(value);

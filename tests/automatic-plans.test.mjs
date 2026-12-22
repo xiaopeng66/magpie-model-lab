@@ -6,9 +6,11 @@ import { randomUUID } from "node:crypto";
 import { Gateway } from "../lib/gateway.mjs";
 import { Runner } from "../lib/runner.mjs";
 import { RunStore } from "../lib/store.mjs";
-import { Favorites } from "../lib/favorites.mjs";
+import { Favorites, comparisonKey } from "../lib/favorites.mjs";
 import * as scheduling from "../lib/scheduler.mjs";
 import { temporary, fakeGateway, waitFor, FIXTURE_HTML } from "./helpers.mjs";
+import { fingerprintGateway } from './fingerprint-helpers.mjs';
+import { enhancementSetup } from './enhancement-helpers.mjs';
 
 async function setup(t, handler) {
   const dir = await temporary(t), upstream = await fakeGateway(t, handler || (({ complete }) => complete("最终答案：21")));
@@ -19,6 +21,94 @@ async function setup(t, handler) {
   return { dir, upstream, runner, favorites, one, two };
 }
 const config = { mode: "times", times: ["09:00", "12:00", "18:00"], days: [0, 1, 2, 3, 4, 5, 6], timeZone: "Asia/Shanghai" };
+
+for (const stage of ['reserve', 'start']) {
+  test(`lowering automatic concurrency during usage ${stage} defers the unsent request`, async t => {
+    const replies = [];
+    const { favorites, runner, seen } = await enhancementSetup(t, { handler: ({ complete }) => replies.push(complete) });
+    const start = new Date(Math.floor(Date.now() / 60000) * 60000), next = new Date(+start + 60000);
+    for (const [modelId, at] of [['fixture/one', start], ['fixture/two', next]]) {
+      const favorite = await favorites.save({ modelId });
+      await favorites.savePlan({ ...config, timeZone: 'UTC', times: [at.toISOString().slice(11, 16)],
+        favoriteIds: [favorite.id], kinds: ['candy'], enabled: true });
+    }
+    await favorites.settings({ concurrency: 2 });
+    const scheduler = new scheduling.Scheduler(favorites, () => new Date(+start - 60000));
+    t.after(() => scheduler.close());
+    await scheduler.tick(start);
+    await waitFor(() => replies.length === 1);
+    // Allow the first request to stay in flight while the second is awaiting a ledger write.
+    const write = runner.usage[stage].bind(runner.usage);
+    let entered = false, release;
+    const gate = new Promise(resolve => { release = resolve; });
+    t.mock.method(runner.usage, stage, async (...args) => {
+      const result = await write(...args);
+      entered = true; await gate;
+      return result;
+    });
+    try {
+      await scheduler.tick(next);
+      await waitFor(() => entered);
+      await favorites.settings({ concurrency: 1 });
+    } finally { release(); }
+    await waitFor(() => seen.length > 1 || runner.queueStatus().queued.some(item => item.reason === 'concurrency'));
+    assert.equal(seen.length, 1, 'The second request must wait for the new automatic limit');
+    replies[0]('最终答案：21');
+    await waitFor(() => replies.length === 2);
+    replies[1]('最终答案：21');
+    await waitFor(() => runner.list().every(run => run.status === 'completed'));
+    assert.equal(seen.length, 2);
+    assert.equal(runner.usage.summary().knownRequests, 2);
+  });
+}
+
+for (const parameters of [{ clientMode: 'codex' }, { api: 'responses' }, { maxTokens: 32 }, { prompt: 'changed' }, { effort: 'high' }, { timeoutMs: 0 }]) {
+  test(`editing ${Object.keys(parameters)[0]} cancels an unsent automatic request without repeating the claimed slot`, async t => {
+    const releases = [];
+    const { favorites, runner, upstream, one, two } = await setup(t, ({ complete }) => releases.push(complete));
+    const start = new Date(Math.floor(Date.now() / 60000) * 60000);
+    const schedule = { ...config, timeZone: 'UTC', times: [start.toISOString().slice(11, 16)], kinds: ['pelican'], enabled: true };
+    await favorites.savePlan({ ...schedule, favoriteIds: [one.id] });
+    const plan = await favorites.savePlan({ ...schedule, favoriteIds: [two.id] });
+    await favorites.settings({ enabled: true, concurrency: 1 });
+    const scheduler = new scheduling.Scheduler(favorites, () => new Date(start.getTime() - 60000));
+    t.after(() => scheduler.close());
+    await scheduler.tick(start);
+    await waitFor(() => releases.length === 1);
+    const queued = runner.list().find(run => run.favoriteId === two.id);
+    assert.equal(queued.status, 'queued');
+    const updated = await favorites.savePlan({ ...plan, parameters });
+    assert.equal(updated.revision, plan.revision);
+    releases[0](FIXTURE_HTML);
+    await waitFor(() => runner.get(queued.id).status === 'cancelled' || releases.length > 1);
+    assert.equal(upstream.seen.requests.length, 1, 'A queued request with stale parameters must not start');
+    assert.equal(runner.get(queued.id).status, 'cancelled');
+    await waitFor(() => runner.list().some(run => run.favoriteId === one.id && run.status === 'completed'));
+    assert.equal(favorites.snapshot(start).plans.find(current => current.id === plan.id).today.slots[0].runId, queued.id);
+    assert.equal(favorites.state.claims.length, 2);
+  });
+}
+
+test('editing only animation settings does not drop a queued automatic candy run', async t => {
+  const releases = [];
+  const { favorites, runner, upstream, one, two } = await setup(t, ({ complete }) => releases.push(complete));
+  const start = new Date(Math.floor(Date.now() / 60000) * 60000);
+  const schedule = { ...config, timeZone: 'UTC', times: [start.toISOString().slice(11, 16)], kinds: ['candy'], enabled: true };
+  for (const favorite of [one, two]) await favorites.savePlan({ ...schedule, favoriteIds: [favorite.id] });
+  await favorites.settings({ enabled: true, concurrency: 1 });
+  const scheduler = new scheduling.Scheduler(favorites, () => new Date(start.getTime() - 60000));
+  t.after(() => scheduler.close());
+  await scheduler.tick(start);
+  await waitFor(() => releases.length === 1);
+  assert.equal(runner.list().find(run => run.favoriteId === two.id).status, 'queued');
+  await favorites.savePlan({ ...schedule, enabled: false, favoriteIds: [two.id], kinds: ['pelican'],
+    parameters: { clientMode: 'codex', api: 'responses', prompt: 'changed animation only' } });
+  releases[0]('最终答案：21');
+  await waitFor(() => releases.length === 2);
+  releases[1]('最终答案：21');
+  await waitFor(() => runner.list().every(run => run.status === 'completed'));
+  assert.equal(upstream.seen.requests.length, 2);
+});
 
 test("plans belong to exactly one model and one supported automatic test, with no duplicate kind", async t => {
   const { favorites, one, two } = await setup(t);
@@ -100,6 +190,91 @@ for (const kind of ["candy", "pelican"]) for (const concurrency of [1, 2]) test(
   const repeated = await favorites.run({ ids: [one.id], kinds: [kind] }, { source: "automatic", plans: [{ id: plan.id, revision: plan.revision, triggerKey: occurrence.key }], expiresAt: occurrence.expiresAt });
   assert.equal(repeated.runs.length, 0); assert.equal(repeated.linked[0].id, claim.runId, "The same scheduled slot stays idempotent even after completion");
   assert.equal(upstream.seen.requests.length, 2);
+});
+
+test('favorite grouping uses the refreshed execution route, including a change inside the catalog cache window', async context => {
+  const { favorites, runner, upstream, one } = await setup(context, ({ complete }) => complete(FIXTURE_HTML));
+  const favorite = await favorites.save({ id: one.id, modelId: one.modelId });
+  const models = runner.gateway.models.bind(runner.gateway);
+  let available = false;
+  runner.gateway.models = async () => { available = true; return models(); };
+  runner.gateway.directTransport = {
+    capabilities: () => available ? { verified: true, apis: ['chat_completions'] } : null,
+    send: ({ body, signal }) => fetch(upstream.url + '/v1/chat/completions', { method: 'POST', body: JSON.stringify(body), signal }),
+  };
+  const result = await favorites.run({ ids: [one.id], kinds: ['pelican'] });
+  assert.deepEqual(result.errors, []);
+  await waitFor(() => runner.get(result.runs[0].id).status === 'completed');
+  const record = runner.get(result.runs[0].id);
+  assert.equal(record.clientSelection.route, 'direct');
+  assert.equal(record.compareKey, comparisonKey(favorite, 'pelican', runner.catalog[0]));
+  assert.equal(upstream.seen.requests.length, 1);
+});
+
+test('an edited client policy keeps the claimed minute after restart and rejects unavailable clients at the next slot', async context => {
+  const { favorites, runner, dir, one, two, upstream } = await setup(context, ({ complete }) => complete(FIXTURE_HTML));
+  const start = new Date(Math.floor(Date.now() / 60000) * 60000), next = new Date(start.getTime() + 60000);
+  const schedule = { ...config, timeZone: 'UTC', kinds: ['pelican'], enabled: true, times: [start, next].map(date => date.toISOString().slice(11, 16)) };
+  const plan = await favorites.savePlan({ ...schedule, favoriteIds: [one.id] });
+  await favorites.settings({ enabled: true });
+  const before = () => new Date(start.getTime() - 60000);
+  const scheduler = new scheduling.Scheduler(favorites, before);
+  await scheduler.tick(start);
+  await waitFor(() => runner.list()[0]?.status === 'completed');
+  const original = runner.list()[0];
+  await favorites.savePlan({ ...plan, parameters: { clientMode: 'match' } });
+  await favorites.savePlan({ ...schedule, times: [schedule.times[1]], favoriteIds: [two.id], parameters: { clientMode: 'codex' } });
+  await scheduler.close(); await favorites.close(); await runner.close();
+  const store = new RunStore(dir); await store.init();
+  const restarted = new Runner({ store, gateway: runner.gateway });
+  const restored = new Favorites({ dir, runner: restarted }); await restored.init();
+  const resumed = new scheduling.Scheduler(restored, before);
+  context.after(async () => { await resumed.close(); await restored.close(); await restarted.close(); });
+  await resumed.tick(start);
+  assert.equal(restarted.list().length, 1);
+  assert.equal(restarted.get(original.id).clientSelection.effective, 'standard');
+  assert.equal(restarted.get(original.id).clientSelection.route, 'gateway');
+  await resumed.tick(next);
+  const rejected = restored.state.claims.filter(claim => claim.state === 'error');
+  assert.equal(restarted.list().length, 1);
+  assert.equal(rejected.length, 2);
+  assert.ok(rejected.some(claim => /没有可用的客户端模拟/.test(claim.reason)));
+  assert.ok(rejected.some(claim => /Codex/.test(claim.reason)));
+  assert.equal(upstream.seen.requests.length, 1);
+});
+
+test('scheduled manual Messages keeps zero and its default cap across standard and simulated clients', async context => {
+  for (const kind of ['candy', 'pelican']) for (const clientMode of ['standard', 'match', 'claude']) {
+    await context.test(`${kind}/${clientMode}`, async child => {
+      const { favorites, runner, upstream, one } = await setup(child);
+      const direct = await fingerprintGateway(child, { handler: ({ complete }) => complete(kind === 'candy' ? '最终答案：21' : FIXTURE_HTML) });
+      const clients = [];
+      runner.gateway.directTransport = {
+        capabilities: () => ({ verified: true, apis: ['messages'], clients: ['claude'] }),
+        send: ({ body, client, signal }) => {
+          clients.push(client);
+          return fetch(direct.url + '/v1/messages', { method: 'POST', body: JSON.stringify(body), signal });
+        },
+      };
+      const start = new Date(Math.floor(Date.now() / 60000) * 60000);
+      await favorites.savePlan({ ...config, timeZone: 'UTC', favoriteIds: [one.id], kinds: [kind], enabled: true, times: [start.toISOString().slice(11, 16)],
+        parameters: { api: 'messages', clientMode, maxTokens: 0 } });
+      await favorites.settings({ enabled: true });
+      const scheduler = new scheduling.Scheduler(favorites, () => new Date(start.getTime() - 60000));
+      child.after(() => scheduler.close());
+      await scheduler.tick(start);
+      await waitFor(() => runner.list()[0]?.status === 'completed');
+      const record = runner.list()[0];
+      assert.equal(record.api, 'messages');
+      assert.equal(record.maxTokens, 0);
+      assert.equal(record.apiSelection.defaultMaxTokens, 64000);
+      assert.equal(record.clientSelection.route, 'direct');
+      assert.deepEqual(clients, [clientMode === 'standard' ? 'standard' : 'claude']);
+      assert.equal(direct.seen.requests.length, 1);
+      assert.equal(direct.seen.requests[0].payload.max_tokens, 64000);
+      assert.equal(upstream.seen.requests.length, 0);
+    });
+  }
 });
 
 test("pausing preserves slot identity and a schedule edit starts a new revision", async t => {

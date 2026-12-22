@@ -4,7 +4,7 @@ import { readFile, writeFile, mkdir, rm, symlink, access, readdir, unlink, rmdir
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { acquireDataOwner } from "../lib/data-owner.mjs";
+import { acquireDataOwner, previousOwnerActive } from "../lib/data-owner.mjs";
 import { startServer } from "../lib/server.mjs";
 import { temporary, fakeGateway, startTestServer, waitFor } from "./helpers.mjs";
 
@@ -13,6 +13,49 @@ test("a second owner is refused until normal release; release is idempotent", as
   await assert.rejects(() => acquireDataOwner(dir), e => e.status === 503);
   await first.release(); await first.release();
   await (await acquireDataOwner(dir)).release();
+});
+test("a local pipe cannot establish that an owner on a UNC share is gone", async () => {
+  const owner = { token: randomUUID(), pid: process.pid, startedAt: new Date().toISOString(), lease: "win32-pipe-v1" };
+  await assert.rejects(previousOwnerActive(String.raw`\\fixture.invalid\share\runs`, owner), error => error.status === 503);
+});
+test("Linux probes its kernel lease and recovers a crashed marker despite PID reuse", { skip: process.platform !== "linux" }, async context => {
+  const directory = await temporary(context), path = join(directory, ".data-owner", "owner.json");
+  const first = await acquireDataOwner(directory);
+  assert.equal(await previousOwnerActive(directory, first.owner), true);
+  await first.release();
+  const before = JSON.parse(await abandonedOwner(directory));
+  before.pid = process.pid;
+  const bytes = JSON.stringify(before);
+  await writeFile(path, bytes);
+  assert.equal(await previousOwnerActive(directory, before), false);
+  const recovered = await acquireDataOwner(directory);
+  context.after(() => recovered.release());
+  assert.equal(recovered.owner.lease, "linux-flock-v1");
+  const archives = (await readdir(directory)).filter(name => name.startsWith(".data-owner.stale-"));
+  assert.equal(archives.length, 1);
+  assert.equal(await readFile(join(directory, archives[0], "owner.json"), "utf8"), bytes);
+});
+test("Linux preserves a changed lock file and refuses ambiguous legacy markers", { skip: process.platform !== "linux" }, async context => {
+  const directory = await temporary(context), path = join(directory, ".data-owner", "owner.json");
+  await abandonedOwner(directory);
+  const original = await readFile(path, "utf8");
+  const owner = JSON.parse(original);
+  owner.lockId = "0:0";
+  await writeFile(path, JSON.stringify(owner));
+  await assert.rejects(acquireDataOwner(directory), error => error.status === 503);
+  assert.equal(await readFile(path, "utf8"), JSON.stringify(owner));
+  delete owner.lease; delete owner.lockId;
+  await writeFile(path, JSON.stringify(owner));
+  await assert.rejects(acquireDataOwner(directory), error => error.status === 503);
+  assert.equal(await readFile(path, "utf8"), JSON.stringify(owner));
+});
+test("a non-Windows host cannot use a local pipe to retire a Windows marker", async () => {
+  const owner = { token: randomUUID(), pid: process.pid, startedAt: new Date().toISOString(), lease: "win32-pipe-v1" };
+  const platform = Object.getOwnPropertyDescriptor(process, "platform");
+  try {
+    Object.defineProperty(process, "platform", { value: "linux" });
+    await assert.rejects(previousOwnerActive("/fixture/runs", owner), error => error.status === 503);
+  } finally { Object.defineProperty(process, "platform", platform); }
 });
 test("a changed token or abandoned marker is preserved and never taken over", async t => {
   const dir = await temporary(t), first = await acquireDataOwner(dir), path = join(dir, ".data-owner", "owner.json");

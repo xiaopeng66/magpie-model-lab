@@ -1,12 +1,15 @@
 import { repetitionCount } from '../lib/experiments.mjs';
 import { readRunTarget } from '../lib/targets.mjs';
+import { actualRunApi } from '../lib/api-protocol.mjs';
+import { clientConditions } from '../lib/request-plan.mjs';
 
 export function repeatedResultGroups(records) {
   if (!records.some(run => run.experiment?.repeatCount > 1)) return null;
   const groups = new Map();
   const ordered = [...records].sort((a, b) => (a.executionIndex ?? Number.MAX_SAFE_INTEGER) - (b.executionIndex ?? Number.MAX_SAFE_INTEGER));
   for (const run of ordered) {
-    const key = JSON.stringify([run.kind || 'pelican', readRunTarget(run).targetKey]);
+    const { route, client } = clientConditions(run), api = actualRunApi(run);
+    const key = JSON.stringify([run.kind || 'pelican', readRunTarget(run).targetKey, run.effort, api, route, client, client && api ? null : run.id]);
     if (!groups.has(key)) groups.set(key, { key, runs: [] });
     groups.get(key).runs.push(run);
   }

@@ -68,7 +68,7 @@ test('duplicate credentials are one account and the first enabled occurrence fol
   assert.equal(accounts[1].routingId, 'fixture#e8774afc67');
 });
 
-test('disabled suppliers and additional Keys without a primary cannot become usable targets', async t => {
+test('disabled suppliers stay unavailable while configured keys need no primary key or provider-type whitelist', async t => {
   const env = await fixture(t, [
     { id: 'off', off: true, key: primaryKey },
     { id: 'missing-primary', keys: [{ key: spareKey }] },
@@ -76,8 +76,11 @@ test('disabled suppliers and additional Keys without a primary cannot become usa
     { id: 'plugin', plugin: 'fixture-plugin', key: primaryKey },
   ]);
   const { accounts } = await env.read();
-  assert.deepEqual(accounts.map(account => account.provider), ['off', 'missing-primary']);
-  assert.ok(accounts.every(account => account.enabled === false && account.available === false && account.unavailableReason));
+  assert.deepEqual(accounts.map(account => account.provider), ['off', 'missing-primary', 'subscription', 'plugin']);
+  assert.equal(accounts[0].enabled, false);
+  assert.equal(accounts[0].available, false);
+  assert.ok(accounts[0].unavailableReason);
+  assert.ok(accounts.slice(1).every(account => account.enabled === true && account.available !== false));
 });
 
 test('foreign and mismatched local gateways do not read the local provider credential file', async t => {

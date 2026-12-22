@@ -1,7 +1,10 @@
 import { accountLabel, normalizeAccount } from '../lib/targets.mjs';
 
 export function createAccountTargets({ document, api, openDrawer, closeDrawer, footer, onChange = () => {} }) {
-  const bindings = new Map(); let supported = false, generation = 0;
+  const bindings = new Map(), capabilities = new Map(); let supported = false, generation = 0;
+  const loadAccounts = model => api('api/accounts?provider=' + encodeURIComponent(model.provider) + '&model=' + encodeURIComponent(model.id));
+  const routeMap = result => new Map((result.accounts || []).filter(item => item.enabled !== false && item.available !== false && result.capabilities?.pinned !== false)
+    .map(item => [item.id, item.routes || { gateway: true }]));
   const node = (tag, text) => { const element = document.createElement(tag); if (text !== undefined) element.textContent = text; return element; };
   const button = (label, action) => { const element = node('button', label); element.type = 'button'; element.addEventListener('click', action); return element; };
   const read = id => structuredClone(bindings.get(id) || [{ mode: 'auto' }]);
@@ -9,7 +12,7 @@ export function createAccountTargets({ document, api, openDrawer, closeDrawer, f
     const content = openDrawer('选择账号', origin, 'compact', () => { generation++; origin?.setAttribute('aria-expanded', 'false'); }), version = ++generation;
     origin?.setAttribute('aria-expanded', 'true'); content.classList.add('phase-tool-content');
     const picked = new Map((initial || read(model.id)).map(account => [account.mode === 'auto' ? '' : account.id, account]));
-    const controls = new Map(), available = new Map(); let loading = false, saving = false, loadFailed = false;
+    const controls = new Map(), available = new Map(); let loading = false, saving = false, loadFailed = false, routes;
     const list = node('div'), feedback = node('p', '正在读取账号…'); list.className = 'phase-account-list'; feedback.className = 'help'; feedback.setAttribute('role', 'status');
     const explanation = node('p', '勾选多个固定账号，可对比同一模型。'); explanation.className = 'help';
     const selection = node('div'), selectLabel = node('label'), selectAll = node('input'), selectionCount = node('span');
@@ -38,7 +41,7 @@ export function createAccountTargets({ document, api, openDrawer, closeDrawer, f
       if (apply.disabled || loading || version !== generation) return;
       const accounts = [...picked.values()].map(normalizeAccount); if (!accounts.length) { feedback.textContent = '请至少选择自动分配或一个账号'; return; }
       saving = true; updateSelection();
-      try { let nextOrigin; if (onApply) await onApply(accounts); else { bindings.set(model.id, accounts); nextOrigin = onChange(model.id); } if (version === generation) { closeDrawer(); if (nextOrigin?.isConnected && !nextOrigin.disabled) nextOrigin.focus({ preventScroll: true }); } }
+      try { let nextOrigin; if (onApply) await onApply(accounts); else { bindings.set(model.id, accounts); capabilities.set(model.id, routes); nextOrigin = onChange(model.id); } if (version === generation) { closeDrawer(); if (nextOrigin?.isConnected && !nextOrigin.disabled) nextOrigin.focus({ preventScroll: true }); } }
       catch (error) { if (version === generation) feedback.textContent = error.message; }
       finally { saving = false; if (version === generation) updateSelection(); }
     }); apply.className = 'primary'; footer().append(button('取消', closeDrawer), apply);
@@ -72,7 +75,8 @@ export function createAccountTargets({ document, api, openDrawer, closeDrawer, f
       if (loading || saving || version !== generation) return;
       loading = true; updateSelection(); list.setAttribute('aria-busy', 'true'); feedback.textContent = '正在读取账号…';
       try {
-        const result = await api('api/accounts?provider=' + encodeURIComponent(model.provider) + '&model=' + encodeURIComponent(model.id)); if (version !== generation) return;
+        const result = await loadAccounts(model); if (version !== generation) return;
+        routes = routeMap(result);
         loadFailed = false; list.replaceChildren(); controls.clear(); available.clear(); row({ mode: 'auto' }, '自动分配'); const candidates = result.accounts || [];
         const labelKey = account => JSON.stringify([account.name, account.primary, account.keyPrefix]);
         const labels = new Set(), repeated = new Set();
@@ -94,7 +98,16 @@ export function createAccountTargets({ document, api, openDrawer, closeDrawer, f
   }
   return { load(value) { supported = value === true; }, get supported() { return supported; }, read, open,
     label(id) { const accounts = read(id); return accounts.length === 1 ? accounts[0].mode === 'auto' ? '自动分配' : accountLabel(accounts[0]) : `${accounts.length} 个固定账号`; },
-    remove(id) { bindings.delete(id); }, clear() { bindings.clear(); },
+    routes(model, account) { return account.mode === 'auto' ? model.routes : capabilities.get(model.id)?.get(account.id) ?? { gateway: false }; },
+    async refresh(models) {
+      for (const [id, accounts] of [...bindings]) {
+        const model = models.get(id);
+        if (!model || !accounts.some(account => account.mode === 'pinned')) continue;
+        const result = await loadAccounts(model);
+        if (bindings.get(id) === accounts) capabilities.set(id, routeMap(result));
+      }
+    },
+    remove(id) { bindings.delete(id); capabilities.delete(id); }, clear() { bindings.clear(); capabilities.clear(); },
     targets(selected, legacyAccounts) { return [...selected].flatMap(([modelId, effort]) => (bindings.get(modelId) || (legacyAccounts?.get(modelId) ? [{ mode: 'pinned', id: legacyAccounts.get(modelId) }] : [{ mode: 'auto' }])).map(account => ({ modelId, effort, account: structuredClone(account) }))); },
   };
 }

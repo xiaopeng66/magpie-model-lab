@@ -64,6 +64,7 @@ test("cancelling while the browser debug socket is connecting closes it immediat
 });
 
 test("one GIF task deadline cancels browser startup and releases its profile", { timeout: 15000 }, async t => {
+  if (process.platform !== "win32") { t.skip("Windows Edge required"); return; }
   const dir = await temporary(t), gifs = new GIFExports({ root: join(dir, "gifs") }), original = globalThis.setTimeout;
   t.mock.method(globalThis, "setTimeout", (callback, milliseconds, ...args) => original(callback, milliseconds === 60000 ? 100 : milliseconds, ...args));
   try {
@@ -126,6 +127,7 @@ test("lost screenshot responses during paused animation fail cleanly and a later
 });
 
 test("GIF save snapshots source bytes before a picker can trigger retention cleanup", { timeout: 5000 }, async t => {
+  if (process.platform !== "win32") { t.skip("Windows file picker required"); return; }
   const dir = await temporary(t), gifs = new GIFExports({ root: join(dir, "gifs") }); await gifs.init();
   const id = randomUUID(), source = join(gifs.session, `${id}.gif`), bytes = Buffer.from("GIF89a source retained while dialog is open"), selected = join(dir, "saved.gif");
   await writeFile(source, bytes); gifs.entries.set(id, { path: source, size: bytes.length, createdAt: Date.now() - 10000 });
@@ -148,6 +150,7 @@ test("GIF save snapshots source bytes before a picker can trigger retention clea
 });
 
 for (const cleanup of ["remove", "prune", "sweep"]) test(`GIF ${cleanup} waits for an in-flight clipboard helper before deleting its source`, { timeout: 5000 }, async t => {
+  if (process.platform !== "win32") { t.skip("Windows clipboard helper required"); return; }
   const dir = await temporary(t), gifs = new GIFExports({ root: join(dir, "gifs") }); await gifs.init();
   const id = randomUUID(), path = join(gifs.session, `${id}.gif`), bytes = Buffer.from("GIF89a clipboard fixture");
   const timestamp = Date.now() - 10000;
@@ -179,6 +182,7 @@ for (const cleanup of ["remove", "prune", "sweep"]) test(`GIF ${cleanup} waits f
 });
 
 for (const action of ["copy", "save"]) test(`GIF ${action} keeps its operation active until the cancelled helper exits`, { timeout: 5000 }, async t => {
+  if (process.platform !== "win32") { t.skip("Windows file helper required"); return; }
   const dir = await temporary(t), gifs = new GIFExports({ root: join(dir, "gifs") });
   await gifs.init();
   const id = randomUUID(), path = join(gifs.session, `${id}.gif`), bytes = Buffer.from("GIF89a source fixture");
@@ -536,6 +540,44 @@ test("GIF cleanup leaves old UUID directories alone unless this service owns the
   const gifs = new GIFExports({ root }); await gifs.init();
   assert.equal(await readFile(join(foreign, "keep.txt"), "utf8"), "not a GIF export");
   await gifs.close();
+});
+
+test("different result directories never index, prune or expire another backend's temporary GIFs", async t => {
+  const dir = await temporary(t), root = join(dir, "gifs"), dataDir = join(dir, "first");
+  const first = new GIFExports({ root, dataDir }); await first.init();
+  const id = randomUUID(), path = join(first.session, `${id}.gif`);
+  await writeFile(path, "GIF89a copied");
+  const prior = new Date(Date.now() - 60_000); await utimes(path, prior, prior);
+  const second = new GIFExports({ root, dataDir: join(dir, "second") }); await second.init();
+  assert.equal(second.entries.has(id), false);
+  for (let i = 0; i < 5; i++) await writeFile(join(second.session, `${randomUUID()}.gif`), "GIF89a fixture");
+  await second.prune();
+  assert.equal(await readFile(path, "utf8"), "GIF89a copied");
+  await first.close();
+  const restarted = new GIFExports({ root, dataDir: join(dataDir, ".") }); await restarted.init();
+  assert.equal((await restarted.read(id)).toString(), "GIF89a copied");
+  const old = new Date(Date.now() - 25 * 60 * 60 * 1000); await utimes(path, old, old);
+  await second.sweep();
+  assert.equal(await readFile(path, "utf8"), "GIF89a copied");
+  await restarted.sweep();
+  await assert.rejects(readFile(path), { code: "ENOENT" });
+  await restarted.close(); await second.close();
+});
+
+test("scoped GIF cleanup expires old unscoped files without adopting recent ones", async t => {
+  const dir = await temporary(t), root = join(dir, 'gifs'), legacy = new GIFExports({ root }); await legacy.init();
+  const id = randomUUID(), recent = join(legacy.session, `${id}.gif`), expired = join(legacy.session, `${randomUUID()}.gif`);
+  await writeFile(recent, 'recent'); await writeFile(expired, 'expired');
+  const busy = join(legacy.session, `${randomUUID()}.gif`), copying = new Date(Date.now() - (24 * 60 + 12) * 60_000);
+  await writeFile(busy, 'copying'); await utimes(busy, copying, copying);
+  const old = new Date(Date.now() - 25 * 60 * 60 * 1000); await utimes(expired, old, old);
+  await legacy.close();
+  const current = new GIFExports({ root, dataDir: join(dir, 'runs') }); await current.init();
+  assert.equal(current.entries.has(id), false);
+  assert.equal(await readFile(recent, 'utf8'), 'recent');
+  assert.equal(await readFile(busy, 'utf8'), 'copying');
+  await assert.rejects(readFile(expired), { code: 'ENOENT' });
+  await current.close();
 });
 
 test("a restarted service expires individual GIF files even when their session directory was used recently", async t => {

@@ -46,7 +46,14 @@ test('a failed usage refresh keeps the last observed totals and permits retry', 
 
 test('a failed first usage load stops loading, does not claim cached totals, and can recover', async t => {
   let fail = true; const env = await summaryPanel(t, () => fail);
-  const content = () => env.ui.descendants(env.panel).filter(node => !node.hidden).map(node => node.textContent);
+  const content = () => env.ui.descendants(env.panel)
+    .filter(node => node.children.length === 0)
+    .filter(node => {
+      for (let item = node; item && item !== env.panel; item = item.parentElement) {
+        if (item.hidden) return false;
+      }
+      return true;
+    }).map(node => node.textContent);
   assert.ok(content().some(text => text.includes('合成的读取失败')));
   assert.ok(!content().some(text => /正在读取|已保留上次统计/.test(text)));
   assert.equal(env.find('刷新今日用量').disabled, false);

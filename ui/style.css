@@ -46,6 +46,8 @@
 .model-list, .selected-models, .editor-model-list { overscroll-behavior-y: auto; }
 [hidden] { display: none !important; }
 body { margin: 0; background: var(--bg); color: var(--fg); font: var(--text-body)/1.5 var(--font); }
+#startup-status { position: fixed; z-index: 50; inset: auto 8px 12px; margin: auto; width: fit-content; padding: 10px 14px; background: var(--surface); color: var(--fg); border: 1px solid var(--accent); border-radius: 8px; }
+#startup-status a { color: var(--accent); }
 button, input, select, textarea { font: inherit; }
 button, summary { cursor: pointer; touch-action: manipulation; }
 :where(button) {

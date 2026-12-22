@@ -2,6 +2,24 @@
 
 本指南依据 [Magpie 官方插件文档](https://usemagpie.ai/docs/plugins#publish) 和上游发现实现核对，查询日期为 **2026-11-14**。发现规则可能随宿主更新而变化。
 
+## 正式包与升级演练
+
+包名保持为 `magpie-pelican-bench`。发布前在干净的源码目录运行下方的文件检查和测试，再生成独立 ZIP 和校验文件。版本号取自 `package.json`。
+
+```powershell
+$version = (Get-Content -Raw -Encoding UTF8 package.json | ConvertFrom-Json).version
+powershell -NoProfile -File tools/package.ps1 -OutputDirectory "dist/release-$version"
+powershell -NoProfile -File tools/check-package.ps1 -Archive "dist/release-$version/magpie-pelican-bench-$version.zip"
+```
+
+工具按同一份文件清单打包并逐项核对源码摘要。将 ZIP 解压到空目录，使用含测试文件的 v1.1.3 源码副本和解压目录做升级演练。`--output` 指向已有的验证目录。脚本在其中创建独立子目录，使用本地合成网关，保留升级前、升级后、恢复后三份数据与 `result.json`。
+
+```powershell
+node tests/upgrade-rehearsal.mjs --previous $previousSource --candidate $extractedCandidate --output $validationDirectory
+```
+
+插件核对所属本机配置中的 Key 与所选接口地址后，可直连标准 API，或选择内置 Codex Responses、Claude Code Messages、Antigravity Gemini 模拟，无需额外预设。未提供可用 Key／接口地址的订阅等目标仍经网关。旧计划缺省标准 API，后续按当前目标能力选择通道；原条件复测保留历史实际通道。Linux 需要 util-linux 提供的 `flock`，用于数据目录的内核锁。Windows 网页宿主和真实 Docker 的历史验证范围见[部署验证](runtime-verification.md)。
+
 ## 推荐渠道
 
 **先发布公开 GitHub 仓库并设置 `magpie-plugin` 主题。** 不需要先发布 npm，也不需要先获得社区 registry 合并，就能进入“插件 → 发现 → GitHub 非官方插件”。
@@ -23,7 +41,7 @@ Magpie 的普通 npm 搜索当前主要筛选 OpenCode 供应商插件和 pi pro
 先在数据中核对版本内容和已发布状态，再生成单个版本的说明文件：
 
 ```powershell
-node tools/release-notes.mjs 1.1.3 dist/release-notes-v1.1.3.md
+node tools/release-notes.mjs 1.1.4 dist/release-notes-v1.1.4.md
 ```
 
 导出器只写本地 Markdown，不执行发布或远端修改。本地开发条目不允许作为正式说明导出；准备已授权的正式发布时，在最终交付文件中设置版本日期和发行链接，去掉本地标记，完成检查后发布，再回读标签、资产、日期与内容。修改已有 GitHub 说明应先备份原正文，用 `--notes-file` 或 JSON 文件传入真实换行，并重新读取确认；标签、资产和原发布时间继续保留。
@@ -74,7 +92,7 @@ node tools/release-notes.mjs 1.1.3 dist/release-notes-v1.1.3.md
 ```text
 package.json  index.mjs  serve.mjs
 lib/  page/  ui/  vendor/
-docs/usage.md  docs/favorites-guide.md  docs/publishing.md
+docs/usage.md  docs/favorites-guide.md  docs/publishing.md  docs/runtime-verification.md
 tools/  tests/
 README.md  CHANGELOG.md  LICENSE  THIRD_PARTY_NOTICES.md  .gitignore  .gitattributes
 ```
@@ -83,19 +101,17 @@ README.md  CHANGELOG.md  LICENSE  THIRD_PARTY_NOTICES.md  .gitignore  .gitattrib
 
 开发工作目录还保留内部设计与验证材料。发布时使用白名单生成的 ZIP 解压目录作为 Git 仓库来源，避免直接把整个开发目录推上网。安装包不含运行数据、自动计划、参考库缓存、烟雾测试结果或内部验证报告。npm 包只包含运行文件与公开文档；ZIP 另含开发工具及测试。
 
-以下命令检查 1.1.3 并生成发布包。
+运行测试与打包工具回归；完成后使用文首命令生成安装包。
 
 ```powershell
 node --test --test-concurrency=1 tests/*.test.mjs
 bun test --max-concurrency=1 ./tests
 bun tools/check-static.mjs
 npm pack --dry-run --json
-powershell -NoProfile -File tools/package.ps1 -OutputDirectory dist/release-1.1.3
-powershell -NoProfile -File tools/check-package.ps1 -Archive dist/release-1.1.3/magpie-pelican-bench-1.1.3.zip
-npm pack --pack-destination dist --ignore-scripts
+powershell -NoProfile -File tests/tools-regression.ps1
 ```
 
-打包先写唯一临时 ZIP，逐文件核验成功后才生成最终文件名；失败不留下半包，补齐文件后可在同一目录重试。脚本拒绝覆盖已经存在的同名 ZIP；需要再次构建时通过 `-OutputDirectory` 指定新目录。核对 `.zip.sha256` 和 npm 包实际文件清单后再发布。
+打包先写唯一临时 ZIP，逐文件核验成功后才生成最终文件名；失败不留下半包，补齐文件后可在同一目录重试。脚本拒绝覆盖已经存在的同名 ZIP；需要再次构建时通过 `-OutputDirectory` 指定新目录。核对 `.zip.sha256` 和 ZIP 内实际文件清单后再发布。
 
 ## 可选签署 Windows 辅助文件
 
@@ -146,7 +162,7 @@ gh release create v1.0.0 --repo xiaopeng66/magpie-model-lab --verify-tag --title
 
 随后在该 Release 上传验证后的 `magpie-pelican-bench-1.0.0.zip` 和 `.zip.sha256`。GitHub 自带源码压缩包也可安装，但独立 ZIP 直接包含插件根目录，便于本地添加。
 
-用户可以使用 `magpie plugin add github:xiaopeng66/magpie-model-lab` 安装默认分支，或附加 `#v1.1.3` 固定本次正式版。后续发布保留同一仓库和包名，并递增版本。
+用户可使用 `magpie plugin add github:xiaopeng66/magpie-model-lab` 安装默认分支，或附加 `#v1.1.4` 固定安装 v1.1.4。后续发布保留同一仓库和包名，并递增版本。
 
 ## 验证发现
 

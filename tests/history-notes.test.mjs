@@ -37,3 +37,20 @@ test('light history search filters metadata and annotations without touching out
   assert.equal(search.historyMatches(a,annotation,filters),true);assert.equal(search.historyMatches(otherRecord,{},filters),false);
   assert.equal(search.historyMatches(a,annotation,{text:'must not load body'}),false);assert.equal(search.historyMatches(a,annotation,{text:'核对'}),true);
 });
+
+test('history filters distinguish effective routes, clients, comparison roles and unknown conditions', () => {
+  const base = { kind: 'fingerprint', api: 'responses', status: 'completed' };
+  const direct = { ...base, clientSelection: { mode: 'match', route: 'direct', effective: 'codex', pairId: 'pair', role: 'primary' } };
+  const control = { ...direct, clientSelection: { ...direct.clientSelection, effective: 'standard', role: 'control', reason: 'control' } };
+  const gateway = { ...base };
+  const unknown = { ...base, clientSelection: { mode: 'codex', route: 'gateway', effective: 'codex' } };
+  assert.equal(search.historyMatches(direct, {}, { route: 'direct', client: 'codex', role: 'primary' }), true);
+  assert.equal(search.historyMatches(control, {}, { route: 'direct', client: 'standard', role: 'control' }), true);
+  assert.equal(search.historyMatches(direct, {}, { route: 'gateway' }), false);
+  assert.equal(search.historyMatches(direct, {}, { client: 'standard' }), false);
+  assert.equal(search.historyMatches(control, {}, { role: 'primary' }), false);
+  assert.equal(search.historyMatches(gateway, {}, { route: 'gateway', client: 'standard', role: 'single' }), true);
+  assert.equal(search.historyMatches(unknown, {}, { route: 'unknown', client: 'unknown' }), true);
+  assert.equal(search.historyMatches(unknown, {}, { route: 'gateway' }), false);
+  assert.equal(search.historyMatches(unknown, {}, { role: 'single' }), false);
+});

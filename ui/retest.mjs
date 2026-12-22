@@ -1,6 +1,10 @@
 import { failureInfo } from "../lib/diagnostics.mjs";
 import { accountLabel } from '../lib/targets.mjs';
 import { readGrade } from '../lib/suites.mjs';
+import { clientText } from '../lib/request-plan.mjs';
+import { actualRunApi, API_LABELS } from '../lib/api-protocol.mjs';
+import { MESSAGES_ZERO_MAX_TOKENS } from '../lib/test-parameters.mjs';
+import { operationId } from './request-controls.mjs';
 
 export async function openRetestDrawer({ document, openDrawer, closeDrawer, api, runIds, origin, names, kindLabel, onCreated, onSubmitting, onError }) {
   const node = (tag, className = "", value) => { const element = document.createElement(tag); element.className = className; if (value !== undefined) element.textContent = value; return element; };
@@ -36,7 +40,7 @@ export async function openRetestDrawer({ document, openDrawer, closeDrawer, api,
     if (!alive || submitting || start.disabled) return;
     const picks = selected(), key = picks.map(item => item.id).sort().join("|");
     if (!picks.length) return;
-    if (operation?.key !== key) operation = { key, id: crypto.randomUUID() };
+    if (operation?.key !== key) operation = { key, id: operationId(crypto) };
     submitting = true; clearFailure(); update(); onSubmitting(true);
     try {
       const result = await post("api/retests", { runIds: picks.map(item => item.id), operationId: operation.id });
@@ -72,10 +76,11 @@ export async function openRetestDrawer({ document, openDrawer, closeDrawer, api,
       result.dataset.tone = diagnostic?.tone || (["error", "invalid"].includes(item.run.status) ? "error" : item.abnormal ? "warning" : item.run.status === "completed" && grade?.verdict === "mismatch" ? "error" :
         item.run.status === "completed" && grade?.verdict === "match" ? "success" : "muted");
       heading.append(result); root.append(heading);
+      root.append(node('p', 'retest-condition-line help', `${clientText(item.run)} · ${API_LABELS[actualRunApi(item.run)] || '接口待核对'}`));
       if (diagnostic?.abnormal) root.append(node("p", "help retest-cause-advice", diagnostic.advice));
       if (item.conditions) {
         const conditions = item.conditions, details = node("details", "retest-evidence"), summary = node("summary", "", "查看原题面与条件");
-        const cap = conditions.maxTokens === 0 ? "不设输出上限" : `输出上限 ${conditions.maxTokens.toLocaleString()} Token`;
+        const cap = conditions.maxTokens === 0 ? (conditions.api || actualRunApi(item.run)) === 'messages' ? `Messages 上限 ${MESSAGES_ZERO_MAX_TOKENS} Token` : "输出上限按上游默认" : `输出上限 ${conditions.maxTokens.toLocaleString()} Token`;
         const timeout = conditions.timeoutMs === 0 ? "不设超时" : `超时 ${(conditions.timeoutMs ?? 600000) / 1000} 秒`;
         root.append(node("p", "retest-condition-line help", `思考 ${conditions.effort || "默认"} · ${cap} · ${timeout} · ${conditions.concurrency === 0 ? "不设并行上限" : `并行 ${conditions.concurrency}`}`));
         const evidence = item.kind === "fingerprint" ? `${conditions.api} · ${conditions.strict ? "严格采样" : "普通采样"} · ${conditions.serviceTier}\n账号 ${accountLabel(conditions.accountTarget) || conditions.account || "自动分配"}\n参考库 ${conditions.bank?.builtAt || "—"}\n${conditions.bank?.sha256 || ""}\n\n${(conditions.challenges || []).map((challenge, index) => `采样 ${index + 1} · ${challenge.expected_count} 个数字\n${challenge.prompt}`).join("\n\n")}` : conditions.prompt;

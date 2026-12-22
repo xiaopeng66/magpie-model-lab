@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
+import fs, { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { temporary, fakeGateway, startTestServer } from './helpers.mjs';
+import { temporary, fakeGateway, startTestServer, waitFor } from './helpers.mjs';
+import { RunStore } from '../lib/store.mjs';
+import { Scheduler } from '../lib/scheduler.mjs';
 import { Settings } from '../lib/settings.mjs';
 import { ConfigTransfer, configDigest } from '../lib/config-transfer.mjs';
 import { enhancementSetup } from './enhancement-helpers.mjs';
@@ -37,6 +39,52 @@ test('restart settles interrupted entries once and leaves completed timestamps u
   const reopen = async () => { at += 60000; const reopened = new UsageLedger(dir, { now: () => at, timeZone: 'UTC' }); await reopened.init(); await reopened.close(); return JSON.parse(await readFile(path)); };
   const once = await reopen(); assert.equal(once.entries[done.physicalRequestId].settledAt, before.entries[done.physicalRequestId].settledAt);
   assert.equal(once.entries[pending.physicalRequestId].possibleUnsent, true); assert.deepEqual(await reopen(), once);
+});
+
+test('a refused recovery write keeps history available and blocks manual and scheduled generation until restart', async t => {
+  const { dir, usage } = await ledger(t, Date.now), pending = request();
+  await usage.reserve(pending); await usage.start(pending.physicalRequestId); await usage.close();
+  const path = join(dir, '.budgets', 'state.json'), original = await readFile(path);
+  const store = new RunStore(dir); await store.init();
+  const saved = await store.save({ id: randomUUID(), kind: 'candy', model: 'fixture/one', status: 'completed',
+    createdAt: new Date().toISOString(), content: 'saved answer', candy: { verdict: 'match', answer: 21 } });
+  const rename = fs.rename, blocked = t.mock.method(fs, 'rename', async (from, to) => {
+    if (to === path) throw Object.assign(new Error('fixture ledger write refused'), { code: 'EACCES' });
+    return rename(from, to);
+  });
+  let scheduler;
+  t.mock.method(Scheduler.prototype, 'start', function () { scheduler = this; });
+  const upstream = await fakeGateway(t);
+  const service = await startTestServer({ port: 0, dataDir: dir, gatewayUrl: upstream.url, bankSource: dir });
+  t.after(() => service.close()); await service.ready;
+  const token = (await (await fetch(service.url)).text()).match(/name="pelican-token" content="([^"]+)"/)[1];
+  const headers = { 'x-pelican-token': token, 'content-type': 'application/json' };
+  const api = async (route, body) => {
+    const response = await fetch(service.url + 'api/' + route, { headers, ...(body && { method: 'POST', body: JSON.stringify(body) }) });
+    assert.ok(response.ok, `${route} ${response.status}`); return response.json();
+  };
+  assert.match((await api('bootstrap')).recovery.usageError, /用量账本/);
+  assert.equal((await api('runs/' + saved.id)).content, 'saved answer');
+  blocked.mock.restore(); // Even if the disk recovers, this service must keep the original ledger paused.
+  const { runs: [manual] } = await api('runs', { kind: 'candy', models: [{ id: 'fixture/one' }] });
+  const { favorite } = await api('favorites/save', { modelId: 'fixture/two' });
+  const due = new Date((scheduler.lastMinute + 1) * 60000);
+  await api('schedules/save', { favoriteIds: [favorite.id], kinds: ['candy'], enabled: true, mode: 'times',
+    timeZone: 'UTC', days: [due.getUTCDay()], times: [due.toISOString().slice(11, 16)] });
+  await api('schedules/settings', { enabled: true }); await scheduler.tick(due);
+  const failed = await waitFor(async () => {
+    const runs = (await api('runs')).runs.filter(run => run.id !== saved.id);
+    return runs.length === 2 && runs.every(run => run.status === 'error') && runs;
+  });
+  assert.ok(failed.some(run => run.id === manual.id));
+  assert.ok(failed.some(run => run.id !== manual.id && run.source === 'automatic'));
+  for (const run of failed) assert.equal((await api('runs/' + run.id)).failureKind, 'usage_storage');
+  assert.equal(upstream.seen.requests.length, 0);
+  await service.close(); assert.deepEqual(await readFile(path), original);
+  const restored = new UsageLedger(dir); await restored.init(); t.after(() => restored.close());
+  assert.equal(restored.recoveryError, '');
+  assert.equal(JSON.parse(await readFile(path)).entries[pending.physicalRequestId].possibleUnsent, true);
+  await issue(restored);
 });
 
 test('an unstarted request may cross midnight and is counted on the actual fetch date', async t => {

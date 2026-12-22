@@ -60,9 +60,16 @@ test('all modes explain metadata choice, missing metadata and uncapped Messages 
     assert.equal(protocol.resolveApi('auto', { nativeEndpoints: ['messages', marker] }, 128).api, 'chat_completions');
   }
   assert.equal(protocol.resolveApi('auto', {}, 128).reason, 'default-chat');
-  const converted = protocol.resolveApi('messages', { nativeEndpoints: ['responses'] }, 0);
-  assert.equal(converted.source, 'manual'); assert.equal(converted.selectedApi, 'messages'); assert.equal(converted.api, 'chat_completions'); assert.equal(converted.converted, true);
-  assert.match(protocol.apiSelectionText(converted), /Messages.*max_tokens.*Chat/);
+  const defaults = protocol.resolveApi('messages', { nativeEndpoints: ['responses'] }, 0);
+  assert.equal(defaults.source, 'manual');
+  assert.equal(defaults.selectedApi, 'messages');
+  assert.equal(defaults.api, 'messages');
+  assert.equal(defaults.converted, false);
+  assert.equal(defaults.defaultMaxTokens, 64000);
+  assert.match(protocol.apiSelectionText(defaults), /64000/);
+  assert.equal(diagnostics.requestDiagnosticReport({ ...base, api: 'messages', apiSelection: defaults }).selection.defaultMaxTokens, 64000);
+  const historical = { source: 'manual', selectedApi: 'messages', api: 'chat_completions', converted: true };
+  assert.match(protocol.apiSelectionText(historical), /历史.*Chat/);
   assert.equal(protocol.resolveApi('messages', {}, 1).api, 'messages');
   assert.equal(protocol.resolveApi('auto', { nativeEndpoints: 'messages' }, 1).api, 'chat_completions');
 });

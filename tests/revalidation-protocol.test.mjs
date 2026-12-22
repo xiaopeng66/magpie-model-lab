@@ -27,7 +27,10 @@ async function consume(t, frames, mode) {
     return result;
   }
   let content = '', reasoning = '';
-  const result = await gateway.generate(payload, { onChunk: chunk => { content += chunk.content || ''; reasoning += chunk.reasoning || ''; } });
+  const result = await gateway.generate(payload, { onChunk: chunk => {
+    content = chunk.replace?.content ?? content + (chunk.content || '');
+    reasoning = chunk.replace?.reasoning ?? reasoning + (chunk.reasoning || '');
+  } });
   return { ...result, content, reasoning };
 }
 
@@ -35,6 +38,26 @@ async function fingerprint(t, frames, strict = true) {
   const { gateway } = await setup(t, frames);
   return sampleFingerprint(gateway, { model: 'fixture/responses', api: 'responses', maxTokens: 4096, strict }, { prompt: 'synthetic numbers', expected_count: 300 });
 }
+
+for (const done of [false, true]) test(`an earlier text part is extended in place${done ? ' at done' : ' at completion'}`, async t => {
+  const item = { item_id: 'answer', output_index: 0 };
+  const value = await consume(t, [
+    { ...item, type: 'response.output_text.delta', content_index: 0, delta: '最终答' },
+    { ...item, type: 'response.output_text.delta', content_index: 1, delta: '21' },
+    ...(done ? [{ ...item, type: 'response.output_text.done', content_index: 0, text: '最终答案：' }] : []),
+    completed([{ id: 'answer', type: 'message', content: ['最终答案：', '21'].map(text => ({ type: 'output_text', text })) }]),
+  ], 'generation');
+  assert.equal(value.content, '最终答案：21');
+});
+
+test('a complete terminal answer resolves reordered stable IDs without adding text twice', async t => {
+  const value = await consume(t, [
+    { type: 'response.output_text.delta', item_id: 'post', output_index: 3, delta: '21' },
+    { type: 'response.output_text.delta', item_id: 'prefix', output_index: 4, delta: '最终答案：' },
+    completed([{ ...message('最终答案：'), id: 'prefix' }, { ...message('21'), id: 'post' }]),
+  ], 'generation');
+  assert.equal(value.content, '最终答案：21');
+});
 
 for (const family of ['output', 'reasoning', 'reasoning_summary']) {
   for (const count of [2, 3]) test(`renumbered no-ID ${family} items preserve ${count} equal logical parts once`, async t => {
@@ -61,7 +84,7 @@ for (const mode of ['generation', 'fingerprint']) {
     const output = [...Array.from({ length: 1023 }, () => message('1, ')), { ...message('2, '), id: 'stable-item' }];
     const value = await consume(t, [...frames, completed(output)], mode);
     if (mode === 'fingerprint') { assert.equal(value.count, 1024); assert.equal(value.raw_text, '1, '.repeat(1023) + '2, '); }
-    else assert.equal(value.finishReason, 'stop');
+    else { assert.equal(value.finishReason, 'stop'); assert.equal(value.content, '1, '.repeat(1023) + '2, '); }
   });
   for (const count of [513, 1024]) test(`${mode} budgets ${count} no-ID text parts once across terminal renumbering`, async t => {
     const parts = Array.from({ length: count }, (_, index) => ({ type: 'output_text', text: `${index % 300 + 1}, ` }));
@@ -76,7 +99,7 @@ for (const mode of ['generation', 'fingerprint']) {
     const streamed = parts.map((_part, content_index) => ({ type: 'response.output_text.delta', output_index: 7, item_id: 'stable-message', content_index, delta: `${content_index % 300 + 1}, ` }));
     const value = await consume(t, [...streamed, completed([{ id: 'stable-message', type: 'message', content: parts }])], mode);
     if (mode === 'fingerprint') { assert.equal(value.count, 1024); assert.equal(value.raw_text, parts.map(part => part.text).join('')); }
-    else assert.equal(value.finishReason, 'stop');
+    else { assert.equal(value.finishReason, 'stop'); assert.equal(value.content, parts.map(part => part.text).join('')); }
   });
   for (const overflow of [false, true]) test(`${mode} reconciles no-ID raw and summary budget separately${overflow ? ' and rejects a real 1025th part' : ''}`, async t => {
     const text = numberReply(300), raw = Array.from({ length: 512 }, () => ({ type: 'reasoning_text', text: 'raw' })), summary = Array.from({ length: 511 }, () => ({ type: 'summary_text', text: 'summary' }));

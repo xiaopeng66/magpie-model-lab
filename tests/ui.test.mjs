@@ -235,6 +235,88 @@ test("cleanup controls send all or a UTC cutoff and update history after the res
   assert.deepEqual(calls[1], { mode: "before", before: new Date("2026-11-13T08:30").toISOString() });
 });
 
+for (const cancel of ["button", "Escape"]) test(`batch deletion confirmation describes its dynamic message and restores focus when canceled with ${cancel}`, async t => {
+  const calls = [], ui = await uiHarness({ bootstrap: boot([run]), detail: () => run, cleanup: async body => { calls.push(body); return { removed: [id], skippedActive: 0, errors: [] }; } });
+  t.after(() => ui.closeStream());
+  await waitFor(() => historyDeletes(ui).length === 1);
+  const remove = historyDeletes(ui)[0], dialog = ui.elements.get("confirm-dialog"), description = ui.elements.get("confirm-message");
+  assert.equal(dialog.tagName, "DIALOG");
+  assert.equal(dialog.getAttribute("aria-labelledby"), "confirm-title");
+  assert.equal(dialog.getAttribute("aria-describedby"), "confirm-message");
+  remove.focus();
+  const deleting = remove.fire("click");
+  await waitFor(() => dialog.open);
+  assert.match(description.textContent, /这个批次的 1 份结果及生成文件/);
+  assert.equal(ui.document.activeElement, ui.elements.get("confirm-cancel"));
+  if (cancel === "button") await ui.elements.get("confirm-cancel").fire("click");
+  else await dialog.fire("cancel");
+  await deleting;
+  assert.equal(dialog.open, false);
+  assert.equal(ui.document.activeElement, remove);
+  assert.deepEqual(calls, []);
+});
+
+test("automatic refresh keeps focus by model and control, respects the account drawer and handles removed models", async () => {
+  const other = { ...model, id: "fixture/two", name: "Other" };
+  let clock = 0, models = [model, other];
+  const ui = await uiHarness({ now: () => clock, request: async path => {
+    if (path === "api/bootstrap") return Response.json({ ...boot([]), models, accountsAvailable: true });
+    if (path === "api/events") return new Response(new ReadableStream());
+    if (path === "api/models") return Response.json({ models });
+    if (path.startsWith("api/accounts?")) return Response.json({ accounts: [] });
+    throw Error(path);
+  } });
+  await chooseProvider(ui);
+  const refresh = ui.elements.get("refresh-models"), list = ui.elements.get("model-list"), selected = ui.elements.get("selected-models");
+  const update = async next => {
+    models = next; clock += 300000; ui.tickIntervals();
+    assert.ok(refresh.disabled); await waitFor(() => !refresh.disabled);
+  };
+  for (const input of list.querySelectorAll("input")) { input.checked = true; await input.fire("change"); }
+  const checkbox = () => list.querySelectorAll("input").find(input => input.value === other.id);
+  const account = () => selected.querySelectorAll(".account-target-button")[1];
+  for (const target of [checkbox, () => selected.querySelectorAll("select")[1], account, () => selected.querySelectorAll(".icon-button")[1]]) {
+    target().focus(); await update([...models].reverse());
+    assert.ok(ui.document.activeElement === target()); assert.equal(checkbox().checked, true);
+  }
+  await account().fire("click");
+  const close = ui.elements.get("drawer-close"); close.focus(); await update([other, model]);
+  assert.ok(ui.document.activeElement === close); assert.equal(account().getAttribute("aria-expanded"), "true");
+  await ui.elements.get("favorite-drawer").fire("keydown", { key: "Escape" });
+  assert.ok(ui.document.activeElement === account()); assert.equal(account().getAttribute("aria-expanded"), "false");
+  await update([model]);
+  assert.ok(ui.document.activeElement === ui.elements.get("model-search"));
+  assert.equal(selected.querySelectorAll("select").length, 1);
+  list.querySelector("input").focus(); await update([]);
+  assert.ok(ui.document.activeElement === refresh && !refresh.disabled);
+});
+
+test("adding automatic targets preserves fingerprint settings only in fingerprint mode", async t => {
+  let saved;
+  const state = { favorites: [], plans: [], enabled: true, concurrency: 3 };
+  const ui = await uiHarness({ bootstrap: { ...boot([]), favoritesAvailable: true, fingerprintAvailable: true, candyAvailable: true, accountsAvailable: true, favorites: state }, favorites: async (path, body) => {
+    if (path === "api/favorites/save") { saved = body; return { favorite: body }; }
+    return state;
+  } });
+  t.after(() => ui.closeStream());
+  await chooseProvider(ui);
+  const checkbox = ui.descendants(ui.elements.get("model-list"), "input")[0]; checkbox.checked = true; await checkbox.fire("change");
+  await ui.elements.get("fingerprint-tab").fire("click");
+  ui.elements.get("fp-api").value = "messages";
+  ui.elements.get("fp-tier").value = "fast";
+  ui.elements.get("fp-strict").checked = true;
+  await ui.elements.get("favorite-selected").fire("click");
+  assert.deepEqual(saved.fingerprint, { api: "messages", strict: true, serviceTier: "fast" });
+  assert.equal(saved.generationApis, undefined, "Adding a fingerprint target does not write generation API overrides");
+  for (const [view, kind] of [["candy", "candy"], ["current", "pelican"]]) {
+    await ui.elements.get(`${view}-tab`).fire("click");
+    ui.elements.get("generation-api").value = "responses";
+    await ui.elements.get("favorite-selected").fire("click");
+    assert.equal(saved.fingerprint, undefined);
+    assert.deepEqual(saved.generationApis, { [kind]: "responses" });
+  }
+});
+
 test("bulk cleanup keeps only a bounded set of IDs for late-event protection", async () => {
   const records = Array.from({ length: 300 }, (_, index) => ({ ...run, id: `retained-${index}`, batchId: `retained-${index}`, source: "automatic", hasHTML: false }));
   const ids = records.map(item => item.id);

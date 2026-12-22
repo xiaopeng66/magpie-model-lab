@@ -2,10 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { access, readFile } from 'node:fs/promises';
+import { access, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { HOST_PATH, hostProof } from '../lib/host-sessions.mjs';
+import { HOST_PATH, HOST_PROTOCOL, hostProof } from '../lib/host-sessions.mjs';
+import { acquireDataOwner } from '../lib/data-owner.mjs';
 import { fakeGateway, temporary, waitFor } from './helpers.mjs';
 
 async function freePort() {
@@ -50,6 +51,83 @@ function host(t, dir, port, gateway) {
 }
 
 const owner = dir => readFile(join(dir, 'magpie-pelican-bench', 'runs', '.data-owner', 'owner.json'), 'utf8').then(JSON.parse);
+
+test('Windows starts on a new port when an unrelated listener reuses a stale owner port and the PID is live',
+  { skip: process.platform !== 'win32', timeout: 20000 }, async t => {
+    const dir = await temporary(t), runs = join(dir, 'magpie-pelican-bench', 'runs');
+    const foreign = await fakeGateway(t), gateway = await fakeGateway(t), port = await freePort();
+    const service = { protocol: HOST_PROTOCOL, signature: 'a'.repeat(64), port: foreign.server.address().port };
+    const previous = await acquireDataOwner(runs, { service });
+    const stale = JSON.stringify(previous.owner);
+    await previous.release();
+    await mkdir(join(runs, '.data-owner'));
+    await writeFile(join(runs, '.data-owner', 'owner.json'), stale);
+    const next = host(t, dir, port, gateway.url);
+    await next.ready();
+    assert.equal((await owner(dir)).service.port, port);
+    const archived = (await readdir(runs)).filter(name => name.startsWith('.data-owner.stale-'));
+    assert.equal(archived.length, 1);
+    assert.equal(await readFile(join(runs, archived[0], 'owner.json'), 'utf8'), stale);
+    assert.equal((await fetch(foreign.url + '/v1/models')).status, 200);
+    assert.equal(await next.stop(), 0);
+  });
+
+for (const leased of [false, true]) test(`Windows waits for the new listener to publish its marker ${leased ? 'after' : 'before'} taking the lease`,
+  { skip: process.platform !== 'win32', timeout: 20000 }, async t => {
+    const dir = await temporary(t), runs = join(dir, 'magpie-pelican-bench', 'runs');
+    const foreign = await fakeGateway(t), gateway = await fakeGateway(t);
+    const service = { protocol: HOST_PROTOCOL, signature: 'a'.repeat(64), port: foreign.server.address().port };
+    const previous = await acquireDataOwner(runs, { service });
+    t.after(() => previous.release());
+    if (!leased) {
+      await previous.release();
+      await mkdir(join(runs, '.data-owner'));
+      await writeFile(join(runs, '.data-owner', 'owner.json'), JSON.stringify(previous.owner));
+    }
+    // Hold the bind-to-publication window open until the host checks this listener.
+    const requests = [];
+    const handoff = createServer(async (req, res) => {
+      requests.push([req.method, req.url]);
+      await previous.release();
+      res.writeHead(403, { connection: 'close' }); res.end();
+      handoff.close();
+    });
+    await new Promise(resolve => handoff.listen(0, '127.0.0.1', resolve));
+    t.after(() => { if (handoff.listening) handoff.close(); });
+    const port = handoff.address().port, next = host(t, dir, port, gateway.url);
+    await next.ready();
+    assert.deepEqual(requests, [['GET', HOST_PATH]]);
+    assert.equal((await owner(dir)).service.port, port);
+    assert.equal((await fetch(foreign.url + '/v1/models')).status, 200);
+    assert.equal(await next.stop(), 0);
+  });
+
+for (const managed of [true, false]) test(`Windows promptly refuses a live ${managed ? 'managed' : 'standalone'} writer with no HTTP listener`,
+  { skip: process.platform !== 'win32', timeout: 6000 }, async t => {
+    const dir = await temporary(t), runs = join(dir, 'magpie-pelican-bench', 'runs'), gateway = await fakeGateway(t);
+    const port = await freePort(), old = await freePort();
+    const writer = await acquireDataOwner(runs, managed ? { service: { protocol: HOST_PROTOCOL, signature: 'a'.repeat(64), port: old } } : {});
+    const contender = host(t, dir, port, gateway.url);
+    t.after(() => writer.release());
+    await waitFor(() => contender.child.exitCode !== null, 3000);
+    assert.equal(await contender.exited, 1);
+    assert.match(contender.errors(), /结果目录.*写入|结果目录.*使用/);
+    assert.deepEqual(await owner(dir), writer.owner);
+  });
+
+test('a port change with an unknown lease is rejected promptly without retiring the original marker',
+  { timeout: 6000 }, async t => {
+    const dir = await temporary(t), runs = join(dir, 'magpie-pelican-bench', 'runs'), gateway = await fakeGateway(t);
+    const previous = await acquireDataOwner(runs, { service: { protocol: HOST_PROTOCOL, signature: 'a'.repeat(64), port: await freePort() } });
+    await previous.release();
+    const stale = JSON.stringify({ ...previous.owner, lease: 'future-lease' });
+    const path = join(runs, '.data-owner', 'owner.json');
+    await mkdir(join(runs, '.data-owner')); await writeFile(path, stale);
+    const contender = host(t, dir, await freePort(), gateway.url);
+    assert.equal(await contender.exited, 1);
+    assert.match(contender.errors(), /保留现场|离线核实/);
+    assert.equal(await readFile(path, 'utf8'), stale);
+  });
 
 test('two Magpie hosts share one writer; exiting the creator keeps the other host and active generation alive', { timeout: 30000 }, async t => {
   const dir = await temporary(t), port = await freePort(t), url = `http://127.0.0.1:${port}/`;

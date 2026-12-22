@@ -47,7 +47,7 @@ test("pelican and candy automatically use the model's native Responses, Chat or 
   }
 });
 
-test("manual interface choice and uncapped Messages fallback are recorded and retained on retest", async t => {
+test("manual interface choice and default Messages cap are recorded and retained on retest", async t => {
   const { upstream, runner } = await setup(t);
   const [chosen] = await runner.submit({ kind: "pelican", api: "responses", prompt: "animate", models: [{ id: "fixture/messages" }] });
   await waitFor(() => !["queued", "running"].includes(runner.get(chosen.id).status));
@@ -63,11 +63,20 @@ test("manual interface choice and uncapped Messages fallback are recorded and re
 
   const [uncapped] = await runner.submit({ kind: "candy", api: "auto", maxTokens: 0, models: [{ id: "fixture/messages" }] });
   await waitFor(() => !["queued", "running"].includes(runner.get(uncapped.id).status));
-  const fallback = upstream.seen.requests.at(-1);
-  assert.equal(fallback.path, "/v1/chat/completions");
-  assert.equal(Object.hasOwn(fallback.payload, "max_tokens"), false);
-  assert.equal(runner.get(uncapped.id).api, "chat_completions");
+  const defaulted = upstream.seen.requests.at(-1);
+  assert.equal(defaulted.path, "/v1/messages");
+  assert.equal(defaulted.payload.max_tokens, 64000);
+  assert.equal(runner.get(uncapped.id).api, "messages");
   assert.equal(runner.get(uncapped.id).requestedApi, "auto");
+  const messagesRetestId = randomUUID();
+  await runner.retest({ operationId: messagesRetestId, runIds: [uncapped.id] });
+  await waitFor(() => runner.list().some(run => run.retest?.operationId === messagesRetestId && !["queued", "running"].includes(run.status)));
+  const retried = runner.list().find(run => run.retest?.operationId === messagesRetestId);
+  assert.equal(retried.status, "completed");
+  assert.equal(retried.api, "messages");
+  assert.equal(retried.maxTokens, 0);
+  assert.equal(retried.apiSelection.defaultMaxTokens, 64000);
+  assert.equal(upstream.seen.requests.at(-1).payload.max_tokens, 64000);
 });
 
 test("automatic interface selection is retained for historical retests", async t => {
@@ -151,6 +160,54 @@ test("Responses done events preserve text and reasoning when deltas are omitted"
   assert.equal(upstream.seen.requests[0].path, "/v1/responses");
   assert.equal(runner.get(run.id).content, FIXTURE_HTML);
   assert.equal(runner.get(run.id).reasoning, "Completed reasoning");
+});
+
+test("Responses corrections replace only the revised answer and reasoning in live updates and saved grades", async t => {
+  const { runner, store } = await setup(t, { handler: ({ res, chunk }) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    chunk({ type: "response.output_text.delta", item_id: "answer", output_index: 3, delta: "最终答案：20" });
+    chunk({ type: "response.reasoning_text.delta", item_id: "thought", delta: "old" });
+    chunk({ type: "response.reasoning_summary_text.delta", item_id: "thought", delta: "summary" });
+    chunk({ type: "response.reasoning_text.done", item_id: "thought", text: "new" });
+    chunk({ type: "response.completed", response: { status: "completed", output: [
+      { id: "answer", type: "message", content: [{ type: "output_text", text: "最终答案：21" }] },
+    ] } });
+    res.end();
+  } });
+  const live = { content: "", reasoning: "" };
+  runner.subscribe(event => {
+    if (event.type !== "delta") return;
+    for (const field of Object.keys(live)) live[field] = event.replace?.[field] ?? live[field] + (event[field] || "");
+  });
+  const [run] = await runner.submit({ kind: "candy", models: [{ id: "fixture/responses" }] });
+  await waitFor(() => !["queued", "running"].includes(runner.get(run.id).status));
+  const saved = await store.get(run.id);
+  assert.deepEqual(live, { content: "最终答案：21", reasoning: "newsummary" });
+  assert.equal(saved.content, live.content);
+  assert.equal(saved.reasoning, live.reasoning);
+  assert.equal(saved.candy.verdict, "match");
+});
+
+for (const stableId of [true, false]) test(`Responses terminal suffix ${stableId ? "corrects a stable answer before grading" : "preserves a legacy answer without item IDs"}`, async t => {
+  const id = stableId ? "answer" : undefined, final = "最终答案：21";
+  const streamed = `${stableId ? "最终答案：20" : "先分析规则。"}\n${final}`;
+  const { runner, store } = await setup(t, { handler: ({ res, chunk }) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    chunk({ type: "response.output_text.delta", item_id: id, output_index: 3, delta: streamed });
+    chunk({ type: "response.output_text.done", item_id: id, output_index: 3, text: final });
+    chunk({ type: "response.completed", response: { status: "completed", output: [
+      { id, type: "message", content: [{ type: "output_text", text: final }] },
+    ] } });
+    res.end();
+  } });
+  let live = "";
+  runner.subscribe(event => { if (event.type === "delta") live = event.replace?.content ?? live + (event.content || ""); });
+  const [run] = await runner.submit({ kind: "candy", models: [{ id: "fixture/responses" }] });
+  await waitFor(() => !["queued", "running"].includes(runner.get(run.id).status));
+  const saved = await store.get(run.id);
+  assert.equal(saved.candy.verdict, "match");
+  assert.equal(saved.content, stableId ? final : streamed);
+  assert.equal(live, saved.content);
 });
 
 test("Responses done and terminal events do not append already streamed text again", async t => {
