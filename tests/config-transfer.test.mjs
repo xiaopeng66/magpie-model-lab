@@ -11,6 +11,14 @@ import { waitFor } from './helpers.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 const transfer = await import('../lib/config-transfer.mjs').catch(() => ({}));
 async function setup(t) { const environment = await enhancementSetup(t);assert.equal(typeof transfer.ConfigTransfer,'function','Missing safe configuration transfer');const config=new transfer.ConfigTransfer({...environment});return {...environment,config}; }
+function directAvailability(runner) {
+  let available = true;
+  runner.gateway.directTransport = {
+    capabilities: () => available ? { verified: true, gateway: false, apis: ['chat_completions', 'responses'], clients: ['codex'], binding: 'a'.repeat(64) } : null,
+    send: () => { throw new Error('This configuration-transfer regression must not send through the direct fixture'); },
+  };
+  return value => { available = value; };
+}
 
 test('matching presets retain a local client on merge and restore each exported policy on overwrite', async context => {
   const { settings, config, seen } = await setup(context);
@@ -33,12 +41,13 @@ test('matching presets retain a local client on merge and restore each exported 
 });
 
 test('a client edit after reload cannot retry a claimed minute that has no result', async context => {
-  const { favorites, runner, dir, seen } = await setup(context);
+  const { favorites, runner, dir, seen } = await setup(context), setDirect = directAvailability(runner);
   const favorite = await favorites.save({ modelId: 'fixture/one', clientModes: { pelican: 'codex' } });
   const due = new Date((Math.floor(Date.now() / 60000) + 1) * 60000), next = new Date(due.getTime() + 60000);
   const before = () => new Date(due.getTime() - 60000);
   const plan = await favorites.savePlan({ favoriteIds: [favorite.id], kinds: ['pelican'], enabled: true, timeZone: 'UTC',
     days: [0, 1, 2, 3, 4, 5, 6], times: [due, next].map(date => date.toISOString().slice(11, 16)) });
+  setDirect(false);
   const scheduler = new Scheduler(favorites, before);
   await scheduler.tick(due);
   await scheduler.close();
@@ -62,13 +71,14 @@ test('a client edit after reload cannot retry a claimed minute that has no resul
 });
 
 test('import and resume retain a failed slot when only the client policy changes', async context => {
-  const { favorites, config, seen } = await setup(context);
+  const { favorites, config, runner, seen } = await setup(context), setDirect = directAvailability(runner);
   const favorite = await favorites.save({ modelId: 'fixture/one' });
   const due = new Date(Math.floor(Date.now() / 60000) * 60000);
   const plan = await favorites.savePlan({ favoriteIds: [favorite.id], kinds: ['pelican'], enabled: true,
     days: [due.getUTCDay()], timeZone: 'UTC', times: [due.toISOString().slice(11, 16)] });
   const document = config.export();
   await favorites.savePlan({ id: plan.id, parameters: { clientMode: 'codex' } });
+  setDirect(false);
   const scheduler = new Scheduler(favorites, () => new Date(due.getTime() - 60000));
   await scheduler.tick(due);
   await scheduler.close();
@@ -131,12 +141,13 @@ test('overwriting one kind of favorite parameters only pauses schedules that use
 });
 
 test('client policy is optional, scoped per plan, and only full overwrite removes an omitted policy', async context => {
-  const { favorites, config, seen } = await setup(context);
+  const { favorites, config, runner, seen } = await setup(context), setDirect = directAvailability(runner);
   const favorite = await favorites.save({ modelId: 'fixture/one' });
   const plan = await favorites.savePlan({ favoriteIds: [favorite.id], kinds: ['pelican'], enabled: true });
   const candy = await favorites.savePlan({ favoriteIds: [favorite.id], kinds: ['candy'], enabled: true });
   const legacy = config.export();
   const edited = await favorites.savePlan({ ...plan, parameters: { clientMode: 'codex' } });
+  setDirect(false);
   assert.equal(edited.revision, plan.revision);
   await favorites.save({ id: favorite.id, modelId: favorite.modelId, effort: '' });
   const updated = config.export();

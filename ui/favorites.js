@@ -180,15 +180,18 @@ globalThis.createFavoritesUI = function ({ $, node, text, button, iconButton, ap
   }
   function updateCandyCard(card, favorite, plan, slots, current) {
     const records = slots.map(slot => slot.run).filter(Boolean), match = records.filter(run => verdictOf(run) === "match").length, mismatch = records.filter(run => verdictOf(run) === "mismatch").length;
+    const failedSlots = slots.filter(slot => !slot.run && slot.state === 'error').length;
+    const failures = records.filter(run => run.status === 'error').length + failedSlots;
+    const finished = records.filter(run => !active(run)).length + failedSlots;
     const working = records.find(run => run.status === "running") || records.find(active) || current;
     const { root, ratio, summary, schedule, bars, date, stateLabel } = card;
     const empty = !favorite.available ? "模型不可用" : !plan ? "等待测试" : plan.migrationReason ? "待设置" : !plan.enabled ? "已暂停" : !slots.length ? "今日休息" : "等待测试";
     text(ratio, match + mismatch ? `${Math.round(match / (match + mismatch) * 100)}%` : working ? verdictLabel(working) : "—");
     ratio.className = "candy-ratio" + (!match && !mismatch && working ? " candy-progress-label" : "");
-    text(summary, match + mismatch ? `${match} / ${match + mismatch} 个可判定结果` : working ? "" : empty); schedule.update(plan, favorite); card.heading.update(favorite);
-    text(card.exceptions, `请求失败 ${records.filter(run => run.status === "error").length} · 中断 ${records.filter(run => run.status === "interrupted").length}`);
+    text(summary, match + mismatch ? `${match} / ${match + mismatch} 个可判定结果` : working ? "" : records.length || failedSlots ? "暂无可判定结果" : empty); schedule.update(plan, favorite); card.heading.update(favorite);
+    text(card.exceptions, `请求失败 ${failures} · 中断 ${records.filter(run => run.status === "interrupted").length}`);
     const hourly = slots.length === 24 && slots.every((slot, index) => slot.label === `${String(index).padStart(2, "0")}:00`), now = Date.now();
-    bars.dataset.empty = String(!slots.length); card.exceptions.dataset.empty = String(!records.length); card.foot.dataset.empty = String(!plan?.today && !records.length);
+    bars.dataset.empty = String(!slots.length); card.exceptions.dataset.empty = String(!records.length && !failedSlots); card.foot.dataset.empty = String(!plan?.today && !records.length && !failedSlots);
     for (const [key, entry] of card.slots) if (!slots.some(slot => slot.key === key)) { entry.bar.remove(); card.slots.delete(key); }
     for (const [index, slot] of slots.entries()) {
       let entry = card.slots.get(slot.key);
@@ -212,7 +215,7 @@ globalThis.createFavoritesUI = function ({ $, node, text, button, iconButton, ap
     }
     const latest = working || records.at(-1);
     text(date, plan?.today ? `${plan.today.date.slice(5)} · ${slots.length} 次` : ""); stateLabel.className = working ? "running-label" : "";
-    text(stateLabel, working ? match + mismatch ? verdictLabel(working) : "" : plan && !plan.enabled ? "已暂停" : records.length ? `已结束 ${records.filter(run => !active(run)).length} / ${slots.length}` : "");
+    text(stateLabel, working ? match + mismatch ? verdictLabel(working) : "" : plan && !plan.enabled ? "已暂停" : records.length || failedSlots ? `已结束 ${finished} / ${slots.length}` : "");
     root.latestRunId = latest?.id; renderUsage(root.usage, latest); root.usage.dataset.empty = String(!latest); root.dataset.available = String(favorite.available);
   }
   function progress(id) {
@@ -590,8 +593,9 @@ globalThis.createFavoritesUI = function ({ $, node, text, button, iconButton, ap
         text(apiHelp, preview.item ? apiSelectionText(preview.item.apiSelection) : '无法核对计划接口，请刷新模型和账号。');
         const policy = `仅影响${labels[targetKind]}计划，独立保存，不跟随手动设置。客户端模拟已内置，不启动本机客户端。`;
         if (preview.error) {
-          clientReset.hidden = mode === 'standard';
-          text(clientHelp, `当前无法按所选客户端运行。${preview.error} 已保存计划若到点时运行前核对仍不通过，本时段不会发送请求，会记为“请求失败”并显示原因。请选择标准 API 或调整目标条件。${policy}`);
+          const standard = previews.get('standard'), canUseStandard = mode !== 'standard' && standard && !standard.error;
+          clientReset.hidden = !canUseStandard;
+          text(clientHelp, `当前无法按所选客户端运行。${preview.error} 已保存计划若到点时运行前核对仍不通过，本时段不会发送请求，会记为“请求失败”并显示原因。${canUseStandard ? '请选择标准 API，或调整目标条件。' : '请调整接口、账号或其他测试设置。'}${policy}`);
           message ||= preview.error;
         } else {
           clientReset.hidden = true;

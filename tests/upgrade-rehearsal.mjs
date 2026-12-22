@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { cp, mkdtemp, writeFile } from 'node:fs/promises';
+import { cp, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -10,6 +10,9 @@ assert.ok(values.previous && values.candidate && values.output, 'Pass --previous
 const load = (directory, file) => import(pathToFileURL(resolve(directory, file)).href);
 const previous = await load(values.previous, 'tests/helpers.mjs');
 const candidate = await load(values.candidate, 'tests/helpers.mjs');
+const version = async dir => JSON.parse(await readFile(resolve(dir, 'package.json'), 'utf8')).version;
+const previousVersion = await version(values.previous), candidateVersion = await version(values.candidate);
+assert.notEqual(previousVersion, candidateVersion);
 const { planRequests } = await load(values.candidate, 'lib/request-plan.mjs');
 const root = await mkdtemp(join(resolve(values.output), 'upgrade-'));
 const before = join(root, 'before'), after = join(root, 'after'), restored = join(root, 'restored');
@@ -31,7 +34,7 @@ async function withService(build, directory, action) {
       return result;
     }
     const boot = await call('bootstrap');
-    assert.equal(boot.version, build === previous ? '1.1.3' : '1.1.4');
+    assert.equal(boot.version, build === previous ? previousVersion : candidateVersion);
     return await action(call, boot);
   } finally { await service.close(); }
 }
@@ -76,7 +79,7 @@ try {
     await call('runs', { kind: 'pelican', models: [{ id: modelId }], prompt: 'Synthetic animation' });
     const [{ id }] = await completed(call, 1);
     await call('runs/annotations', { runId: id, expectedRunRevision: 0, note, protected: true });
-    return { runId: id, baseline: await inspect(call, '1.1.3', id, 1, 1) };
+    return { runId: id, baseline: await inspect(call, previousVersion, id, 1, 1) };
   });
   await cp(before, after, { recursive: true });
   const input = await withService(candidate, after, async (call, boot) => {

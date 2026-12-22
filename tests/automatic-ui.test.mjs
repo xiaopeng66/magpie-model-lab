@@ -146,6 +146,55 @@ test("candy success rate excludes in-flight work and opens the matching slot rec
   await slots[1].fire("click"); assert.equal(opened.at(-1), "r1"); assert.ok(find(ui, drawer(ui), "最终答案：29"));
 });
 
+for (const scenario of ['before-run', 'with-run', 'only-before-run']) test(`candy plan summaries count an admission failure once (${scenario})`, async () => {
+  const slots = structuredClone(plan.today.slots.slice(0, scenario === 'only-before-run' ? 1 : 2));
+  slots[0].state = 'error'; slots[0].reason = '所选接口没有可用通道';
+  const records = [];
+  if (scenario === 'with-run') {
+    slots[0].runId = 'failed-run';
+    records.push({ ...run, id: slots[0].runId, status: 'error', error: slots[0].reason });
+  }
+  if (slots[1]) {
+    slots[1].state = 'started'; slots[1].runId = 'successful-run';
+    records.push({ ...run, id: slots[1].runId, status: 'completed', candy: { answer: 21, verdict: 'match' },
+      plans: [{ id: plan.id, triggerKey: slots[1].key }] });
+  }
+  const state = { ...boot.favorites, plans: [{ ...plan, today: { ...plan.today, slots } }] };
+  const ui = await uiHarness({ bootstrap: { ...boot, runs: records, favorites: state } }); await open(ui);
+  const grid = ui.elements.get('favorite-candy-grid');
+  const exceptions = ui.descendants(grid).find(element => element.className === 'exception-summary');
+  assert.equal(exceptions.textContent, '请求失败 1 · 中断 0');
+  assert.equal(exceptions.dataset.empty, 'false');
+  assert.ok(find(ui, grid, `已结束 ${slots.length} / ${slots.length}`));
+  const bars = buttons(ui, grid).filter(element => element.className === 'candy-bar');
+  assert.equal(bars[0].dataset.verdict, scenario === 'with-run' ? 'incomplete' : 'error');
+  assert.match(bars[0].title, /请求失败.*所选接口没有可用通道/);
+  if (slots[1]) {
+    assert.ok(find(ui, grid, '100%'));
+    assert.ok(find(ui, grid, '1 / 1 个可判定结果'));
+  } else {
+    assert.ok(find(ui, grid, '暂无可判定结果'));
+    assert.equal(find(ui, grid, '等待测试'), undefined);
+  }
+});
+
+test('an automatic plan offers standard API only when that plan has a usable route', async () => {
+  const target = { ...favorite, account: { mode: 'pinned', id: 'direct-only' },
+    routes: { gateway: false, apis: ['responses'], clients: ['codex'] },
+    generationApis: { candy: 'chat_completions' }, clientModes: { candy: 'codex' } };
+  const state = { ...boot.favorites, favorites: [target] };
+  const ui = await uiHarness({ bootstrap: { ...boot, favorites: state, requestPlanVersion: 1 } }); await open(ui);
+  await buttons(ui, ui.elements.get('favorite-candy-grid')).find(element => element.getAttribute('aria-label')?.startsWith('设置 ')).fire('click');
+  const reset = buttons(ui, drawer(ui)).find(element => element.textContent === '改为标准 API');
+  assert.equal(reset.hidden, true);
+  assert.match(drawer(ui).textContent, /所选接口没有可用通道/);
+  assert.doesNotMatch(drawer(ui).textContent, /请选择标准 API/);
+  const requestApi = field(ui, '请求接口');
+  requestApi.value = 'responses'; await requestApi.fire('change');
+  assert.equal(reset.hidden, true);
+  assert.match(drawer(ui).textContent, /下次预计使用直连 · Responses · Codex/);
+});
+
 test("resolved old results beat empty current-revision records in candy and animation views", async () => {
   const completed = { ...run, status: "completed", candy: { answer: 21, verdict: "match" } };
   const changed = { ...plan, revision: 2, today: { ...plan.today, slots: plan.today.slots.map((slot, i) => ({ ...slot,

@@ -79,6 +79,188 @@ test("fingerprint Chat JSON and SSE select candidate zero without mixing other c
   }
 });
 
+test("fingerprint Chat text content blocks are joined for JSON and SSE", async t => {
+  const expected = numberReply(300);
+  for (const json of [false, true]) {
+    const upstream = await fingerprintGateway(t, { handler: ({ res, chunk }) => {
+      const content = [{ type: "text", text: expected.slice(0, 180) }, { type: "text", text: expected.slice(180) }];
+      res.writeHead(200, { "content-type": json ? "application/json" : "text/event-stream" });
+      if (json) res.end(JSON.stringify({ choices: [{ index: 0, message: { content }, finish_reason: "stop" }] }));
+      else {
+        chunk({ choices: [{ index: 0, delta: { content } }] });
+        chunk({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] });
+        res.end("data: [DONE]\n\n");
+      }
+    } });
+    const progress = [];
+    const sample = await sampling.sampleFingerprint(new Gateway({ url: upstream.url }),
+      { model: "fixture/chat", api: "chat_completions", maxTokens: 32000, strict: true }, challenge,
+      { onProgress: value => progress.push(value) });
+    assert.equal(sample.state, "complete", `${json ? "JSON" : "SSE"}: ${sample.error}`);
+    assert.equal(sample.raw_text, expected);
+    assert.equal(sample.count, 300);
+    assert.deepEqual(progress[0], { modelEvent: true, content: true, reasoning: false });
+  }
+});
+
+test("fingerprint Messages maps stop_sequence to a normal completed sample", async t => {
+  const expected = numberReply(300);
+  for (const json of [false, true]) {
+    const upstream = await fingerprintGateway(t, { handler: ({ res, chunk }) => {
+      res.writeHead(200, { "content-type": json ? "application/json" : "text/event-stream" });
+      if (json) {
+        res.end(JSON.stringify({ type: "message", content: [{ type: "text", text: expected }], stop_reason: "stop_sequence" }));
+      } else {
+        chunk({ type: "message_start", message: { id: "message-1", model: "fixture/messages" } });
+        chunk({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: expected } });
+        chunk({ type: "message_delta", delta: { stop_reason: "stop_sequence" } });
+        chunk({ type: "message_stop" });
+        res.end("data: [DONE]\n\n");
+      }
+    } });
+    const sample = await sampling.sampleFingerprint(new Gateway({ url: upstream.url }),
+      { model: "fixture/messages", api: "messages", maxTokens: 32000, strict: true }, challenge);
+    assert.equal(sample.state, "complete", `${json ? "JSON" : "SSE"}: ${sample.error}`);
+    assert.equal(sample.finishReason, "stop");
+    assert.equal(sample.raw_text, expected);
+    assert.equal(sample.count, 300);
+  }
+});
+
+test("fingerprint Responses terminal output retains streamed parts omitted by a terminal snapshot", async t => {
+  const first = numberReply(250), second = numberReply(50), expected = `${first}, ${second}`;
+  const upstream = await fingerprintGateway(t, { handler: ({ res, chunk }) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    chunk({ type: "response.output_text.delta", item_id: "first", output_index: 0, content_index: 0, delta: `${first}, ` });
+    chunk({ type: "response.output_text.delta", item_id: "second", output_index: 1, content_index: 0, delta: second });
+    chunk({ type: "response.completed", response: { status: "completed", output: [
+      { id: "second", type: "message", content: [{ type: "output_text", text: second }] },
+    ] } });
+    res.end("data: [DONE]\n\n");
+  } });
+  const sample = await sampling.sampleFingerprint(new Gateway({ url: upstream.url }),
+    { model: "fixture/responses", api: "responses", maxTokens: 32000, strict: true }, challenge);
+  assert.equal(sample.state, "complete", sample.error);
+  assert.equal(sample.raw_text, expected);
+  assert.equal(sample.count, 300);
+});
+
+test("fingerprint Responses content-filter failure keeps terminal usage before rejecting", async t => {
+  const usage = { input_tokens: 20, output_tokens: 4, total_tokens: 24 };
+  const upstream = await fingerprintGateway(t, { handler: ({ res, chunk }) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    chunk({ type: "response.incomplete", response: {
+      status: "incomplete", incomplete_details: { reason: "content_filter" }, usage,
+    } });
+    res.end();
+  } });
+  const sample = await sampling.sampleFingerprint(new Gateway({ url: upstream.url }),
+    { model: "fixture/responses", api: "responses", maxTokens: 32000, strict: true }, challenge);
+  assert.equal(sample.state, "failed");
+  assert.match(sample.error, /拒绝/);
+  assert.deepEqual(sample.usage, usage);
+});
+
+test("fingerprint rejects a JSON Responses content-filter marker even when status says completed", async t => {
+  const usage = { input_tokens: 20, output_tokens: 4, total_tokens: 24 };
+  const upstream = await fingerprintGateway(t, { handler: ({ res }) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ status: "completed", incomplete_details: { reason: "content_filter" }, output: [
+      { type: "message", content: [{ type: "output_text", text: numberReply(300) }] },
+    ], usage }));
+  } });
+  const sample = await sampling.sampleFingerprint(new Gateway({ url: upstream.url }),
+    { model: "fixture/responses", api: "responses", maxTokens: 32000, strict: true }, challenge);
+  assert.equal(sample.state, "failed");
+  assert.match(sample.error, /拒绝/);
+  assert.deepEqual(sample.usage, usage);
+});
+
+for (const [name, body] of [
+  ["terminal refusal", { type: "response.completed", response: { status: "completed", output: [
+    { type: "message", content: [{ type: "refusal", refusal: "Synthetic refusal" }] },
+  ] } }],
+  ["structured error", { type: "error", error: { message: "Synthetic request failure" } }],
+]) test(`fingerprint preserves reported usage on a ${name}`, async t => {
+  const usage = { input_tokens: 20, output_tokens: 4, total_tokens: 24 };
+  const frame = body.response ? { ...body, response: { ...body.response, usage } } : { ...body, usage };
+  const upstream = await fingerprintGateway(t, { handler: ({ res, chunk }) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    chunk(frame);
+    res.end();
+  } });
+  const sample = await sampling.sampleFingerprint(new Gateway({ url: upstream.url }),
+    { model: "fixture/responses", api: "responses", maxTokens: 32000, strict: true }, challenge);
+  assert.equal(sample.state, "failed");
+  assert.deepEqual(sample.usage, usage);
+});
+
+for (const api of ["chat_completions", "messages", "responses", "gemini"]) {
+  for (const encoding of ["json", "sse", "sse-error"]) {
+    test(`fingerprint preserves ${api} usage when a ${encoding} response reports an explicit error`, async t => {
+      const usage = { input_tokens: 20, output_tokens: 4, total_tokens: 24 };
+      const reportedUsage = api === "gemini" ? { usageMetadata: { promptTokenCount: 20, candidatesTokenCount: 4, totalTokenCount: 24 } } : { usage };
+      const error = { type: "error", error: { message: "Synthetic request failure" }, ...reportedUsage };
+      const upstream = await fingerprintGateway(t, { handler: ({ res, chunk }) => {
+        res.writeHead(200, { "content-type": encoding === "json" ? "application/json" : "text/event-stream" });
+        if (encoding === "json") res.end(JSON.stringify(error));
+        else if (encoding === "sse-error") res.end(`event: error\ndata: ${JSON.stringify(error)}\n\n`);
+        else { chunk(error); res.end(); }
+      } });
+      const sample = await sampling.sampleFingerprint(new Gateway({ url: upstream.url }),
+        { model: `fixture/${api}`, api, maxTokens: 32000, strict: true }, challenge);
+      assert.equal(sample.state, "failed");
+      assert.deepEqual(sample.usage, usage);
+    });
+  }
+}
+
+for (const api of ["chat_completions", "messages", "responses", "gemini"]) {
+  for (const json of [false, true]) {
+    test(`fingerprint preserves ${api} usage when ${json ? "JSON" : "SSE"} refuses the request`, async t => {
+      const usage = { input_tokens: 20, output_tokens: 4, total_tokens: 24 };
+      const body = api === "chat_completions" ? { choices: [{ index: 0, [json ? "message" : "delta"]: { refusal: "Synthetic refusal" }, finish_reason: "stop" }], usage }
+        : api === "messages" ? json ? { type: "message", content: [], stop_reason: "refusal", usage } : { type: "message_delta", delta: { stop_reason: "refusal" }, usage }
+        : api === "responses" ? json ? { status: "completed", output: [{ type: "message", content: [{ type: "refusal", refusal: "Synthetic refusal" }] }], usage }
+          : { type: "response.completed", response: { status: "completed", output: [{ type: "message", content: [{ type: "refusal", refusal: "Synthetic refusal" }] }], usage } }
+        : { promptFeedback: { blockReason: "SAFETY" }, usageMetadata: { promptTokenCount: 20, candidatesTokenCount: 4, totalTokenCount: 24 } };
+      const upstream = await fingerprintGateway(t, { handler: ({ res, chunk }) => {
+        res.writeHead(200, { "content-type": json ? "application/json" : "text/event-stream" });
+        if (json) res.end(JSON.stringify(body));
+        else { chunk(body); res.end(); }
+      } });
+      const sample = await sampling.sampleFingerprint(new Gateway({ url: upstream.url }),
+        { model: `fixture/${api}`, api, maxTokens: 32000, strict: true }, challenge);
+      assert.equal(sample.state, "failed");
+      assert.match(sample.error, /拒绝|refusal/);
+      assert.deepEqual(sample.usage, usage);
+    });
+  }
+}
+
+for (const [name, terminal] of [
+  ["response.cancelled", { type: "response.cancelled", response: { status: "cancelled" } }],
+  ["response.incomplete with completed status", { type: "response.incomplete", response: { status: "completed" } }],
+  ["response.completed with nested error", { type: "response.completed", response: { status: "completed", error: { message: "Fixture failure" } } }],
+  ["response.completed with output limit", { type: "response.completed", response: { status: "incomplete", incomplete_details: { reason: "max_output_tokens" } } }],
+  ["response.completed with incomplete status", { type: "response.completed", response: {
+    status: "incomplete", incomplete_details: { reason: "content_filter" },
+  } }],
+]) test(`non-strict fingerprint never scores an abnormal Responses terminal (${name})`, async t => {
+  const { runner } = await runnerFixture(t, { handler: ({ res, chunk }) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    chunk({ type: "response.output_text.delta", delta: `${numberReply(320)}, ` });
+    chunk(terminal);
+    res.end("data: [DONE]\n\n");
+  } });
+  const [created] = await runner.submit(fingerprintRequest(["responses"], { strict: false }));
+  await waitFor(() => !["queued", "running"].includes(runner.get(created.id).status));
+  const run = runner.get(created.id);
+  assert.equal(run.status, "error");
+  assert.equal(run.analysis, null);
+  assert.ok(run.samples.every(sample => sample.state === "failed"));
+});
+
 test("cached account labels are projected without credentials or balances", async t => {
   const upstream = await fingerprintGateway(t); const gateway = new Gateway({ url: upstream.url });
   assert.equal(typeof gateway.accounts, "function", "Cached account projection is missing");
@@ -233,6 +415,27 @@ async function runnerFixture(t, options = {}) {
   return { dir, runner, store, bank, upstream };
 }
 const fingerprintRequest = (ids = ["chat"], options = {}) => ({ kind: "fingerprint", models: ids.map(id => ({ id: "fixture/" + id, effort: "low" })), maxTokens: 32000, concurrency: 2, ...options });
+
+test("truncated Chat JSON content blocks remain readable after saving and reopening", async t => {
+  const expected = numberReply(160);
+  const { runner, store } = await runnerFixture(t, { handler: ({ res }) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ choices: [{ index: 0, message: { content: [
+      { type: "text", text: expected.slice(0, 180) }, { type: "text", text: expected.slice(180) },
+    ] }, finish_reason: "length" }], usage: { prompt_tokens: 20, completion_tokens: 180, total_tokens: 200 } }));
+  } });
+  const [created] = await runner.submit(fingerprintRequest(["chat"], { strict: true }));
+  await waitFor(() => !runner.busy(created.id) && !["queued", "running"].includes(runner.get(created.id).status));
+  const saved = await store.get(created.id);
+  assert.equal(saved.status, "error");
+  assert.equal(saved.analysis, null);
+  assert.ok(saved.samples.every(sample => sample.state === "failed" && sample.raw_text === expected && sample.text === expected));
+  assert.equal(saved.usage.total_tokens, 600);
+  await runner.close();
+  const restored = new RunStore(store.dir), recovery = await restored.init();
+  assert.deepEqual(recovery, { interrupted: 0, unreadable: 0 });
+  assert.equal((await restored.get(created.id)).samples[0].raw_text, expected);
+});
 
 test('fingerprint account evidence aggregates all samples and never labels partial evidence as verified', async t => {
   for (const expected of ['verified', 'unavailable', 'mismatch']) {

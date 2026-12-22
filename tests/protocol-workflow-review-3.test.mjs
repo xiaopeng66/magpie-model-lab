@@ -6,7 +6,7 @@ import { RunStore } from '../lib/store.mjs';
 import { sampleFingerprint } from '../lib/fingerprint-sample.mjs';
 import { requestDiagnosticReport } from '../lib/diagnostics.mjs';
 import { isModelEvent } from '../lib/progress.mjs';
-import { fingerprintGateway } from './fingerprint-helpers.mjs';
+import { fingerprintGateway, numberReply } from './fingerprint-helpers.mjs';
 import { temporary, waitFor, FIXTURE_HTML } from './helpers.mjs';
 
 const incomplete = reason => ({ type: 'response.incomplete', response: {
@@ -80,4 +80,45 @@ test('incomplete-event recognition excludes malformed responses and explicit err
   }
   assert.equal(isModelEvent({ ...incomplete('max_output_tokens'), error: { message: 'failed' } }, 'responses'), false);
   assert.equal(isModelEvent({ type: 'unknown', response: incomplete('max_output_tokens').response }, 'responses'), false);
+});
+
+for (const [label, eventName, type, response] of [
+  ['contradictory completion', '', 'response.incomplete', { status: 'completed' }],
+  ['nested error', '', 'response.completed', { status: 'completed', error: { message: 'Fixture failure' } }],
+  ['conflicting event name', 'response.cancelled', 'response.completed', { status: 'completed' }],
+  ['filtered output', '', 'response.completed', { status: 'completed', incomplete_details: { reason: 'content_filter' } }],
+]) test(`Responses ${label} prevents scoring while retaining usage in both consumers`, async context => {
+  const usage = { input_tokens: 10, output_tokens: 32, total_tokens: 42 };
+  const upstream = await fingerprintGateway(context, { handler: ({ res, chunk }) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    chunk({ type: 'response.output_text.delta', delta: numberReply(320) + ', ' });
+    if (eventName) res.write(`event: ${eventName}\n`);
+    chunk({ type, response: { ...response, usage } });
+    res.end('data: [DONE]\n\n');
+  } });
+  const gateway = new Gateway({ url: upstream.url });
+  const sample = await sampleFingerprint(gateway, { model: 'fixture/responses', api: 'responses', maxTokens: 4096, strict: false },
+    { prompt: 'numbers', expected_count: 300 });
+  assert.equal(sample.state, 'failed');
+  assert.equal(sample.count, 300);
+  assert.deepEqual(sample.usage, usage);
+  const request = buildGenerationRequest(upstream.url + '/v1', { id: 'fixture/responses', efforts: [] },
+    { prompt: 'numbers', maxTokens: 4096, api: 'responses' });
+  let reported;
+  await assert.rejects(gateway.generate(request, { onChunk: chunk => { if (chunk.usage) reported = chunk.usage; } }), /Responses/);
+  assert.deepEqual(reported, usage);
+});
+
+test('a consistent Responses output limit keeps a sufficient non-strict prefix', async context => {
+  const upstream = await fingerprintGateway(context, { handler: ({ res, chunk }) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    chunk({ type: 'response.output_text.delta', delta: numberReply(320) + ', ' });
+    chunk(incomplete('max_output_tokens'));
+    res.end();
+  } });
+  const sample = await sampleFingerprint(new Gateway({ url: upstream.url }),
+    { model: 'fixture/responses', api: 'responses', maxTokens: 4096, strict: false }, { prompt: 'numbers', expected_count: 300 });
+  assert.equal(sample.state, 'truncated');
+  assert.equal(sample.count, 300);
+  assert.equal(sample.usage.total_tokens, 42);
 });

@@ -62,7 +62,7 @@ for (const stage of ['reserve', 'start']) {
   });
 }
 
-for (const parameters of [{ clientMode: 'codex' }, { api: 'responses' }, { maxTokens: 32 }, { prompt: 'changed' }, { effort: 'high' }, { timeoutMs: 0 }]) {
+for (const parameters of [{ api: 'responses' }, { maxTokens: 32 }, { prompt: 'changed' }, { effort: 'high' }, { timeoutMs: 0 }]) {
   test(`editing ${Object.keys(parameters)[0]} cancels an unsent automatic request without repeating the claimed slot`, async t => {
     const releases = [];
     const { favorites, runner, upstream, one, two } = await setup(t, ({ complete }) => releases.push(complete));
@@ -213,6 +213,11 @@ test('favorite grouping uses the refreshed execution route, including a change i
 
 test('an edited client policy keeps the claimed minute after restart and rejects unavailable clients at the next slot', async context => {
   const { favorites, runner, dir, one, two, upstream } = await setup(context, ({ complete }) => complete(FIXTURE_HTML));
+  let directAvailable = false;
+  runner.gateway.directTransport = {
+    capabilities: () => directAvailable ? { verified: true, gateway: false, apis: ['chat_completions', 'responses'], clients: ['codex'], binding: 'a'.repeat(64) } : null,
+    send: () => { throw new Error('This scheduled regression must not send through the direct fixture'); },
+  };
   const start = new Date(Math.floor(Date.now() / 60000) * 60000), next = new Date(start.getTime() + 60000);
   const schedule = { ...config, timeZone: 'UTC', kinds: ['pelican'], enabled: true, times: [start, next].map(date => date.toISOString().slice(11, 16)) };
   const plan = await favorites.savePlan({ ...schedule, favoriteIds: [one.id] });
@@ -222,8 +227,10 @@ test('an edited client policy keeps the claimed minute after restart and rejects
   await scheduler.tick(start);
   await waitFor(() => runner.list()[0]?.status === 'completed');
   const original = runner.list()[0];
+  directAvailable = true;
   await favorites.savePlan({ ...plan, parameters: { clientMode: 'match' } });
   await favorites.savePlan({ ...schedule, times: [schedule.times[1]], favoriteIds: [two.id], parameters: { clientMode: 'codex' } });
+  directAvailable = false;
   await scheduler.close(); await favorites.close(); await runner.close();
   const store = new RunStore(dir); await store.init();
   const restarted = new Runner({ store, gateway: runner.gateway });

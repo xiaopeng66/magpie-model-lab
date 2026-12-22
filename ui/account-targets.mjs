@@ -60,7 +60,7 @@ export function createAccountTargets({ document, api, openDrawer, closeDrawer, f
         } else picked.delete(key);
         updateSelection();
       });
-      const identity = node('span'), title = node('span', name), detail = node('span', account.mode === 'auto' ? '按供应商当前策略分配' : keyDescription || account.id);
+      const identity = node('span'), title = node('span', name), detail = node('span', account.mode === 'auto' ? '直连优先匹配模型范围，网关由 Magpie 分配' : keyDescription || account.id);
       identity.className = 'phase-account-identity'; title.className = 'phase-account-name'; title.title = name; detail.className = 'phase-account-meta' + (keyDescription ? ' phase-account-key-meta' : ''); detail.title = keyDescription || account.id || '';
       identity.append(title, detail);
       if (disabled && descriptor.unavailableReason) {
@@ -86,7 +86,8 @@ export function createAccountTargets({ document, api, openDrawer, closeDrawer, f
           if (unavailable) picked.delete(account.id);
           const target = { mode: 'pinned', id: account.id, ...(account.name ? { name: account.name } : {}) };
           if (!unavailable && picked.has(account.id)) picked.set(account.id, target);
-          row(target, account.name || account.id, unavailable, unavailable ? '不可用' : '', { ...account, disambiguate: repeated.has(labelKey(account)) });
+          const state = unavailable ? '不可用' : account.routes?.outsideModelList ? '仅直连' : '';
+          row(target, account.name || account.id, unavailable, state, { ...account, disambiguate: repeated.has(labelKey(account)) });
         }
         for (const id of [...picked.keys()]) if (id && !candidates.some(account => account.id === id)) picked.delete(id);
         const status = result.capabilities?.pinned === false ? result.capabilities.reason || '宿主未确认固定账号路由能力' : candidates.length ? '实际使用的账号以测试结果为准。' : '此供应商暂无可显示的账号，可保留自动分配。';

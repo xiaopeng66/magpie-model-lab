@@ -12,6 +12,7 @@ import { Runner } from '../lib/runner.mjs';
 import { RunStore } from '../lib/store.mjs';
 import { Favorites } from '../lib/favorites.mjs';
 import { Scheduler } from '../lib/scheduler.mjs';
+import { normalizeTarget } from '../lib/targets.mjs';
 
 const key = 'synthetic-local-direct-credential';
 const accountId = 'key:' + createHash('sha256').update(key).digest('hex');
@@ -680,12 +681,12 @@ test('upstream errors redact the credential and retain rate-limit accounting wit
   assert.equal((await env.request('usage')).knownRequests, 1);
 });
 
-test('direct keys obey explicit model restrictions and disabled state while endpoint availability permits manually selected simulation', async context => {
+test('a model omitted from a Key list still has a direct route, but a disabled provider does not', async context => {
   const env = await fixture(context);
   env.provider.accountModels = { [accountId.slice(4, 14)]: ['chat'] }; await env.save();
   await env.request('models');
   assert.ok(env.transport.capabilities('fixture/chat', { mode: 'auto' }));
-  assert.equal(env.transport.capabilities('fixture/responses', { mode: 'pinned', id: accountId }), null);
+  assert.deepEqual(env.transport.capabilities('fixture/responses', { mode: 'pinned', id: accountId }).apis, providerApis);
   env.provider.off = true; await env.save(); await env.request('models');
   assert.equal(env.transport.capabilities('fixture/chat', { mode: 'auto' }), null);
   env.provider.off = false; await env.save();
@@ -693,6 +694,79 @@ test('direct keys obey explicit model restrictions and disabled state while endp
   assert.deepEqual(env.transport.capabilities('fixture/chat', { mode: 'auto' }).apis, providerApis);
   const { chooseClient } = await import('../lib/request-plan.mjs');
   assert.equal(chooseClient({ nativeEndpoints: ['other-responses-api'] }, { apis: ['responses'], clients: ['codex'] }, { api: 'responses' }, 'match').clientSelection.effective, 'codex');
+});
+
+for (const seen of [false, true]) test(`${seen ? 'unchecked' : 'new'} models use direct Responses for automatic and fixed Keys, including fingerprint samples`, async context => {
+  const hint = accountId.slice(4, 14), modelId = 'fixture/responses';
+  const env = await fixture(context, { initialProvider: {
+    chat: undefined, anthropic: undefined, accountModels: { [hint]: ['chat'] },
+    ...(seen ? { accountModelsSeen: { [hint]: ['chat', 'responses'] } } : {}),
+  } });
+  const routes = env.models.find(model => model.id === modelId).routes;
+  assert.deepEqual(routes.apis, ['responses']);
+  assert.equal(routes.outsideModelList, true);
+  const choices = await env.request('accounts?provider=fixture&model=fixture%2Fresponses');
+  const choice = choices.accounts.find(item => item.id === accountId);
+  assert.notEqual(choice.available, false);
+  assert.deepEqual(choice.routes.clients, ['codex']);
+  assert.equal(choice.routes.gateway, false);
+  const fixed = { mode: 'pinned', id: accountId };
+  for (const [i, kind] of ['pelican', 'candy', 'fingerprint'].entries()) {
+    const input = { kind, prompt: 'HTML', targets: [{ modelId, account: i ? fixed : { mode: 'auto' } }],
+      api: 'auto', clientMode: i ? 'codex' : 'match', compareStandard: false };
+    const result = await env.request('runs/planned', await env.planned(input));
+    assert.equal(result.status, 201, result.error);
+    const run = (await env.settled(i + 1)).find(r => r.id === result.runs[0].id);
+    assert.equal(run.status, 'completed', run.error);
+    assert.equal(run.clientSelection.route, 'direct');
+    assert.equal(run.clientSelection.effective, 'codex');
+  }
+  const blocked = await env.request('runs', { kind: 'candy', api: 'chat_completions', targets: [{ modelId, account: fixed }] });
+  assert.equal(blocked.status, 409, 'a missing direct protocol must not send this fixed Key via the gateway');
+  assert.equal(env.upstream.seen.requests.length, 5);
+  for (const sent of env.upstream.seen.requests) {
+    assert.equal(sent.url, '/v1/responses');
+    assert.equal(sent.payload.model, 'responses');
+    assert.equal(sent.headers.originator, 'Codex Desktop');
+    assert.equal(sent.headers.authorization, 'Bearer ' + key);
+  }
+  assert.equal(env.gateway.seen.requests.length, 0);
+});
+
+test('automatic direct prefers a matching Key, pinning chooses the requested Key, and disabled Keys stay out', async context => {
+  const spare = 'synthetic-listed-key', spareId = 'key:' + createHash('sha256').update(spare).digest('hex');
+  const env = await fixture(context, { modelIDs: { 'fixture/responses': 'vendor/model' }, initialProvider: {
+    keys: [{ key: spare }], accountModels: { [accountId.slice(4, 14)]: ['chat'], [spareId.slice(4, 14)]: ['vendor/model'] },
+  } });
+  const auto = { mode: 'auto' }, pinned = { mode: 'pinned', id: accountId };
+  for (const [index, account] of [auto, pinned, auto].entries()) {
+    if (index === 2) { env.provider.keys[0].off = true; await env.save(); }
+    const input = { kind: 'candy', targets: [{ modelId: 'fixture/responses', account }], api: 'responses', clientMode: 'standard', compareStandard: false };
+    const result = await env.request('runs/planned', await env.planned(input));
+    assert.equal(result.status, 201, result.error);
+    await env.settled(index + 1);
+  }
+  assert.deepEqual(env.upstream.seen.requests.map(r => r.headers.authorization), [spare, key, key].map(k => 'Bearer ' + k));
+  assert.ok(env.upstream.seen.requests.every(r => r.payload.model === 'vendor/model'));
+  assert.equal(env.transport.capabilities('fixture/responses', { mode: 'pinned', id: spareId }), null);
+  assert.equal(env.gateway.seen.requests.length, 0);
+});
+
+test('an unlisted model rejected by the provider does not retry another Key or the gateway', async context => {
+  const spare = 'synthetic-other-unlisted-key';
+  const env = await fixture(context, { initialProvider: { keys: [{ key: spare }], accountModels: {
+    [accountId.slice(4, 14)]: ['chat'], [createHash('sha256').update(spare).digest('hex').slice(0, 10)]: ['chat'],
+  } }, handler: ({ res }) => { res.writeHead(403); res.end('Model unavailable'); } });
+  const input = { kind: 'candy', targets: [{ modelId: 'fixture/responses' }], clientMode: 'match', compareStandard: false };
+  const result = await env.request('runs/planned', await env.planned(input));
+  assert.equal(result.status, 201, result.error);
+  const [run] = await env.settled(1);
+  assert.equal(run.status, 'error');
+  assert.equal(run.upstreamStatus, 403);
+  assert.equal(run.clientSelection.route, 'direct');
+  assert.deepEqual(env.upstream.seen.requests.map(r => r.headers.authorization), ['Bearer ' + key]);
+  assert.equal(env.gateway.seen.requests.length, 0);
+  assert.equal((await env.request('usage')).knownRequests, 1);
 });
 
 test('direct cancellation stops a stream once without retrying through the gateway', async context => {
@@ -752,4 +826,104 @@ for (const legacy of [true, false]) test(`original-condition retesting preserves
   assert.equal(env.upstream.seen.requests.length, 0);
   assert.equal(env.gateway.seen.requests.length, 1);
   assert.match(clientText(runner.get(result.runs[0].id)), /网关.*标准 API/);
+});
+
+for (const kind of ['candy', 'pelican']) test(`${kind} plan edits and quick enable atomically reject unavailable account protocols`, async context => {
+  const modelId = 'fixture/responses', account = { mode: 'pinned', id: accountId };
+  const env = await fixture(context, { initialProvider: { responses: '', anthropic: '', accountModels: { [accountId.slice(4, 14)]: ['chat'] } } });
+  const first = (await env.request('favorites/save', { modelId, account })).favorite;
+  const second = (await env.request('favorites/save', { modelId: 'fixture/chat', account })).favorite;
+  const schedule = { kinds: [kind], enabled: true, days: [0, 1, 2, 3, 4, 5, 6], timeZone: 'UTC',
+    times: [new Date(Date.now() + 3600000).toISOString().slice(11, 16)], parameters: { api: 'chat_completions' } };
+  const plan = (await env.request('schedules/save', { ...schedule, favoriteIds: [first.id] })).plan;
+  assert.ok(plan?.enabled);
+  assert.equal((await env.request('schedules/save', { ...schedule, favoriteIds: [second.id] })).status, 200);
+  const before = await env.request('favorites');
+  const managed = await env.request('favorites/manage', { edits: [
+    { id: first.id, modelId, generationApis: { [kind]: 'messages' } },
+    { id: second.id, modelId: second.modelId, maxTokens: 778 },
+  ] });
+  assert.equal(managed.status, 409, managed.error);
+  assert.match(managed.error, /通道|网关/);
+  assert.deepEqual(await env.request('favorites'), before, 'A failed management edit must preserve every favorite and plan');
+  const saved = await env.request('favorites/save', { id: first.id, modelId, generationApis: { [kind]: 'messages' } });
+  assert.equal(saved.status, 409, saved.error);
+  assert.deepEqual(await env.request('favorites'), before);
+  const edited = await env.request('schedules/save', { id: plan.id, parameters: { api: 'messages' } });
+  assert.equal(edited.status, 409, edited.error);
+  assert.deepEqual(await env.request('favorites'), before);
+  const paused = await env.request('schedules/save', { id: plan.id, enabled: false, parameters: { api: 'messages' } });
+  assert.equal(paused.status, 200, paused.error);
+  assert.equal(paused.plan.enabled, false, 'A paused plan may retain settings while the user fixes them');
+  const enabled = await env.request('schedules/save', { id: plan.id, enabled: true });
+  assert.equal(enabled.status, 409, enabled.error);
+  assert.equal((await env.request('favorites')).plans.find(item => item.id === plan.id).enabled, false);
+  assert.equal((await env.request('schedules/save', { id: plan.id, enabled: true, parameters: { api: 'chat_completions' } })).status, 200);
+  assert.equal((await env.request('runs')).runs.length, 0);
+  assert.equal(env.upstream.seen.requests.length, 0);
+  assert.equal(env.gateway.seen.requests.length, 0);
+});
+
+test('globally enabling automatic tests rechecks current account routes before changing persisted settings', async context => {
+  const modelId = 'fixture/responses', hint = accountId.slice(4, 14), account = { mode: 'pinned', id: accountId };
+  const env = await fixture(context, { initialProvider: { responses: '', anthropic: '', accountModels: { [hint]: ['responses'] } } });
+  const favorite = (await env.request('favorites/save', { modelId, account })).favorite;
+  const saved = await env.request('schedules/save', { favoriteIds: [favorite.id], kinds: ['candy'], enabled: true,
+    times: [new Date(Date.now() + 3600000).toISOString().slice(11, 16)], parameters: { api: 'messages' } });
+  assert.equal(saved.status, 200, saved.error);
+  assert.equal((await env.request('schedules/settings', { enabled: false })).status, 200);
+  env.provider.accountModels[hint] = ['chat']; await env.save();
+  const before = await env.request('favorites');
+  const enabled = await env.request('schedules/settings', { enabled: true, concurrency: 17 });
+  assert.equal(enabled.status, 409, enabled.error);
+  const after = await env.request('favorites');
+  assert.equal(after.enabled, false);
+  assert.equal(after.concurrency, before.concurrency);
+  assert.equal(after.revision, before.revision);
+  assert.equal((await env.request('schedules/save', { id: saved.plan.id, parameters: { api: 'chat_completions' } })).status, 200);
+  assert.equal((await env.request('schedules/settings', { enabled: true })).enabled, true);
+  assert.equal((await env.request('runs')).runs.length, 0);
+  assert.equal(env.upstream.seen.requests.length, 0);
+  assert.equal(env.gateway.seen.requests.length, 0);
+});
+
+test('refreshing accounts refreshes protocol routes without refreshing the model catalog', async context => {
+  const hint = accountId.slice(4, 14), modelId = 'fixture/responses', account = { mode: 'pinned', id: accountId };
+  const env = await fixture(context, { initialProvider: { responses: '', anthropic: '', accountModels: { [hint]: ['responses'] } } });
+  assert.equal(env.transport.capabilities(modelId, account).gateway, true);
+  env.provider.accountModels[hint] = ['chat']; await env.save();
+  const result = await env.request('accounts?provider=fixture&model=fixture%2Fresponses');
+  const refreshed = result.accounts.find(item => item.id === accountId);
+  assert.equal(result.status, 200, result.error);
+  assert.notEqual(refreshed.available, false);
+  assert.equal(refreshed.routes.outsideModelList, true);
+  assert.equal(refreshed.routes.gateway, false);
+  assert.deepEqual(refreshed.routes.apis, ['chat_completions']);
+  assert.equal(env.transport.capabilities(modelId, account).gateway, false);
+  const plan = planRequests({ kind: 'candy', targets: [{ modelId, account }], api: 'messages', clientMode: 'standard', compareStandard: false }, env.models,
+    () => refreshed.routes);
+  assert.match(plan.error, /通道|网关/);
+  assert.equal(env.upstream.seen.requests.length, 0);
+  assert.equal(env.gateway.seen.requests.length, 0);
+});
+
+for (const legacy of [true, false]) test(`${legacy ? 'legacy' : 'explicit'} gateway history rejects retesting before creating a run when the fixed Key no longer lists its model`, async context => {
+  const modelId = 'fixture/responses', account = { mode: 'pinned', id: accountId };
+  const env = await fixture(context, { initialProvider: { responses: '', anthropic: '', accountModels: { [accountId.slice(4, 14)]: ['chat'] } } });
+  await env.service.close();
+  const store = new RunStore(env.service.dataDir); await store.init();
+  const runner = new Runner({ store, gateway: new Gateway({ url: env.gateway.url, configDir: env.configDir, directTransport: env.transport }) });
+  context.after(() => runner.close());
+  const source = await store.save({ id: randomUUID(), batchId: randomUUID(), model: modelId, provider: 'fixture', kind: 'pelican',
+    status: 'completed', createdAt: new Date().toISOString(), prompt: 'HTML', effort: '', maxTokens: 1024, concurrency: 1, api: 'responses',
+    accountTarget: account, targetKey: normalizeTarget({ modelId, account }).targetKey,
+    content: FIXTURE_HTML, ...(legacy ? {} : { clientSelection: { mode: 'standard', effective: 'standard', route: 'gateway' } }) });
+  runner.runs.set(source.id, source);
+  const preview = await runner.previewRetest({ runIds: [source.id] });
+  assert.equal(preview.items[0].available, false);
+  assert.match(preview.items[0].reason, /通道|网关/);
+  await assert.rejects(runner.retest({ runIds: [source.id], operationId: randomUUID() }), error => error.status === 409);
+  assert.equal(runner.list().length, 1, 'A rejected historical route must not add a failed run');
+  assert.equal(env.upstream.seen.requests.length, 0);
+  assert.equal(env.gateway.seen.requests.length, 0);
 });

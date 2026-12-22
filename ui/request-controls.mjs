@@ -54,8 +54,8 @@ export function createRequestControls({ $, node, api, kind, models, accounts, ta
         const { route, reason } = item.clientSelection;
         const row = node('span', 'target-route');
         if (group.length > 1) row.append(node('span', 'target-account', accountLabel(item.account)));
-        const composition = `${API_LABELS[item.apiSelection.api]} · ${ROUTE_LABELS[route]} · ${CLIENT_LABELS[item.clientSelection.effective]}`;
         const routeLabel = item.error === PLAN_REASONS.unavailable ? '通道不可用' : ROUTE_LABELS[route];
+        const composition = `${API_LABELS[item.apiSelection.api]} · ${routeLabel} · ${CLIENT_LABELS[item.clientSelection.effective]}`;
         row.append(badge(item.error === PLAN_REASONS.unavailable ? 'none' : route,
           [composition, item.error, item.routeReason || PLAN_REASONS[reason]].filter(Boolean).join('。'),
           `${routeLabel} · ${apiShortLabel(item.apiSelection.api)}`));
@@ -87,7 +87,7 @@ export function createRequestControls({ $, node, api, kind, models, accounts, ta
     const route = routes.length === 1 ? routes[0] : 'mixed';
     const label = [...new Set(routes.map(value => value === 'none' ? '路由不可用' : ROUTE_LABELS[value]))].join(' / ');
     const source = planned.source === 'selected target' ? '按已选账号计划' : '按自动账号预览';
-    const warnings = planned.items.map(item => item.error || item.routeReason).filter(Boolean);
+    const warnings = planned.items.map(item => item.error === PLAN_REASONS.unavailable ? item.routeReason : item.error || item.routeReason).filter(Boolean);
     const description = `${source}：${summary.join('；')}。${warnings.length ? `说明：${[...new Set(warnings)].join('；')}` : ''}`;
     return { route, title: description, label };
   }
@@ -111,11 +111,11 @@ export function createRequestControls({ $, node, api, kind, models, accounts, ta
     for (const group of plan.groups) {
       const row = node('div', 'estimate-group');
       row.dataset.route = group.route;
-      const route = node('span', 'estimate-route', ROUTE_LABELS[group.route]);
-      route.title = group.route === 'direct' ? '按目标账号的 Key 和 endpoint 直连' : '通过 Magpie 网关发送';
+      const route = node('span', 'estimate-route', group.route === 'none' ? '不可用' : ROUTE_LABELS[group.route]);
+      route.title = group.route === 'none' ? '所选接口没有可用通道' : group.route === 'direct' ? '按目标账号的 Key 和 endpoint 直连' : '通过 Magpie 网关发送';
       const protocol = node('span', 'estimate-api', apiShortLabel(group.api));
       protocol.title = API_LABELS[group.api] || group.api;
-      const client = node('span', 'estimate-client', group.control ? '标准 API 对照' : CLIENT_LABELS[group.client]);
+      const client = node('span', 'estimate-client', group.route === 'none' ? '无法发送' : group.control ? '标准 API 对照' : CLIENT_LABELS[group.client]);
       const count = node('strong', 'estimate-count', `${group.runs} 份`);
       row.append(route, protocol, client, count);
       groups.append(row);
@@ -186,7 +186,7 @@ export function createRequestControls({ $, node, api, kind, models, accounts, ta
       const unavailableMatch = select.value === 'match' && Boolean(lastPlan.error);
       $('client-help').textContent = `${instructions[select.value]}\n${select.value === 'standard'
         ? '标准 API：不添加客户端身份特征。'
-        : '客户端模拟：Full。可模拟目标的请求头和请求体都按对应客户端样例加入身份特征；不启动真实客户端。'}${unavailableMatch ? '\n当前目标没有可用的客户端模拟；匹配选项已禁用，本次提交会被阻止。请改选标准 API，或调整接口与目标。' : ''}`;
+        : '客户端模拟：Full。可模拟目标的请求头和请求体都按对应客户端样例加入身份特征；不启动真实客户端。'}${unavailableMatch ? '\n当前组合无法按接口匹配运行，本次提交会被阻止。请按下方原因调整接口、账号或测试设置。' : ''}`;
       const limitations = new Set(lastPlan.items.map(item => {
         const model = models.get(item.modelId), mode = CLIENT_BY_API[item.apiSelection.api];
         return mode ? chooseClient(model, routesFor(model, item), item.apiSelection, mode).error
@@ -218,7 +218,8 @@ export function createRequestControls({ $, node, api, kind, models, accounts, ta
     const canMatch = Boolean(matchOption && !matchOption.disabled);
     const clientModes = Object.values(CLIENT_BY_API);
     const canSwitchToMatch = Boolean(lastPlan?.error && canMatch && clientModes.includes(select.value));
-    const canSwitchToStandard = Boolean(lastPlan?.error && ['match', ...clientModes].includes(select.value));
+    const standardPlan = lastPlan?.error && lastInput ? planRequests({ ...lastInput, clientMode: 'standard', compareStandard: false }, models, routesFor) : null;
+    const canSwitchToStandard = Boolean(standardPlan?.items.length && !standardPlan.error && ['match', ...clientModes].includes(select.value));
     $('use-match').hidden = !(canSwitchToMatch || canSwitchToStandard);
     $('use-match').textContent = canSwitchToMatch ? '改为按接口匹配' : '改为标准 API';
     $('use-match').dataset.mode = canSwitchToMatch ? 'match' : 'standard';

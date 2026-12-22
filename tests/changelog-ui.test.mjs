@@ -12,7 +12,8 @@ test('the initial page version agrees with the installed package before bootstra
   assert.ok(html.includes(`aria-label="查看 ${metadata.version} 更新日志"`));
 });
 
-async function setup(t, version = '1.1.4') {
+const current = '1.1.5';
+async function setup(t, version = current) {
   const ui = await uiHarness({ bootstrap: { version, models: [], runs: [], defaultPrompt: 'test' } });
   await waitFor(() => !ui.elements.get('generate').disabled);
   t.after(() => ui.closeStream());
@@ -25,12 +26,12 @@ test('the version entry opens all versions with only the installed version expan
   const { ui, entry, body } = await setup(t);
   assert.equal(entry.hidden, false);
   assert.equal(entry.getAttribute('aria-haspopup'), 'dialog');
-  assert.equal(ui.elements.get('header-version').textContent, 'v1.1.4');
+  assert.equal(ui.elements.get('header-version').textContent, `v${current}`);
   await entry.fire('click');
   assert.equal(ui.elements.get('drawer-title').textContent, '更新日志');
   const versions = ui.descendants(body, 'details');
-  assert.deepEqual(versions.map(item => item.dataset.version), ['1.1.4', '1.1.3', '1.1.2', '1.1.1', '1.1.0', '1.0.9', '1.0.8', '1.0.7', '1.0.6', '1.0.5', '1.0.4', '1.0.3', '1.0.2', '1.0.1', '1.0.0']);
-  assert.deepEqual(versions.filter(item => item.open).map(item => item.dataset.version), ['1.1.4']);
+  assert.deepEqual(versions.map(item => item.dataset.version), [current, '1.1.4', '1.1.3', '1.1.2', '1.1.1', '1.1.0', '1.0.9', '1.0.8', '1.0.7', '1.0.6', '1.0.5', '1.0.4', '1.0.3', '1.0.2', '1.0.1', '1.0.0']);
+  assert.deepEqual(versions.filter(item => item.open).map(item => item.dataset.version), [current]);
   assert.ok(!ui.descendants(versions[0]).some(item => item.textContent === '本地未发布'));
   for (const version of versions) assert.equal(ui.descendants(version, 'a').filter(item => item.textContent === 'GitHub 发行说明' && item.href === `https://github.com/xiaopeng66/magpie-model-lab/releases/tag/v${version.dataset.version}`).length, 1);
 });
@@ -47,7 +48,8 @@ test('the plugin shows update content while GitHub-only installation and validat
   await entry.fire('click');
   for (const release of ui.descendants(body, 'details')) {
     const headings = ui.descendants(release, 'h3').map(item => item.textContent);
-    if (release.dataset.version === '1.1.3') assert.deepEqual(headings, ['修复']);
+    if (release.dataset.version === current) assert.deepEqual(headings, ['优化', '修复']);
+    else if (release.dataset.version === '1.1.3') assert.deepEqual(headings, ['修复']);
     else if (release.dataset.version === '1.1.2') assert.deepEqual(headings, ['优化', '修复']);
     else if (['1.1.4', '1.1.1', '1.1.0'].includes(release.dataset.version)) assert.deepEqual(headings, ['更新', '优化', '修复']);
     else assert.ok(headings.includes('更新内容'), release.dataset.version + ' must keep its update content');
@@ -67,7 +69,7 @@ test('closing the log restores entry focus and reopening resets release disclosu
   assert.equal(ui.elements.get('favorite-drawer').hidden, true);
   assert.equal(ui.document.activeElement, entry);
   await entry.fire('click');
-  assert.deepEqual(ui.descendants(body, 'details').filter(item => item.open).map(item => item.dataset.version), ['1.1.4']);
+  assert.deepEqual(ui.descendants(body, 'details').filter(item => item.open).map(item => item.dataset.version), [current]);
   const close = ui.descendants(ui.elements.get('drawer-footer'), 'button').find(item => item.textContent === '关闭');
   assert.ok(close); await close.fire('click');
   assert.equal(ui.document.activeElement, entry);

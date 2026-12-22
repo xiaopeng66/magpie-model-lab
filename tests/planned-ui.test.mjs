@@ -139,6 +139,39 @@ test('losing the final simulatable target keeps submission blocked and offers an
   assert.match(get('client-groups').textContent, /网关R标准 API/);
 });
 
+test('a Gemini service tier error does not suggest changing the client environment as a remedy', async () => {
+  const gemini = [{ ...models[0], nativeEndpoints: ['gemini'], routes: { gateway: true, apis: ['gemini'], clients: ['antigravity'] } }];
+  const { get, edit, start, calls } = await setup(() => { throw Error('unexpected request'); }, { models: gemini });
+  await get('fingerprint-tab').fire('click');
+  await edit('client-environment', 'match');
+  await edit('fp-tier', 'ultrafast');
+  assert.match(get('client-error').textContent, /Gemini 不支持 ultrafast/);
+  assert.equal(get('use-match').hidden, true);
+  assert.doesNotMatch(get('client-help').textContent, /请改选标准 API/);
+  await start(); assert.equal(calls.length, 0);
+  await edit('fp-tier', 'default');
+  assert.equal(get('client-problem').hidden, true);
+  assert.equal(get('use-match').hidden, true);
+});
+
+test('an unavailable pinned protocol does not suggest standard API when the same protocol would still fail', async () => {
+  const direct = { ...models[0], routes: { gateway: false, apis: ['responses'], clients: ['codex'] } };
+  const account = { id: 'direct-only', name: 'Direct only', enabled: true, available: true, routes: direct.routes };
+  const { ui, get, edit, start, calls } = await setup(() => { throw Error('unexpected request'); }, { models: [direct], accountList: [account] });
+  await ui.descendants(get('selected-models'), 'button').find(element => element.className === 'account-target-button').fire('click');
+  const checkbox = ui.descendants(get('drawer-content'), 'input').find(element => element.dataset.accountId === account.id);
+  checkbox.checked = true; await checkbox.fire('change');
+  await ui.descendants(get('drawer-footer'), 'button').find(element => element.textContent === '确认账号选择').fire('click');
+  await edit('client-environment', 'codex');
+  await edit('generation-api', 'chat_completions');
+  assert.match(get('client-error').textContent, /所选接口没有可用通道/);
+  assert.equal(get('use-match').hidden, true);
+  await start(); assert.equal(calls.length, 0);
+  await edit('generation-api', 'responses');
+  assert.equal(get('client-problem').hidden, true);
+  assert.match(get('client-groups').textContent, /直连RCodex/);
+});
+
 test('catalog and selected-target badges show the planned route, interface, and effective client', async () => {
   const direct = { ...models[0], routes: { gateway: true, apis: ['responses'], clients: ['codex'] } };
   const { get, edit, ui } = await setup(() => { throw Error('unexpected request'); }, { models: [direct, models[1]] });
@@ -152,6 +185,35 @@ test('catalog and selected-target badges show the planned route, interface, and 
   assert.equal(catalogBadge.textContent, '网关');
   assert.equal(selectedBadge().textContent, '网关 · C');
   assert.match(selectedBadge().title, /Chat Completions.*网关.*标准 API/);
+});
+
+test('a Key outside the Magpie model list can run Codex, with no false gateway estimate for an unsupported pinned API', async () => {
+  const routes = { ...models[0].routes, outsideModelList: true };
+  const account = { id: 'selected', kind: 'key', name: 'Selected', enabled: true, available: null, routes: { ...routes, gateway: false } };
+  const { ui, get, edit, start, calls } = await setup(() => { throw Error('unexpected request'); }, {
+    models: [{ ...models[0], routes }], accountList: [account],
+  });
+  const badge = () => ui.descendants(get('model-list')).find(el => el.className === 'route-badge');
+  assert.equal(badge().textContent, '直连');
+  assert.match(badge().title, /未勾选/);
+  await edit('client-environment', 'codex');
+  assert.match(get('client-groups').textContent, /直连RCodex/);
+  await ui.descendants(get('selected-models'), 'button').find(el => el.className === 'account-target-button').fire('click');
+  const box = ui.descendants(get('drawer-content'), 'input').find(el => el.dataset.accountId === account.id);
+  assert.equal(box.disabled, false);
+  assert.match(get('drawer-content').textContent, /仅直连/);
+  box.checked = true; await box.fire('change');
+  await ui.descendants(get('drawer-footer'), 'button').find(el => el.textContent === '确认账号选择').fire('click');
+  assert.match(get('client-groups').textContent, /直连RCodex/);
+  assert.match(get('client-reasons').textContent, /未勾选.*供应商/);
+  await edit('client-environment', 'standard');
+  await edit('generation-api', 'chat_completions');
+  assert.match(get('client-groups').textContent, /不可用C无法发送/);
+  assert.doesNotMatch(get('generation-api-help').textContent, /走 Magpie 网关/);
+  assert.match(get('client-reasons').textContent, /不能固定.*Responses/);
+  await start(); assert.equal(calls.length, 0);
+  await edit('generation-api', 'auto');
+  assert.match(get('client-groups').textContent, /直连R标准 API/);
 });
 
 test('send estimate uses compact protocol codes with aligned route and client fields', async () => {

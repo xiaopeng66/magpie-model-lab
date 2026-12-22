@@ -1,6 +1,24 @@
 export const releaseNotes = [
   {
-    version: '1.1.4', date: '2026-12-22',
+    version: '1.1.5', date: '2026-12-22',
+    url: 'https://github.com/xiaopeng66/magpie-model-lab/releases/tag/v1.1.5',
+    summary: '模型实验室支持用已启用的 Key 直连测试未勾选的模型，并修复指纹采样、自动计划、历史复测和停止测试中的问题。',
+    emphasizeLabels: true,
+    sections: [{ heading: '优化', items: [
+      '自动分配：优先使用模型范围匹配的 Key，没有匹配项时使用首个已启用且有对应接口的 Key 直连。',
+      '固定账号：未勾选当前模型的 Key 标为「仅直连」，缺少所选接口时会阻止发送并提示调整，不会自动换 Key。',
+    ] }, { heading: '修复', items: [
+      '指纹采样：正确读取 Chat 分块文本、保存截断结果，并将 Messages 的停止序列识别为正常结束。',
+      '用量统计：指纹采样失败、拒答或取消时保留上游已经报告的 Token 用量。',
+      'Responses：保留最后一帧省略的流式内容，遇到上游取消、内容过滤、明确错误或结束状态冲突时不再评分。',
+      '账号与复测：刷新账号时同步更新直连和网关信息，无法按原网关复测的历史记录会在预览时提示原因。',
+      '自动计划：保存、批量修改或启用计划时核对账号、接口和客户端，只有切换后可执行时才建议改用标准 API。',
+      '糖果卡片：计入创建记录前就已失败的时段，命中率仍只计算能判定对错的回答。',
+      '停止测试：同时停止单条测试和整个批次时只保存一次取消结果，两个操作都等到保存完成后再返回。',
+    ] }],
+  },
+  {
+    version: '1.1.4', date: '2026-12-22', publishedAt: '2026-12-22T10:59:58Z',
     url: 'https://github.com/xiaopeng66/magpie-model-lab/releases/tag/v1.1.4',
     summary: '模型实验室新增按模型和账号直连的客户端模拟，改进发送预估、停止测试、自动调度和用量记录，并修复网页及 Docker 访问问题。',
     emphasizeLabels: true, thanks: ['unisong', 'Je-233', 'shangyuan006'],
