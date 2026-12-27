@@ -1,15 +1,22 @@
-import { scheduledTime, historyTime } from '../lib/history-groups.mjs';
-import { readRunTarget, targetLabel } from '../lib/targets.mjs';
+import { scheduledTime, historyTime, historyTarget } from '../lib/history-groups.mjs';
 import { readGrade } from '../lib/suites.mjs';
 
-export function renderDailyHistory(group, container, { node, text, button, modelLabel, active, timeZone, mount }) {
-  const identity = run => { try { const target = readRunTarget(run); return target.account.mode === 'pinned' ? target.targetKey : run.model; } catch { return run.model; } };
-  const targetIds = [...new Set(group.runs.map(identity))];
-  const title = run => modelLabel({ id: run.model, name: run.modelName, provider: run.provider, providerName: run.providerName }, false) + (targetLabel(run) ? ' · ' + targetLabel(run) : '');
+function byTarget(runs) {
+  const groups = new Map();
+  for (const run of runs) {
+    const target = historyTarget(run);
+    if (!groups.has(target)) groups.set(target, []);
+    groups.get(target).push(run);
+  }
+  return groups;
+}
+
+export function renderDailyHistory(group, container, { node, text, button, title, active, timeZone, mount }) {
+  const initial = byTarget(group.runs);
   const when = at => historyTime(at, timeZone);
-  const heading = run => {
-    const root = node('div', 'card-model'), name = node('h3', '', title(run)), provider = node('p', 'card-provider', run.providerName || run.provider);
-    name.title = `${title(run)}\n${run.model}`; provider.title = provider.textContent;
+  const heading = (run, label) => {
+    const root = node('div', 'card-model'), name = node('h3', '', label), provider = node('p', 'card-provider', run.providerName || run.provider);
+    name.title = `${label}\n${run.model}`; provider.title = provider.textContent;
     root.append(name, provider); return root;
   };
   if (group.kind === 'pelican') {
@@ -30,18 +37,18 @@ export function renderDailyHistory(group, container, { node, text, button, model
     const sizes = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(updateNavigation);
     navigationButtons.append(newer, older);
     navigation.append(node('span', 'help', '每个模型一行 · 最新在左，最早在右'), navigationButtons);
-    for (const model of targetIds) {
-      const run = group.runs.find(record => identity(record) === model), row = node('section', 'animation-row history-animation-row'), lane = node('div', 'animation-lane history-animation-lane'), names = heading(run);
-      names.classList.add('animation-model'); row.setAttribute('aria-label', `${title(run)} 的每日动画长廊`);
-      lane.setAttribute('tabindex', '0'); lane.setAttribute('role', 'region'); lane.setAttribute('aria-label', `${title(run)} 的动画时段`);
+    for (const [model, [run]] of initial) {
+      const label = title(run), row = node('section', 'animation-row history-animation-row'), lane = node('div', 'animation-lane history-animation-lane'), names = heading(run, label);
+      names.classList.add('animation-model'); row.setAttribute('aria-label', `${label} 的每日动画长廊`);
+      lane.setAttribute('tabindex', '0'); lane.setAttribute('role', 'region'); lane.setAttribute('aria-label', `${label} 的动画时段`);
       lane.addEventListener('scroll', updateNavigation, { passive: true }); sizes?.observe(lane);
       row.append(names, lane); gallery.append(row);
       rows.set(model, { lane, slots: new Map() });
     }
-    function update(current) {
+    function update(current, groups = byTarget(current.runs)) {
       const targets = new Map();
       for (const [model, { lane, slots }] of rows) {
-        const records = current.runs.filter(run => identity(run) === model), ids = new Set(records.map(run => run.id));
+        const records = groups.get(model) || [], ids = new Set(records.map(run => run.id));
         for (const [id, { cell }] of slots) if (!ids.has(id)) { cell.remove(); slots.delete(id); }
         for (const [index, run] of records.entries()) {
           let slot = slots.get(run.id);
@@ -63,7 +70,7 @@ export function renderDailyHistory(group, container, { node, text, button, model
         updateNavigation(); return;
       }
     }
-    container.append(navigation, gallery); update(group); return { update, revealRun, dispose: () => sizes?.disconnect() };
+    container.append(navigation, gallery); update(group, initial); return { update, revealRun, dispose: () => sizes?.disconnect() };
   }
 
   const summaries = node('div', 'favorite-candy-grid history-daily-candy-grid'), summaryRecords = [];
@@ -81,34 +88,44 @@ export function renderDailyHistory(group, container, { node, text, button, model
     selection.hidden = !records.length; text(note, records.length ? `${title(records[0])} · ${when(selected.at)} · ${records.length} 份结果` : '');
     mount(records.map(run => run.id), new Map(records.map(run => [run.id, results])));
   }
-  for (const model of targetIds) {
-    const run = group.runs.find(record => identity(record) === model), card = node('article', 'favorite-candy-card history-candy-summary'), metric = node('div', 'candy-metric');
+  for (const [model, [run]] of initial) {
+    const name = title(run), card = node('article', 'favorite-candy-card history-candy-summary'), metric = node('div', 'candy-metric');
     const ratio = node('strong', 'candy-ratio'), summary = node('span', 'help'), exceptions = node('p', 'exception-summary'), bars = node('div', 'candy-bars');
-    metric.append(node('span', 'metric-caption', '答案命中率'), ratio, summary); card.append(heading(run), metric, exceptions, bars);
-    bars.setAttribute('role', 'group'); bars.setAttribute('aria-label', `${title(run)} 的 ${group.date} 糖果结果`);
-    summaries.append(card); summaryRecords.push({ model, name: title(run), bars, controls: new Map(), ratio, summary, exceptions });
+    metric.append(node('span', 'metric-caption', '答案命中率'), ratio, summary); card.append(heading(run, name), metric, exceptions, bars);
+    bars.setAttribute('role', 'group'); bars.setAttribute('aria-label', `${name} 的 ${group.date} 糖果结果`);
+    summaries.append(card); summaryRecords.push({ model, name, bars, controls: new Map(), ratio, summary, exceptions });
   }
   const legend = node('p', 'status-legend history-slot-legend');
-  for (const [label, type] of [['答案匹配', 'match'], ['答案不匹配', 'mismatch'], ['失败 / 中断', 'failure'], ['无结果', 'pending']]) { const item = node('span'); item.append(node('i', `legend-${type}`), node('span', '', label)); legend.append(item); }
+  for (const [label, type] of [['答案匹配', 'match'], ['答案不匹配', 'mismatch'], ['失败 / 中断 / 取消', 'failure'], ['无结果', 'pending']]) { const item = node('span'); item.append(node('i', `legend-${type}`), node('span', '', label)); legend.append(item); }
   legend.append(node('span', '', '点击时段查看该模型，再次点击收起'));
   container.append(summaries, legend, selection);
-  function update(current) {
-    byModel = new Map([...new Set(current.runs.map(identity))].map(model => [model, new Map()]));
-    for (const run of current.runs) {
-      const times = byModel.get(identity(run)), at = scheduledTime(run);
-      if (!times.has(at)) times.set(at, []);
-      times.get(at).push(run);
-    }
-    const clockTimes = new Map(current.times.map(at => [when(at), at]));
+  function update(current, groups = byTarget(current.runs)) {
+    byModel = new Map();
+    const labels = current.times.map(at => [at, when(at)]);
+    const clockTimes = new Map(labels.map(([at, label]) => [label, at]));
     // Older runs have no full schedule snapshot. Use B's hourly layout only for unambiguous clock hours.
     const hourly = current.times.length > 12 && clockTimes.size === current.times.length && [...clockTimes.keys()].every(label => label.endsWith(':00'));
     const slots = hourly ? Array.from({ length: 24 }, (_, hour) => {
       const label = `${String(hour).padStart(2, '0')}:00`;
       return [clockTimes.get(label), label];
-    }) : current.times.map(at => [at, when(at)]);
+    }) : labels;
     const keys = new Set(slots.map(([at, label]) => at || label));
     for (const { model, name, bars, controls, ratio, summary, exceptions } of summaryRecords) {
-      const times = byModel.get(model);
+      const times = new Map();
+      byModel.set(model, times);
+      let match = 0, mismatch = 0, cancelled = 0, errors = 0, interrupted = 0;
+      for (const run of groups.get(model) || []) {
+        const at = scheduledTime(run);
+        if (!times.has(at)) times.set(at, []);
+        times.get(at).push(run);
+        if (run.status === 'completed') {
+          const verdict = readGrade(run)?.verdict;
+          if (verdict === 'match') match++;
+          else if (verdict === 'mismatch') mismatch++;
+        } else if (run.status === 'cancelled') cancelled++;
+        else if (run.status === 'error') errors++;
+        else if (run.status === 'interrupted') interrupted++;
+      }
       for (const [key, control] of controls) if (!keys.has(key)) { control.remove(); controls.delete(key); }
       for (const [index, [at, clock]] of slots.entries()) {
         const key = at || clock;
@@ -131,14 +148,12 @@ export function renderDailyHistory(group, container, { node, text, button, model
         control.disabled = !run; control.dataset.verdict = verdict; control.title = `${name} · ${clock} · ${label}`; control.setAttribute('aria-label', control.title);
         if (bars.children[index] !== control) bars.insertBefore(control, bars.children[index] || null);
       }
-      const records = [...times.values()].flat();
-      const match = records.filter(run => run.status === 'completed' && readGrade(run)?.verdict === 'match').length, mismatch = records.filter(run => run.status === 'completed' && readGrade(run)?.verdict === 'mismatch').length;
       text(ratio, match + mismatch ? `${Math.round(match / (match + mismatch) * 100)}%` : '—'); text(summary, `${match} / ${match + mismatch} 个可判定结果`);
-      text(exceptions, `请求失败 ${records.filter(run => run.status === 'error').length} · 中断 ${records.filter(run => run.status === 'interrupted').length}`);
+      text(exceptions, `请求失败 ${errors} · 中断 ${interrupted}${cancelled ? ` · 已取消 ${cancelled}` : ''}`);
     }
     renderSelection();
   }
-  update(group);
+  update(group, initial);
   function revealRun(id) {
     for (const [model, times] of byModel) for (const [at, records] of times) if (records.some(run => run.id === id)) {
       selected = { model, at }; renderSelection(); return;

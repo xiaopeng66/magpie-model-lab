@@ -2,7 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { runInNewContext } from "node:vm";
 import { createServer } from "node:http";
-import { fakeGateway } from "./helpers.mjs";
+import { fakeGateway, listenForFetch } from "./helpers.mjs";
+import { hostedPreview } from "../lib/preview.mjs";
 
 const protocol = await import("../lib/gateway.mjs").catch(() => ({}));
 const result = await import("../lib/result.mjs").catch(() => ({}));
@@ -31,6 +32,28 @@ test("catalog normalizes malformed optional model labels without breaking model 
     { id: "fixture/two", display_name: ["Two"] }, { id: "fixture/three", magpie_label: "", name: "Three" }] });
   assert.equal(models[0].name, "One"); assert.deepEqual(models[0].efforts, ["low"]);
   assert.equal(models[1].name, "fixture/two"); assert.equal(models[2].name, "Three");
+});
+
+test("catalog rejects model identifiers and provider prefixes that can inflate persistent ledgers", () => {
+  const maxId = "p".repeat(128) + "/" + "m".repeat(383);
+  const tooLongId = "fixture/" + "m".repeat(505);
+  const tooLongProvider = "p".repeat(129) + "/model";
+  const models = protocol.normalizeModels({ data: [{ id: maxId }, { id: tooLongId }, { id: tooLongProvider }, { id: "/missing-provider" }] });
+  assert.deepEqual(models.map(model => model.id), [maxId]);
+  assert.equal(models[0].provider.length, 128);
+  assert.equal(models[0].id.length, 512);
+});
+
+test("catalog bounds display metadata copied into persistent runs and interactive controls", () => {
+  const models = protocol.normalizeModels({ data: [{ id: "fixture/one", magpie_label: "One · " + "P".repeat(2000),
+    display_name: "M".repeat(2000), reasoning_levels: Array.from({ length: 100 }, (_, index) => "effort-" + index),
+    native_endpoints: [...Array.from({ length: 40 }, (_, index) => "/v1/" + index), ...Array.from({ length: 100 }, (_, index) => "/v1/" + "x".repeat(300) + index)] }] });
+  assert.equal(models[0].name.length, 256);
+  assert.equal(models[0].providerName.length, 256);
+  assert.equal(models[0].efforts.length, 64);
+  assert.ok(models[0].efforts.every(value => value.length <= 128));
+  assert.equal(models[0].nativeEndpoints.length, 32);
+  assert.ok(models[0].nativeEndpoints.every(value => value.length <= 256));
 });
 
 test("requests have fresh context and reject unsupported effort or invalid output values", () => {
@@ -112,15 +135,16 @@ test("SSE bounds the combined UTF-8 bytes of a multiline event and cancels an ov
 test("model catalogs stop reading at their byte limit instead of buffering an arbitrary response", async (t) => {
   let released;
   const response = new Promise(resolve => { released = resolve; });
-  const server = createServer((_req, res) => {
+  const server = createServer((req, res) => {
+    if (req.url === "/ready") { res.writeHead(204); res.end(); return; }
     res.writeHead(200, { "content-type": "application/json" });
     res.on("close", () => released(true));
     // This fits the old character limit but exceeds 4 MiB of UTF-8 bytes.
     res.end(JSON.stringify({ data: [{ id: "fixture/one", name: "鹈".repeat(1500000) }] }));
   });
-  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const url = await listenForFetch(server, "/ready");
   t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
-  const gateway = new protocol.Gateway({ url: `http://127.0.0.1:${server.address().port}` });
+  const gateway = new protocol.Gateway({ url });
   await assert.rejects(() => gateway.models(), /目录过大/);
   await response;
 });
@@ -155,6 +179,49 @@ test("preview diagnostics are injected without changing the saved original", () 
   assert.ok(preview.indexOf("pelican-preview") < preview.indexOf("<title>"));
   assert.equal(run.html, html);
   assert.ok(!preview.includes("x-pelican-token"));
+});
+
+test('sandboxed previews can keep animation state without sharing storage across replays', () => {
+  const original = '<html><head></head><body><script>sessionStorage.setItem("step", 3); localStorage.setItem("step", 9);</script></body></html>';
+  const run = { id: 'preview', html: original };
+  for (const preview of [result.previewDocument(run), hostedPreview(run, 'a'.repeat(32))]) {
+    const scripts = [...preview.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)].map(match => match[1]);
+    const diagnostic = scripts.find(source => source.includes('pelican-preview'));
+    for (const attempt of [1, 2]) {
+      const handlers = {}, messages = [], context = {};
+      for (const name of ['sessionStorage', 'localStorage']) Object.defineProperty(context, name, {
+        configurable: true, get() { throw new DOMException('isolated frame', 'SecurityError'); }
+      });
+      runInNewContext(diagnostic, { globalThis: context, DOMException, addEventListener(name, handler) { handlers[name] = handler; },
+        parent: { postMessage(message) { messages.push(message); } } });
+      assert.equal(context.sessionStorage.getItem('step'), null, `replay ${attempt}`);
+      assert.equal(context.localStorage.length, 0);
+      runInNewContext(scripts.at(-1), { sessionStorage: context.sessionStorage, localStorage: context.localStorage });
+      assert.equal(context.sessionStorage.getItem('step'), '3');
+      assert.equal(context.localStorage.getItem('step'), '9');
+      assert.throws(() => context.localStorage.setItem('step', 'x'.repeat(1024 * 1024)), { name: 'QuotaExceededError' });
+      assert.equal(context.localStorage.getItem('step'), '9');
+      context.sessionStorage.setItem('step', '');
+      assert.equal(context.sessionStorage.getItem('step'), '');
+      assert.equal(context.sessionStorage.key(0), 'step');
+      context.sessionStorage.removeItem('step');
+      assert.equal(context.sessionStorage.key(0), null);
+      context.localStorage.clear();
+      assert.equal(context.localStorage.length, 0);
+      handlers.error({ message: 'other script failed' });
+      assert.equal(messages.at(-1).message, 'other script failed');
+    }
+  }
+  assert.equal(run.html, original);
+});
+
+test('preview setup leaves available browser storage alone', () => {
+  const script = result.previewDocument({ id: 'native', html }).match(/<script>([\s\S]*?)<\/script>/)[1];
+  const available = Object.freeze({ length: 3 });
+  const context = { localStorage: available, sessionStorage: available, addEventListener() {} };
+  runInNewContext(script, context);
+  assert.equal(context.localStorage, available);
+  assert.equal(context.sessionStorage, available);
 });
 
 test("preview reports overflowing content dimensions so a thumbnail can show the full scene", () => {

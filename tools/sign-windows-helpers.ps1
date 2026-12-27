@@ -10,14 +10,12 @@ param(
   [string]$CertificateStore = 'CurrentUser',
   [Parameter(ParameterSetName = 'Sign')]
   [uri]$TimestampUrl = 'http://timestamp.digicert.com',
-  [Parameter(ParameterSetName = 'Sign')]
-  [string]$SignToolPath,
   [Parameter(Mandatory, ParameterSetName = 'Verify')]
   [switch]$VerifyOnly
 )
 
 $ErrorActionPreference = 'Stop'
-$helpers = @('json-save/SaveJson.exe', 'gifenc/CopyGif.ps1')
+$helpers = @('json-save/SaveFile.ps1', 'gifenc/CopyGif.ps1')
 
 function Assert-WindowsHelperSignatures([string]$VendorDirectory, [string]$ExpectedThumbprint) {
   foreach ($helper in $helpers) {
@@ -49,21 +47,9 @@ if (-not $certificate) {
   throw "No valid code-signing certificate with a private key matches $CertificateThumbprint in $CertificateStore\My."
 }
 
-if (-not $SignToolPath) {
-  $SignToolPath = Get-Command signtool.exe -CommandType Application -ErrorAction SilentlyContinue |
-    Select-Object -First 1 -ExpandProperty Source
-}
-if (-not $SignToolPath) {
-  $sdk = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Windows Kits\10\bin'
-  $SignToolPath = Get-ChildItem -Path (Join-Path $sdk '*\x64\signtool.exe') -File -ErrorAction SilentlyContinue |
-    Sort-Object { $_.Directory.Parent.Name -as [version] } -Descending | Select-Object -First 1 -ExpandProperty FullName
-}
-if (-not $SignToolPath -or -not (Test-Path -LiteralPath $SignToolPath -PathType Leaf)) {
-  throw 'Windows SDK SignTool is required. Supply its full path with -SignToolPath.'
-}
-$signTool = (Get-Item -LiteralPath $SignToolPath).FullName
-$signArguments = @('sign', '/s', 'My', '/sha1', $CertificateThumbprint, '/fd', 'SHA256', '/tr', $TimestampUrl.AbsoluteUri, '/td', 'SHA256')
-if ($CertificateStore -eq 'LocalMachine') { $signArguments += '/sm' }
+$certificatePath = "Cert:\$CertificateStore\My\$CertificateThumbprint"
+$certificate = Get-Item -LiteralPath $certificatePath -ErrorAction Stop
+if (-not $certificate.HasPrivateKey) { throw 'The selected code-signing certificate has no private key.' }
 
 $outputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory).TrimEnd('\', '/')
 if (Test-Path -LiteralPath $outputPath) { throw "Output directory already exists: $outputPath" }
@@ -83,9 +69,8 @@ try {
   $hashes = [ordered]@{}
   foreach ($helper in $helpers) {
     $helperPath = Join-Path $vendor $helper
-    $signMessages = & $signTool @signArguments $helperPath
-    $signExit = $LASTEXITCODE
-    if ($signExit -ne 0) { throw "SignTool failed for $helper (exit $signExit). $($signMessages -join ' ')" }
+    $signature = Set-AuthenticodeSignature -LiteralPath $helperPath -Certificate $certificate -HashAlgorithm SHA256 -TimestampServer $TimestampUrl.AbsoluteUri
+    if ($signature.Status -ne 'Valid') { throw "PowerShell Authenticode signing failed for $helper ($($signature.Status))" }
     if ((Get-Item -LiteralPath $helperPath).Length -gt 64KB) {
       throw "Signed Windows helper exceeds the runtime size limit: $helper"
     }

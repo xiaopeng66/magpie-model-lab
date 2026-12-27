@@ -1,4 +1,4 @@
-import { normalizeParameters, parameterDefaults, generationTimeoutFromSeconds, CLIENT_LABELS } from '../lib/test-parameters.mjs';
+import { normalizeParameters, parameterDefaults, generationTimeoutFromSeconds, nonnegativeInteger, CLIENT_LABELS } from '../lib/test-parameters.mjs';
 import { API_LABELS } from '../lib/api-protocol.mjs';
 
 export function createPresetManager({ document, $, settingsUI, openDrawer, closeDrawer, confirmAction, getKind, models, defaultPrompt }) {
@@ -57,17 +57,27 @@ export function createPresetManager({ document, $, settingsUI, openDrawer, close
       if (id && !catalog.some(item => item.id === id)) option(model, id, `已保存模型 · ${id}`); model.value = id || catalog[0]?.id || '';
       const fill = selected => { effort.replaceChildren(); option(effort, '', '默认'); for (const entry of new Set([...(catalog.find(item => item.id === model.value)?.efforts || []), ...(selected ? [selected] : [])])) option(effort, entry, entry); effort.value = selected; };
       fill(value); field(controls, '模型', model, '方案档位模型'); field(controls, '思考档位', effort, '方案模型思考档位');
-      const row = { root, model, effort }; root.append(controls, button('移除此档位', () => { if (busy) return; root.remove(); effortRows.splice(effortRows.indexOf(row), 1); changed(); }));
+      const row = { root, model, effort };
+      root.append(controls, button('移除此档位', () => {
+        if (busy) return;
+        const index = effortRows.indexOf(row), hadFocus = root.contains(document.activeElement);
+        if (index < 0) return;
+        root.remove(); effortRows.splice(index, 1); changed();
+        if (hadFocus) (effortRows[index]?.model || effortRows.at(-1)?.model || (add.disabled ? status : add)).focus();
+      }));
       model.addEventListener('change', () => { fill(''); changed(); }); effort.addEventListener('change', changed); effortList.append(root); effortRows.push(row);
+      return model;
     };
     const add = button('添加模型思考档位', () => {
       if (busy) return; const model = models().find(item => !effortRows.some(row => row.model.value === item.id)); if (!model) return;
-      addEffort(model.id); changed();
+      const input = addEffort(model.id);
+      if (document.activeElement === add) input.focus();
+      changed();
     }); effortSection.append(add);
     status.id = 'phase-preset-status'; status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite'); status.setAttribute('tabindex', '-1'); content.append(status);
     const actions = node('div', undefined, 'phase-settings-actions phase-preset-actions'); content.append(actions);
     const showError = error => { if (panel === current) { status.textContent = `${error.message}；输入已保留。`; status.focus(); } };
-    const numeric = (input, label) => { const value = input.value.trim() ? Number(input.value) : NaN; if (!Number.isSafeInteger(value) || value < 0) { input.setAttribute('aria-invalid', 'true'); throw new Error(`${label}需为非负整数，0 表示${label.includes('输出') ? '未自定义输出上限' : '不设上限'}`); } return value; };
+    const numeric = (input, label) => { const value = nonnegativeInteger(input.value); if (!Number.isSafeInteger(value)) { input.setAttribute('aria-invalid', 'true'); throw new Error(`${label}需为非负整数，0 表示${label.includes('输出') ? '未自定义输出上限' : '不设上限'}`); } return value; };
     const readParameters = () => {
       let milliseconds;
       try { milliseconds = generationTimeoutFromSeconds(timeout.value); }
@@ -91,8 +101,10 @@ export function createPresetManager({ document, $, settingsUI, openDrawer, close
       finally { if (panel === current) {
         busy = false; updateControls();
         const dialog = $('confirm-dialog');
-        if (opener?.isConnected && !opener.disabled && opener.getClientRects().length &&
-          (document.activeElement === document.body || !dialog.open && dialog.contains(document.activeElement))) opener.focus({ preventScroll: true });
+        if (!dialog.open && (document.activeElement === document.body || dialog.contains(document.activeElement))) {
+          if (opener?.isConnected && !opener.disabled && opener.getClientRects().length) opener.focus({ preventScroll: true });
+          else if (status.textContent) status.focus();
+        }
       } }
     };
     const discard = async () => !dirty || await confirmAction('切换方案', '当前方案有未保存修改，是否放弃这些修改并切换？', '放弃并切换');
@@ -105,11 +117,18 @@ export function createPresetManager({ document, $, settingsUI, openDrawer, close
       } else { base = null; name.value = ''; writeParameters(parameterDefaults(kind, defaultPrompt())); }
       selectedId = id; dirty = false; pick.value = id; status.textContent = id ? '可直接修改名称和参数，完成后保存修改。' : '填写方案名称与参数，保存为新方案。';
     };
+    const checkSelected = id => {
+      if (panel !== current || selectedId !== id) return false;
+      const stored = settingsUI.snapshot().presets.find(item => item.id === id);
+      if (!stored || JSON.stringify(stored) !== JSON.stringify(base)) throw new Error('方案已被其他页面修改或删除，请重新选择并核对后操作');
+      return true;
+    };
     const fresh = button('新建方案', runAction(() => choose(''))), apply = button('应用到测试', runAction(async () => {
       if (!selectedId || dirty) return; const applied = await settingsUI.loadPreset(selectedId, { isCurrent: () => panel === current }); if (applied && panel === current) status.textContent = '方案已应用到主界面，可继续调整测试参数。';
     })), remove = button('删除方案', runAction(async () => {
       const wanted = selectedId; if (!wanted) return;
-      if (!await confirmAction('删除方案', `删除“${name.value}”？`, '确认删除') || panel !== current) return;
+      if (!await confirmAction('删除方案', `删除“${base.name}”？${dirty ? '当前未保存的修改也会丢失。' : ''}`, '确认删除') || panel !== current) return;
+      await settingsUI.refresh(); if (!checkSelected(wanted)) return;
       const result = await settingsUI.savePatch({ presetDelete: { id: wanted } }); if (panel !== current) return;
       if (result.state !== 'saved') throw new Error(result.message || '删除尚未确认'); selectedId = ''; dirty = false; base = null; name.value = ''; writeParameters(parameterDefaults(kind, defaultPrompt())); current.updateCatalog(); status.textContent = '方案已删除，可添加新方案。';
     }), 'danger');
@@ -117,7 +136,7 @@ export function createPresetManager({ document, $, settingsUI, openDrawer, close
       const title = name.value.trim(); if (!title || [...title].length > 40 || /[\x00-\x1f\x7f]/.test(title)) { name.setAttribute('aria-invalid', 'true'); throw new Error('方案名称需为 1–40 字'); }
       const parameters = readParameters(), id = selectedId;
       if (clientPresets && base?.parameters.clientMode && !saveClient.checked) parameters.clientMode = null;
-      if (id) { const snapshot = await settingsUI.refresh(); if (panel !== current) return; const stored = snapshot.presets.find(item => item.id === id); if (JSON.stringify(stored) !== JSON.stringify(base)) throw new Error('方案已被其他页面修改或删除，请重新选择并核对后保存'); }
+      if (id) { await settingsUI.refresh(); if (!checkSelected(id)) return; }
       if (panel !== current) return;
       const result = await settingsUI.savePatch({ presetUpsert: { ...(id ? { id } : {}), name: title, kind, parameters } }); if (panel !== current) return;
       if (result.state !== 'saved') throw new Error(result.message || '保存尚未确认');

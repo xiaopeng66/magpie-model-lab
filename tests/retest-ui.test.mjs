@@ -45,6 +45,24 @@ test("manual retest selects originals, skips cancelled defaults and can choose o
   assert.ok(ui.descendants(ui.elements.get("candy-results"), "article").some(card => card.dataset.runId === "new-run"));
 });
 
+test("retest conditions keep each label with its value and preserve the original wording", async () => {
+  const sources = [record("one", "completed"), record("two", "completed")];
+  const data = preview(sources);
+  Object.assign(data.items[1].conditions, { effort: "", maxTokens: 0, timeoutMs: 0, concurrency: 0 });
+  const ui = await uiHarness({ bootstrap: boot(sources), detail: id => sources.find(run => run.id === id), search: "?view=candy", retests: () => data });
+  const opener = await waitFor(() => control(ui, "candy-batch-actions", "原条件复测"));
+  await opener.fire("click");
+  const rows = ui.elements.get("drawer-content").querySelectorAll(".retest-record");
+  const expected = [["思考 high", "输出上限 345 Token", "超时 600 秒", "并行 3"], ["思考 默认", "输出上限按上游默认", "不设超时", "不设并行上限"]];
+  assert.equal(rows.length, expected.length);
+  for (const [index, row] of rows.entries()) {
+    const [client, settings] = row.querySelectorAll(".retest-condition-line");
+    assert.equal(settings.textContent, expected[index].join(" · "));
+    assert.deepEqual([...settings.children].map(group => group.textContent.replace(/^ · /, "")), expected[index]);
+    assert.equal(client.children.length, 2);
+  }
+});
+
 test("automatic history retest entry targets only the selected model and time", async () => {
   const sources = [record("one", "completed"), record("one", "completed")];
   sources.forEach((run, index) => { run.source = "automatic"; run.batchId = randomUUID(); run.scheduledAt = `2026-11-20T0${index + 1}:00:00Z`; });
@@ -79,7 +97,7 @@ test("a retest response arriving after the drawer closes preserves the user's cu
   assert.ok(ui.descendants(ui.elements.get("history-list"), "div").some(row => row.dataset.batchId === "late-batch"));
 });
 
-test("batch retest entries stay disabled while an earlier retest is still being created", async () => {
+test("Escape can close a pending retest without releasing the creation lock", async () => {
   const source = record("one", "completed"); let release;
   const ui = await uiHarness({ bootstrap: boot([source]), detail: () => source, search: "?view=candy", retests: async path => {
     if (path.endsWith("preview")) return preview([source]);
@@ -89,11 +107,64 @@ test("batch retest entries stay disabled while an earlier retest is still being 
   const opener = await waitFor(() => control(ui, "candy-batch-actions", "原条件复测"));
   await opener.fire("click");
   const start = ui.descendants(ui.elements.get("drawer-footer"), "button").find(item => item.textContent.startsWith("开始复测"));
+  start.focus();
   const completion = start.fire("click"); await waitFor(() => release);
-  await ui.elements.get("drawer-close").fire("click");
+  const drawer = ui.elements.get("favorite-drawer");
+  assert.ok(ui.document.activeElement === ui.elements.get("drawer-title"), "Before disabling Start, move focus to the drawer title");
+  await drawer.fire("keydown", { key: "Escape" });
+  assert.equal(drawer.hidden, true);
   assert.equal(opener.disabled, true, "An entry that cannot accept a click must not look available");
+  const target = ui.document.activeElement;
   release(); await completion;
   assert.equal(opener.disabled, false);
+  assert.ok(ui.document.activeElement === target);
+});
+
+async function failingSubmission(focusStart = true) {
+  const source = record("one", "completed"); let release;
+  const ui = await uiHarness({ bootstrap: boot([source]), detail: () => source, search: "?view=candy", retests: async path => {
+    if (path.endsWith("preview")) return preview([source]);
+    await new Promise(resolve => { release = resolve; });
+    throw new Error("复测创建失败");
+  } });
+  const opener = await waitFor(() => control(ui, "candy-batch-actions", "原条件复测"));
+  await opener.fire("click");
+  const start = control(ui, "drawer-footer", "开始复测（1 条）");
+  if (focusStart) start.focus();
+  const completion = start.fire("click"); await waitFor(() => release);
+  return { ui, start, fail: () => { release(); return completion; } };
+}
+
+test("a failed retest restores Start when the user stayed on the pending focus target", async () => {
+  const { ui, start, fail } = await failingSubmission();
+  assert.equal(start.disabled, true);
+  await fail();
+  assert.equal(ui.elements.get("drawer-status").textContent, "复测创建失败");
+  assert.equal(start.disabled, false);
+  assert.ok(ui.document.activeElement === start);
+});
+
+test("a failed retest leaves focus on Cancel after the user moved there", async () => {
+  const { ui, fail } = await failingSubmission();
+  const cancel = control(ui, "drawer-footer", "取消");
+  cancel.focus(); await fail();
+  assert.ok(ui.document.activeElement === cancel);
+});
+
+test("a retest submitted without focusing Start does not claim focus on failure", async () => {
+  const { ui, fail } = await failingSubmission(false);
+  await fail();
+  assert.ok(ui.document.activeElement === ui.elements.get("drawer-title"));
+});
+
+test("a late failed retest does not change another drawer's title focus or status", async () => {
+  const { ui, fail } = await failingSubmission();
+  await control(ui, "drawer-footer", "取消").fire("click");
+  await control(ui, "candy-results", "查看详情").fire("click");
+  await fail();
+  assert.equal(ui.elements.get("favorite-drawer").hidden, false);
+  assert.equal(ui.elements.get("drawer-status").hidden, true);
+  assert.ok(ui.document.activeElement === ui.elements.get("drawer-title"));
 });
 
 test("a different result's retest button recovers when a pending creation finishes", async () => {

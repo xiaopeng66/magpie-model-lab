@@ -19,6 +19,8 @@ const before = join(root, 'before'), after = join(root, 'after'), restored = joi
 const modelId = 'fixture/one', note = '保留的旧备注';
 const cleanups = [], gateway = await candidate.fakeGateway({ after: cleanup => cleanups.push(cleanup) });
 const report = [];
+const readAnnotations = async (directory, file = 'state.json') =>
+  JSON.parse(await readFile(join(directory, 'runs', '.annotations', file), 'utf8'));
 
 async function withService(build, directory, action) {
   const service = await build.startTestServer({ port: 0, dataDir: join(directory, 'runs'), gatewayConfigDir: directory,
@@ -66,7 +68,8 @@ async function inspect(call, phase, runId, count, sends) {
   assert.equal(knownRequests, count);
   assert.equal(tokens, 160 * count);
   assert.equal(gateway.seen.requests.length, sends);
-  report.push({ phase, records: runs.length, knownRequests, tokens, totalGatewayRequests: sends, scheduleEnabled: plans[0].enabled });
+  report.push({ phase, records: runs.length, knownRequests, tokens, totalGatewayRequests: sends, scheduleEnabled: plans[0].enabled,
+    annotationRevision: annotation.revision, runRevision: annotation.runRevision });
   return { payload, digest, annotation, favoriteId: favorites[0].id, planId: plans[0].id, html };
 }
 
@@ -81,9 +84,16 @@ try {
     await call('runs/annotations', { runId: id, expectedRunRevision: 0, note, protected: true });
     return { runId: id, baseline: await inspect(call, previousVersion, id, 1, 1) };
   });
+  const original = await readAnnotations(before);
+  assert.ok([2, 4].includes(original.schema));
+  assert.equal(original.revision, baseline.annotation.revision);
+  const migrated = original.schema === 2 ? { ...original, schema: 4, revision: original.revision + 1, pendingDeletes: {} } : original;
+  const upgraded = { ...baseline, annotation: { ...baseline.annotation, revision: migrated.revision } };
   await cp(before, after, { recursive: true });
   const input = await withService(candidate, after, async (call, boot) => {
-    assert.deepEqual(await inspect(call, 'upgrade', runId, 1, 1), baseline);
+    assert.deepEqual(await readAnnotations(after), migrated);
+    if (original.schema === 2) assert.deepEqual(await readAnnotations(after, 'state.previous.json'), original);
+    assert.deepEqual(await inspect(call, 'upgrade', runId, 1, 1), upgraded);
     assert.equal(boot.requestPlanVersion, 1);
     // This fixture only provides a gateway. A simulated client would require a direct route.
     const params = { kind: 'pelican', targets: [{ modelId }], clientMode: 'standard', compareStandard: false, prompt: boot.defaultPrompt };
@@ -93,7 +103,7 @@ try {
     assert.match(planRequests({ ...params, clientMode: 'match' }, boot.models).error, /没有可用的客户端模拟/);
     const input = { ...params, planDigest, operationId: randomUUID() };
     await call('runs/planned', input);
-    assert.deepEqual(await inspect(call, 'new request', runId, 2, 2), baseline);
+    assert.deepEqual(await inspect(call, 'new request', runId, 2, 2), upgraded);
     return input;
   });
   await withService(candidate, after, async call => {
@@ -101,12 +111,14 @@ try {
     const replay = await call('runs/planned', input);
     assert.equal(status.runs[0].id, replay.runs[0].id);
     assert.notEqual(status.runs[0].id, runId);
-    assert.deepEqual(await inspect(call, 'restart and replay', runId, 2, 2), baseline);
+    assert.deepEqual(await inspect(call, 'restart and replay', runId, 2, 2), upgraded);
   });
+  assert.deepEqual(await readAnnotations(after), migrated);
   await cp(before, restored, { recursive: true });
   await withService(previous, restored, async call => {
     assert.deepEqual(await inspect(call, 'rollback', runId, 1, 2), baseline);
   });
+  assert.deepEqual(await readAnnotations(restored), original);
   await writeFile(join(root, 'result.json'), JSON.stringify(report, null, 2) + '\n');
   console.log(root, report);
 } finally {

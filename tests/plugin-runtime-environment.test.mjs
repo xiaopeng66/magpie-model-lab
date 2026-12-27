@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readFile, rm, rmdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { fakeGateway, temporary, waitFor } from './helpers.mjs';
@@ -69,7 +69,7 @@ test('the detached backend preserves its host working directory and environment 
     if (child.exitCode === null) await Promise.race([exited, new Promise(resolve => setTimeout(resolve, 3000))]);
     if (child.exitCode === null && child.signalCode === null) { child.kill(); await exited; }
   });
-  const root = await temporary(t), gateway = await fakeGateway(t), port = await availablePort();
+  const gateway = await fakeGateway(t), root = await temporary(t), port = await availablePort();
   const fixture = join(root, 'plugin fixture'), cwd = join(root, 'host 工作目录'), config = join(root, 'config 配置');
   const report = join(root, 'runtime.json');
   await mkdir(join(fixture, 'lib'), { recursive: true }); await mkdir(cwd);
@@ -107,4 +107,10 @@ test('the detached backend preserves its host working directory and environment 
   assert.equal(runtime.launchCommandCleared, true);
   assert.equal(runtime.launchDirectoryCleared, true);
   child.stdin.end(); assert.equal(await exited, 0, errors);
+  if (process.platform === 'win32') {
+    await waitFor(async () => {
+      try { await rmdir(cwd); return true; }
+      catch (error) { if (error.code === 'EBUSY') return false; throw error; }
+    });
+  }
 });

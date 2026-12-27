@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFile, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, readdir, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { Gateway } from "../lib/gateway.mjs";
@@ -163,6 +163,150 @@ test("legacy shared plans split without enabling paused work; conflicts keep a r
   assert.match(migrated.state.plans.find(p => p.favoriteIds[0] === one.id).migrationReason, /重叠/);
   assert.deepEqual(JSON.parse(await readFile(join(dir, ".favorites", "state-v1-backup.json"), "utf8")), legacy);
   const again = new Favorites({ dir, runner }); await again.init(); assert.deepEqual(again.state.plans, migrated.state.plans);
+});
+
+test("legacy split migration remaps claimed slots and watermarks before either schema is persisted", async t => {
+  const { dir, favorites, runner, one, two } = await setup(t);
+  const legacyPlanId = randomUUID(), newestAt = "2026-12-24T12:01:00.000Z";
+  const legacy = { ...favorites.state, schema: 1, plans: [{ ...config, id: legacyPlanId, revision: 4,
+    favoriteIds: [one.id, two.id], kinds: ["candy", "pelican"], enabled: true }], claims: [
+      { key: legacyPlanId + ":4:2026-12-24:09:00", at: "2026-12-24T09:01:00.000Z", state: "started" },
+      { key: legacyPlanId + ":4:2026-12-24:12:00", at: "2026-12-24T12:01:00.000Z", state: "error", reason: "already attempted" },
+    ] };
+  delete legacy.claimWatermarks;
+  await writeFile(join(dir, ".favorites", "state.json"), JSON.stringify(legacy));
+  const migrated = new Favorites({ dir, runner }); await migrated.init();
+  assert.equal(migrated.state.plans.length, 4);
+  const versions = new Set(migrated.state.plans.map(plan => plan.id + ":1"));
+  assert.equal(migrated.state.claimWatermarks.length, 4);
+  assert.ok(migrated.state.claimWatermarks.every(watermark => versions.has(watermark.planId + ":" + watermark.revision)));
+  assert.ok(migrated.state.claimWatermarks.every(watermark => watermark.at === newestAt));
+  assert.equal(migrated.state.claims.length, 8);
+  assert.ok(migrated.state.claims.some(claim => claim.key.endsWith(":2026-12-24:09:00") && claim.state === "started"));
+  assert.ok(migrated.state.claims.some(claim => claim.key.endsWith(":2026-12-24:12:00") && claim.reason === "already attempted"));
+  const persisted = JSON.parse(await readFile(migrated.path, "utf8"));
+  assert.equal(persisted.schema, 3);
+  assert.doesNotThrow(() => { migrated.file.validate(persisted); });
+});
+
+test("interruption between legacy schema migrations leaves a valid retryable schema 2 state", async t => {
+  const { dir, favorites, runner, one, two } = await setup(t);
+  const planId = randomUUID(), legacy = { ...favorites.state, schema: 1, plans: [{ ...config, id: planId, revision: 2,
+    favoriteIds: [one.id, two.id], kinds: ["candy", "pelican"], enabled: true }], claims: [
+      { key: planId + ":2:2026-12-24:09:00", at: "2026-12-24T09:00:30.000Z", state: "started" },
+    ] };
+  delete legacy.claimWatermarks;
+  await writeFile(favorites.path, JSON.stringify(legacy));
+  const interrupted = new Favorites({ dir, runner }), replace = interrupted.file.replace.bind(interrupted.file);
+  interrupted.file.replace = async (path, value, verifyCurrent) => {
+    if (path === interrupted.path && value.schema === 3) throw Object.assign(new Error("synthetic v2-to-v3 interruption"), { code: "EIO" });
+    return replace(path, value, verifyCurrent);
+  };
+  await assert.rejects(interrupted.init());
+  await interrupted.close();
+  const intermediate = JSON.parse(await readFile(favorites.path, "utf8"));
+  assert.equal(intermediate.schema, 2);
+  assert.doesNotThrow(() => { favorites.file.validate(intermediate); });
+  const retry = new Favorites({ dir, runner }); await retry.init();
+  t.after(() => retry.close());
+  assert.equal(retry.state.schema, 3);
+  assert.equal(retry.state.claims.length, 4);
+  assert.equal(retry.state.claimWatermarks.length, 4);
+});
+
+test("schema 2 migration reuses its backup across consecutive failed state writes without replacing other files", async context => {
+  const dir = await temporary(context), runner = { store: { dir } }, retry = new Favorites({ dir, runner });
+  context.after(() => retry.close());
+  const legacy = { schema: 2, enabled: true, concurrency: 3, favorites: [{ id: randomUUID(), modelId: "fixture/one" }], plans: [], claims: [] };
+  const original = JSON.stringify(legacy), preserved = new Map([
+    [`state-v2-backup-${randomUUID()}.json`, JSON.stringify({ ...legacy, enabled: false })],
+    [`state-v2-backup-${randomUUID()}.json`, "{broken"],
+    ["state-v2-backup-unknown.json", original],
+  ]);
+  await mkdir(retry.dir);
+  await writeFile(retry.path, original);
+  for (const [name, text] of preserved) await writeFile(join(retry.dir, name), text);
+  const backupNames = async () => (await readdir(retry.dir)).filter(name => name.startsWith("state-v2-backup-") && !preserved.has(name));
+  let firstBackup;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const interrupted = new Favorites({ dir, runner }), replace = interrupted.file.replace.bind(interrupted.file);
+    interrupted.file.replace = async (path, value, verifyCurrent) => {
+      if (path === interrupted.path && value.schema === 3) throw Object.assign(new Error("synthetic v3 write failure"), { code: "EIO" });
+      return replace(path, value, verifyCurrent);
+    };
+    await assert.rejects(interrupted.init({ owned: true }), /synthetic v3 write failure/);
+    await interrupted.close();
+    assert.equal(await readFile(retry.path, "utf8"), original);
+    firstBackup ??= (await backupNames())[0];
+    assert.ok(firstBackup);
+    assert.deepEqual(JSON.parse(await readFile(join(retry.dir, firstBackup), "utf8")), legacy);
+  }
+  await retry.init({ owned: true });
+  assert.equal(retry.state.schema, 3);
+  assert.equal(retry.state.favorites[0].id, legacy.favorites[0].id);
+  for (const [name, text] of preserved) assert.equal(await readFile(join(retry.dir, name), "utf8"), text);
+  const backups = await backupNames();
+  assert.equal(backups.length, 1);
+  assert.equal(backups[0], firstBackup);
+});
+
+test("owned favorites migration removes only expired exact state scratch files after validating state", async t => {
+  const { dir, favorites, runner, one } = await setup(t), legacy = { ...favorites.state, schema: 1 };
+  await writeFile(favorites.path, JSON.stringify(legacy));
+  const favoritesDir = join(dir, ".favorites"), oldStateTemp = join(favoritesDir, "state." + randomUUID() + ".tmp");
+  const oldMigrationTemp = join(favoritesDir, "state.json." + randomUUID() + ".tmp");
+  const recentStateTemp = join(favoritesDir, "state." + randomUUID() + ".tmp");
+  const unknown = join(favoritesDir, "state.unknown.tmp"), directory = join(favoritesDir, "state." + randomUUID() + ".tmp");
+  await writeFile(oldStateTemp, "interrupted private-state write");
+  await writeFile(oldMigrationTemp, "interrupted legacy migration");
+  await writeFile(recentStateTemp, "active state write");
+  await writeFile(unknown, "unrecognized scratch");
+  await mkdir(directory);
+  const old = new Date(Date.now() - 25 * 60 * 60 * 1000);
+  await utimes(oldStateTemp, old, old); await utimes(oldMigrationTemp, old, old);
+
+  const migrated = new Favorites({ dir, runner }); await migrated.init({ owned: true });
+  t.after(() => migrated.close());
+  assert.equal(migrated.state.schema, 3);
+  assert.ok(migrated.state.favorites.some(favorite => favorite.id === one.id));
+  await assert.rejects(readFile(oldStateTemp), error => error.code === "ENOENT");
+  await assert.rejects(readFile(oldMigrationTemp), error => error.code === "ENOENT");
+  assert.equal(await readFile(recentStateTemp, "utf8"), "active state write");
+  assert.equal(await readFile(unknown, "utf8"), "unrecognized scratch");
+  assert.equal((await lstat(directory)).isDirectory(), true);
+});
+
+test("unowned or invalid favorites startup preserves expired scratch files", async t => {
+  const { dir, runner } = await setup(t), favoritesDir = join(dir, ".favorites");
+  const stale = join(favoritesDir, "state." + randomUUID() + ".tmp"), invalid = join(favoritesDir, "state.json");
+  await writeFile(stale, "preserve until state ownership and validity are established");
+  const old = new Date(Date.now() - 25 * 60 * 60 * 1000); await utimes(stale, old, old);
+  const unowned = new Favorites({ dir, runner }); await unowned.init();
+  assert.equal(await readFile(stale, "utf8"), "preserve until state ownership and validity are established");
+  await unowned.close();
+
+  await writeFile(invalid, "not valid json");
+  const owned = new Favorites({ dir, runner });
+  await assert.rejects(owned.init({ owned: true }));
+  assert.equal(await readFile(stale, "utf8"), "preserve until state ownership and validity are established");
+  await owned.close();
+});
+
+test("interrupted favorites migrations reuse an identical backup instead of accumulating copies", async t => {
+  const { dir, favorites, runner } = await setup(t), legacy = { ...favorites.state, schema: 1 };
+  await writeFile(favorites.path, JSON.stringify(legacy));
+  const interrupted = new Favorites({ dir, runner }), replace = interrupted.file.replace.bind(interrupted.file);
+  interrupted.file.replace = async (path, value, verifyCurrent) => {
+    if (path === interrupted.path) throw Object.assign(new Error("synthetic interruption"), { code: "EIO" });
+    return replace(path, value, verifyCurrent);
+  };
+  await assert.rejects(interrupted.init({ owned: true }));
+  await interrupted.close();
+  assert.deepEqual(JSON.parse(await readFile(favorites.path, "utf8")), legacy);
+  const retry = new Favorites({ dir, runner }); await retry.init({ owned: true });
+  t.after(() => retry.close());
+  assert.equal(retry.state.schema, 3);
+  assert.equal((await readdir(join(dir, ".favorites"))).filter(name => /^state-v1-backup(?:-[0-9a-f-]{36})?\.json$/i.test(name)).length, 1);
 });
 
 for (const kind of ["candy", "pelican"]) for (const concurrency of [1, 2]) test(`${kind} time slots create independent results with automatic concurrency ${concurrency}`, async t => {

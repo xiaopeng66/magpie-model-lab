@@ -17,9 +17,13 @@ test('manual multi-account selection produces distinct fixed targets and removes
   const accounts = ui.descendants(ui.elements.get('selected-models'), 'button').find(control => control.className === 'account-target-button'); assert.ok(accounts);
   assert.equal(ui.descendants(accounts).find(control => control.className === 'account-target-value').textContent, '自动分配'); await accounts.fire('click');
   const candidates = await waitFor(() => ui.descendants(ui.elements.get('drawer-content'), 'input').filter(input => input.type === 'checkbox' && input.dataset.accountId).length === 2 && ui.descendants(ui.elements.get('drawer-content'), 'input').filter(input => input.type === 'checkbox' && input.dataset.accountId));
+  const revealed = [];
+  accounts.scrollIntoView = options => revealed.push({ focused: ui.document.activeElement === accounts, closed: ui.elements.get('favorite-drawer').hidden, ...options });
   for (const candidate of candidates) { candidate.checked = true; await candidate.fire('change'); }
+  assert.equal(revealed.length, 0);
   await button(ui, 'drawer-footer', '确认账号选择').fire('click');
   assert.equal(ui.document.activeElement.className, 'account-target-button', 'Closing the account picker returns focus to the updated account control');
+  assert.deepEqual(revealed, [{ focused: true, closed: true, block: 'nearest', inline: 'nearest' }]);
   await ui.elements.get('generate').fire('click');
   assert.deepEqual(submitted.targets.map(target => target.account.id), ['account-a', 'account-b']); assert.equal(submitted.models, undefined);
   pick.checked = false; await pick.fire('change'); pick.checked = true; await pick.fire('change');

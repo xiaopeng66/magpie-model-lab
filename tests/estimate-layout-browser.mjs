@@ -75,7 +75,12 @@ try {
         const bounds = box(row);
         const cells = [...row.children].map(cell => ({ text: cell.textContent, ...box(cell) }));
         const centers = cells.map(cell => cell.centerY);
+        const client = row.children[2];
+        const suffix = document.createRange();
+        suffix.selectNodeContents(client);
+        suffix.setStart(client.firstChild, client.textContent.length - 2);
         return { cells, centerSpread: Math.max(...centers) - Math.min(...centers),
+          splitControlLabel: client.textContent.endsWith('对照') && suffix.getClientRects().length > 1,
           rowCenterOffset: Math.max(...centers.map(center => Math.abs(center - bounds.centerY))),
           overlapping: cells.slice(1).some((cell, index) => cell.left < cells[index].right - 0.5),
           outsideRow: cells.some(cell => cell.left < bounds.left - 0.5 || cell.right > bounds.right + 0.5),
@@ -86,7 +91,7 @@ try {
     }, { theme, zoom, width });
     cases.push(measurement);
     for (const [index, row] of measurement.rows.entries()) {
-      if (row.centerSpread > 0.5 || row.rowCenterOffset > 0.5 || row.overlapping || row.outsideRow || row.clientOverflow) {
+      if (row.centerSpread > 0.5 || row.rowCenterOffset > 0.5 || row.overlapping || row.outsideRow || row.clientOverflow || row.splitControlLabel) {
         failures.push({ theme, zoom, width, index, ...row });
       }
     }

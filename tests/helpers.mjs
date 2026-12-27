@@ -8,7 +8,7 @@ export const FIXTURE_HTML = '<!doctype html><html><head><title>鹈鹕</title><st
 
 export async function temporary(t) {
   const dir = await mkdtemp(join(tmpdir(), "pelican-test-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: process.platform === 'win32' ? 5 : 0, retryDelay: 200 }));
   return dir;
 }
 
@@ -67,20 +67,23 @@ export async function fakeGateway(t, handler, { modelIds = ["one", "two", "three
     try { if (handler) await handler({ req, res, payload, chunk, complete, seen }); else complete(); }
     catch { if (!res.destroyed) res.destroy(); }
   });
-  let url;
+  const url = await listenForFetch(server, "/v1/models");
+  t.after(async () => { server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)); });
+  return { url, seen, server };
+}
+
+export async function listenForFetch(server, path = "/") {
   for (let attempt = 0; attempt < 16; attempt++) {
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-    url = `http://127.0.0.1:${server.address().port}`;
+    const url = `http://127.0.0.1:${server.address().port}`;
     try {
       // Windows can allocate an ephemeral port blocked by Fetch's standard bad-port list.
-      await (await fetch(url + "/v1/models")).arrayBuffer();
-      break;
+      await (await fetch(url + path)).arrayBuffer();
+      return url;
     } catch (error) {
       server.closeAllConnections();
       await new Promise(resolve => server.close(resolve));
       if (error.cause?.message !== "bad port" || attempt === 15) throw error;
     }
   }
-  t.after(async () => { server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)); });
-  return { url, seen, server };
 }

@@ -102,6 +102,25 @@ async function editTimeout(ui, value) {
   const debounce = [...ui.timers.keys()].find(id => !before.has(id)); if (debounce) ui.runTimer(debounce);
 }
 
+test('sidebar save retry leaves keyboard focus on its status when the button disappears', async context => {
+  const state = settingsState(); let writes = 0;
+  const ui = await uiHarness({ bootstrap: { models: [], runs: [], defaultPrompt: 'animate', settings: state, settingsCapabilities: { memory: true } }, settings: async (path, options) => {
+    if (path === 'api/settings') return { settings: state };
+    if (++writes === 1) throw Object.assign(Error('暂时无法保存'), { status: 503 });
+    return { revision: 1, changed: JSON.parse(options.body).patch };
+  } });
+  context.after(() => ui.closeStream()); await waitFor(() => !ui.elements.get('generate').disabled);
+  const retry = ui.elements.get('settings-retry'), status = ui.elements.get('settings-save-status');
+  await editTimeout(ui, '123'); await waitFor(() => status.dataset.error === 'true');
+  assert.match(status.textContent, /暂时无法保存.*重试保存/);
+  assert.doesNotMatch(status.textContent, /修改后/);
+  retry.focus(); await retry.fire('click');
+  await waitFor(() => status.textContent.includes('已保存'));
+  assert.equal(retry.hidden, true);
+  assert.ok(ui.document.activeElement === status, 'The hidden retry button must not leave focus on the page body');
+  assert.equal(writes, 2);
+});
+
 test('parameter failure shows the actual reason and retry saves the latest draft then hides recovery actions', async t => {
   let writes = 0, last; const state = settingsState();
   const ui = await uiHarness({ bootstrap: { models: [], runs: [], defaultPrompt: 'animate', settings: state, settingsCapabilities: { memory: true, progressNotice: true } }, settings: async (path, options) => {

@@ -4,6 +4,7 @@ import { readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ConfigTransfer, configDigest } from '../lib/config-transfer.mjs';
+import { startServer } from '../lib/server.mjs';
 import { StateFile } from '../lib/state-file.mjs';
 import { acquireDataOwner } from '../lib/data-owner.mjs';
 import { fakeGateway, startTestServer, temporary, waitFor } from './helpers.mjs';
@@ -16,6 +17,58 @@ async function setup(t) {
   const headers = { 'x-pelican-token': html.match(/name="pelican-token" content="([^"]+)"/)[1], 'content-type': 'application/json' };
   const post = (path, body) => fetch(service.url + 'api/' + path, { method: 'POST', headers, body: JSON.stringify(body) });
   return { dir, upstream, service, headers, post };
+}
+
+for (const failCleanup of [false, true]) {
+  const outcome = failCleanup ? 'fails' : 'succeeds';
+  test(`shutdown holds ownership through GIF cleanup and releases it when cleanup ${outcome}`, async context => {
+    const dir = await temporary(context), failure = new Error('fixture GIF close failure');
+    let release, calls = 0;
+    const gate = new Promise(resolve => { release = resolve; });
+    const gifService = { async init() {}, async close() { calls++; await gate; if (failCleanup) throw failure; } };
+    const service = await startServer({ port: 0, dataDir: dir, bankSource: dir, gifService });
+    await service.ready;
+    const closing = service.close();
+    try {
+      assert.equal(service.close(), closing);
+      await waitFor(() => calls === 1);
+      await assert.rejects(acquireDataOwner(dir), error => error.status === 503);
+    } finally {
+      release();
+      if (failCleanup) await assert.rejects(closing, error => error === failure);
+      else await closing;
+    }
+    assert.equal(service.listening, false);
+    assert.equal(calls, 1);
+    const owner = await acquireDataOwner(dir); await owner.release();
+  });
+
+  test(`failed startup drains writers and keeps the original error when GIF cleanup ${outcome}`, { timeout: 8000 }, async context => {
+    const dir = await temporary(context), failure = new Error('fixture initialization failure');
+    const logged = context.mock.method(console, 'error', () => {});
+    let release, draining = false, gifCloses = 0, sessionCloses = 0;
+    const gate = new Promise(resolve => { release = resolve; }), closeFile = StateFile.prototype.close;
+    context.mock.method(StateFile.prototype, 'close', async function () {
+      if (this.path === join(dir, '.settings', 'state.json')) { draining = true; await gate; }
+      return closeFile.call(this);
+    });
+    const hostSessions = { setOwner() {}, setReady() { throw failure; }, close() { sessionCloses++; } };
+    const gifService = { async init() {}, async close() { gifCloses++; if (failCleanup) throw new Error('fixture GIF close failure'); } };
+    const starting = startServer({ port: 0, dataDir: dir, bankSource: dir, gifService, hostSessions });
+    try {
+      await waitFor(() => draining);
+      assert.equal(gifCloses, 0);
+      await assert.rejects(acquireDataOwner(dir), error => error.status === 503);
+    } finally { release(); }
+    const service = await starting;
+    await assert.rejects(service.ready, error => error === failure);
+    assert.equal(service.listening, false);
+    const owner = await acquireDataOwner(dir); await owner.release();
+    await service.close();
+    assert.equal(gifCloses, 1);
+    assert.equal(sessionCloses, 1);
+    assert.equal(logged.mock.calls.some(call => String(call.arguments[0]).includes('fixture GIF close failure')), failCleanup);
+  });
 }
 
 test('shutdown retains ownership until an accepted configuration import finishes its two-file transaction', async t => {

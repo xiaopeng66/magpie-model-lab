@@ -4,8 +4,16 @@ import { Gateway } from "../lib/gateway.mjs";
 import { RunStore } from "../lib/store.mjs";
 import { Runner } from "../lib/runner.mjs";
 import { temporary, fakeGateway, waitFor } from "./helpers.mjs";
+import { selectTasks } from "../lib/suites.mjs";
 
 const candy = await import("../lib/candy.mjs").catch(() => ({}));
+
+test("candy suite defaults only when the suite field is omitted or null", () => {
+  assert.equal(selectTasks(undefined).length, 1);
+  assert.equal(selectTasks(null).length, 1);
+  for (const input of [false, 0, ""]) assert.throws(() => selectTasks(input), error => error.status === 400);
+  assert.equal(selectTasks({ id: "shape-choice", version: "1" }).length, 1);
+});
 
 test("candy grades only an explicit unambiguous final answer, never a number in reasoning", () => {
   assert.equal(typeof candy.classifyCandy, "function", "Missing candy classifier");

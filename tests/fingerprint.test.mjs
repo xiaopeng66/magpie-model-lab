@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { Gateway } from "../lib/gateway.mjs";
 import { Runner } from "../lib/runner.mjs";
 import { RunStore } from "../lib/store.mjs";
-import { temporary, waitFor } from "./helpers.mjs";
+import { listenForFetch, temporary, waitFor } from "./helpers.mjs";
 import { fingerprintGateway, referenceFixture, numberReply } from "./fingerprint-helpers.mjs";
 
 const sampling = await import("../lib/fingerprint-sample.mjs").catch(() => ({}));
@@ -297,7 +297,12 @@ test("upstream update checks compare metadata without downloading chunks or repl
     if (req.url === "/data/bundle.json") res.end(published);
     else { res.writeHead(500); res.end(); }
   });
-  const checked = await bank.checkForUpdate({ force: true });
+  const checking = bank.checkForUpdate({ force: true });
+  assert.equal(bank.status().checkingUpdate, true);
+  assert.equal(bank.checkForUpdate({ force: true }), checking);
+  const checked = await checking;
+  assert.equal(checked.checkingUpdate, false);
+  assert.deepEqual(checked, bank.status());
   assert.equal(checked.updateAvailable, true, "A changed detector must show an update even when its model count is unchanged");
   assert.deepEqual(seen, ["/data/bundle.json"], "A badge check downloads metadata only");
   assert.equal(bank.status().meta.builtAt, "current", "Checking for an update must not replace the active bank");
@@ -307,6 +312,8 @@ test("upstream update checks compare metadata without downloading chunks or repl
   assert.equal((await bank.checkForUpdate({ force: true })).updateAvailable, false, "A build-date-only change does not claim a useful update");
   published = Buffer.from("unavailable");
   const failedCheck = await bank.checkForUpdate({ force: true });
+  assert.equal(failedCheck.checkingUpdate, false);
+  assert.deepEqual(await bank.checkForUpdate(), bank.status());
   assert.equal(failedCheck.updateAvailable, false, "A transient check failure leaves the last known update state alone");
   assert.ok(failedCheck.lastCheckedAt > 0, "A completed check records when it ran");
   assert.match(failedCheck.checkError, /参考库|JSON|unavailable/);
@@ -317,14 +324,15 @@ test("upstream update checks compare metadata without downloading chunks or repl
 test("refresh skips a stale first mirror and installs the exact snapshot advertised by the update check", async t => {
   const dir = await temporary(t), old = referenceFixture("2026-11-25T00:00:00Z", true), current = referenceFixture("2026-11-26T00:00:00Z", true), latest = referenceFixture("2026-11-27T00:00:00Z", true);
   const requests = [], server = createServer((req, res) => {
+    if (req.url === "/") { res.writeHead(204); res.end(); return; }
     requests.push(req.url);
     const fixture = req.url.startsWith("/old/") ? old : latest;
     if (req.url.endsWith("bundle.json")) res.end(fixture.bundle);
     else if (req.url.endsWith("fixture.zst")) res.end(fixture.compressed);
     else { res.writeHead(404); res.end(); }
   });
-  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-  const base = `http://127.0.0.1:${server.address().port}`, bank = new banks.FingerprintBank({ dir: join(dir, "bank"), source: [`${base}/old/`, `${base}/new/`] });
+  const base = await listenForFetch(server);
+  const bank = new banks.FingerprintBank({ dir: join(dir, "bank"), source: [`${base}/old/`, `${base}/new/`] });
   t.after(async () => { await bank.close(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
   await bank.init(); bank.current = await bank.install(current.cache, false);
   const checked = await bank.checkForUpdate({ force: true });

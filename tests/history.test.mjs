@@ -5,7 +5,23 @@ import { RunStore } from "../lib/store.mjs";
 import { Runner } from "../lib/runner.mjs";
 import { startTestServer as startServer, fakeGateway, temporary, waitFor, FIXTURE_HTML } from "./helpers.mjs";
 import { Scheduler } from "../lib/scheduler.mjs";
+import { historyBatches } from '../lib/history-groups.mjs';
 import { uiHarness } from "./ui-harness.mjs";
+
+test('daily sorting resolves each account once and keeps time, target and retry order', () => {
+  let reads = 0;
+  const scheduled = (account, hour, minute = '00') => ({
+    id: `${account}-${hour}-${minute}`, model: 'fixture/same', source: 'automatic',
+    scheduledAt: `2026-12-25T${hour}:00:00Z`, createdAt: `2026-12-25T${hour}:${minute}:00Z`,
+    get accountTarget() { reads++; return { mode: 'pinned', id: account }; }
+  });
+  const runs = [scheduled('second', '09'), scheduled('first', '10'), scheduled('first', '09'), scheduled('second', '10'), scheduled('first', '10', '01')];
+  const groups = historyBatches(runs, 'UTC');
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].targetIds.length, 2);
+  assert.deepEqual(groups[0].runs.map(run => run.id), ['second-10-00', 'first-10-01', 'first-10-00', 'second-09-00', 'first-09-00']);
+  assert.equal(reads, runs.length);
+});
 
 test('daily cancellation refreshes changed membership without stopping an unseen model', async () => {
   const createdAt = new Date().toISOString();
@@ -26,11 +42,44 @@ test('daily cancellation refreshes changed membership without stopping an unseen
   const row = await waitFor(() => ui.descendants(ui.elements.get('history-list')).find(item => item.className === 'history-row'));
   await row.fire('click');
   const cancel = ui.elements.get('history-cancel');
+  cancel.focus();
   await cancel.fire('click');
   assert.deepEqual(calls, [[records[0].id]]);
   assert.match(ui.elements.get('notice').textContent, /未取消.*已刷新/);
+  assert.ok(ui.document.activeElement === cancel, 'The changed daily membership still represents the selected history group');
   await cancel.fire('click');
   assert.deepEqual(new Set(calls[1]), new Set(records.map(run => run.id)));
+  assert.equal(ui.elements.get('notice').hidden, true);
+  assert.ok(ui.document.activeElement === ui.elements.get('history-preview-scroll'));
+});
+
+test('a delayed daily refresh cannot transfer a cancellation notice or focus to an unrelated selection', async () => {
+  const createdAt = '2026-12-24T12:00:00Z';
+  const records = ['one', 'two', 'three'].map((name, index) => ({ id: randomUUID(), model: `fixture/${name}`, source: 'automatic',
+    kind: 'candy', status: 'running', scheduledAt: index === 1 ? '2026-12-24T11:00:00Z' : createdAt, createdAt }));
+  const refresh = Promise.withResolvers(); let refreshing = false;
+  const ui = await uiHarness({ search: '?view=history', request: async (path, options) => {
+    if (path === 'api/events') return new Response(new ReadableStream());
+    if (path === 'api/bootstrap') return Response.json({ models: [], runs: records.slice(0, 2), defaultPrompt: 'test', batchCancel: true, candyAvailable: true });
+    if (path === 'api/runs') { refreshing = true; return refresh.promise; }
+    if (path === 'api/batches/cancel') {
+      if (JSON.parse(options.body).runIds.includes(records[0].id)) return Response.json({ error: '每日批次已变化' }, { status: 409 });
+      return Response.json({ runs: [{ ...records[1], status: 'cancelled' }] });
+    }
+    return Response.json({});
+  } });
+  const row = name => ui.descendants(ui.elements.get('history-list')).find(item => item.className === 'history-row' && item.title.includes(name));
+  await (await waitFor(() => row('fixture/one'))).fire('click');
+  const cancel = ui.elements.get('history-cancel'); cancel.focus();
+  const pending = cancel.fire('click'); await waitFor(() => refreshing);
+  await row('fixture/two').fire('click');
+  const scroll = ui.elements.get('history-preview-scroll'); scroll.focus();
+  refresh.resolve(Response.json({ runs: records })); await pending;
+  assert.ok(ui.document.activeElement === scroll);
+  await cancel.fire('click');
+  assert.match(ui.elements.get('notice').textContent, /未取消.*已刷新/);
+  await row('fixture/one').fire('click');
+  assert.equal(cancel.hidden, false);
 });
 
 test("daily history cancels running and queued models together even with a delayed first reply", async t => {
@@ -103,6 +152,20 @@ test("automatic history export and deletion require exactly the displayed daily 
   }
   const largeGroup = [...runIds, ...Array.from({ length: 72 * 24 }, () => randomUUID())];
   assert.equal((await post('api/batches/cancel', { runIds: largeGroup })).status, 409, 'Large daily groups must reach the membership check');
+  assert.equal((await post(cleanup, { mode: 'daily', runIds: largeGroup })).status, 409, 'Large daily cleanup requests must reach the membership check');
+  assert.equal((await post(exportPath, { runIds: largeGroup })).status, 409, 'Large daily export requests must reach the membership check');
+  assert.equal((await post('api/batches/save', { runIds: largeGroup })).status, 409, 'Large daily save requests must reach the membership check');
+  assert.equal((await post(exportPath, { oversized: 'x'.repeat(1024 * 1024) })).status, 413, 'Daily group request bodies stay capped at 1 MiB');
+  const fullDay = Array.from({ length: 840 * 24 }, () => randomUUID());
+  const snapshot = { mode: 'daily', runIds: fullDay, expectedProtectedIds: fullDay.slice(0, 7000) };
+  assert.ok(Buffer.byteLength(JSON.stringify(snapshot)) > 1024 * 1024);
+  assert.equal((await post(cleanup, snapshot)).status, 409, 'Protection metadata must fit alongside the full daily group');
+  const expectedProtectedIds = [...runIds, ...fullDay, ...Array.from({ length: 7000 }, () => randomUUID())];
+  assert.equal((await post(cleanup, { mode: 'all', expectedProtectedIds })).status, 409, 'Large protection snapshots still block a stale all request');
+  assert.equal((await post('api/batches/cancel', snapshot)).status, 413);
+  assert.equal((await post(exportPath, snapshot)).status, 413);
+  assert.equal((await post('api/batches/save', snapshot)).status, 413);
+  assert.equal((await post(cleanup, { mode: 'all', oversized: 'x'.repeat(2 * 1024 * 1024) })).status, 413);
   const deleted = await post(cleanup, { mode: "daily", runIds });
   assert.equal(deleted.status, 200);
   assert.deepEqual(new Set((await deleted.json()).removed), new Set(runIds));

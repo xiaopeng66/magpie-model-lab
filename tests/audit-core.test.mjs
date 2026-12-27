@@ -91,6 +91,18 @@ test("005: gateway query and fragment components are rejected before any request
   assert.equal(new Gateway({ url: "http://127.0.0.1:54321/base/v1///" }).url, "http://127.0.0.1:54321/base");
 });
 
+test("gateway credentials require HTTPS away from loopback", () => {
+  for (const url of ["http://gateway.example", "http://192.168.1.20:3425", "http://[2001:db8::20]:3425", "http://localhost.example:3425", "http://localhost.:3425"]) {
+    assert.throws(() => new Gateway({ url, key: "synthetic-gateway-key" }), error => error.status === 400 && /HTTPS/.test(error.message));
+  }
+  for (const url of ["http://127.0.0.1:3425", "http://localhost:3425", "http://[::1]:3425", "https://gateway.example"]) {
+    assert.doesNotThrow(() => new Gateway({ url, key: "synthetic-gateway-key" }));
+  }
+  for (const url of ["http://user@127.0.0.1:3425", "https://user@gateway.example"]) {
+    assert.throws(() => new Gateway({ url, key: "synthetic-gateway-key" }), error => error.status === 400);
+  }
+});
+
 test("010: task first response includes the wait for preceding fingerprint samples that failed before bytes", async t => {
   const store = new RunStore(await temporary(t)); await store.init();
   const gateway = gatewayFixture(), bank = { load: async () => ({ meta: { sha256: "a".repeat(64), builtAt: "fixture", sdkVersion: "0.2.0" },

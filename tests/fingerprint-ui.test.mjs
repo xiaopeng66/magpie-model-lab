@@ -228,10 +228,32 @@ test("reference refresh reports failure without a ready state and can be retried
   const ui = await uiHarness({ bootstrap: { ...boot(), bankStatus: ready }, detail: details,
     bank: () => { if (++calls === 1) throw new Error("Download unavailable"); return ready; } });
   await waitFor(() => ui.descendants(ui.elements.get("model-list"), "input").length);
-  await ui.elements.get("fingerprint-tab").fire("click"); await ui.elements.get("bank-refresh").fire("click");
-  assert.equal(ui.elements.get("bank-status").dataset.state, "error"); assert.equal(ui.elements.get("bank-refresh").disabled, false);
-  await ui.elements.get("bank-refresh").fire("click"); assert.equal(calls, 2);
+  await ui.elements.get("fingerprint-tab").fire("click");
+  const refresh = ui.elements.get("bank-refresh"); refresh.focus();
+  const first = refresh.fire("click");
+  assert.ok(ui.document.activeElement === ui.elements.get("bank-status"), "Keyboard focus must survive while the button is disabled");
+  await first;
+  assert.equal(ui.elements.get("bank-status").dataset.state, "error"); assert.equal(refresh.disabled, false);
+  assert.ok(ui.document.activeElement === refresh);
+  await refresh.fire("click"); assert.equal(calls, 2);
+  assert.ok(ui.document.activeElement === refresh);
   assert.equal(ui.elements.get("bank-status").dataset.state, "ready"); assert.equal(ui.elements.get("notice").hidden, true);
+});
+
+test("delayed bank refresh does not clear an unrelated notice or reclaim focus from another tab", async context => {
+  let complete;
+  const ui = await uiHarness({ bootstrap: boot(), bank: () => new Promise(resolve => { complete = resolve; }) });
+  context.after(() => ui.closeStream());
+  await waitFor(() => ui.descendants(ui.elements.get("model-list"), "input").length);
+  await ui.elements.get("fingerprint-tab").fire("click");
+  const refresh = ui.elements.get("bank-refresh"); refresh.focus();
+  const pending = refresh.fire("click"); await waitFor(() => complete);
+  const tab = ui.elements.get("history-tab"); tab.focus(); await tab.fire("click");
+  ui.event("queue-error", { error: "队列仍需检查" });
+  await waitFor(() => ui.elements.get("notice").textContent === "队列仍需检查");
+  complete({ state: "ready" }); await pending;
+  assert.ok(ui.document.activeElement === tab);
+  assert.equal(ui.elements.get("notice").textContent, "队列仍需检查");
 });
 
 test("reopening fingerprint details retries a failed read without resampling", async () => {
@@ -314,6 +336,9 @@ test("reference updates and cached account loading are explicit and per-model ac
   const pin = ui.elements.get("fp-pin"); pin.checked = true; await pin.fire("change"); assert.deepEqual(accountCalls, [1]);
   const account = ui.descendants(ui.elements.get("selected-models"), "input").find(item => item.attributes["aria-label"]?.includes("固定账号")); assert.ok(account);
   account.value = "北冥"; await account.fire("input"); ui.elements.get("provider").value = "fixture"; await ui.elements.get("provider").fire("change");
+  const label = ui.descendants(ui.elements.get("selected-models"), "label").find(item => item.querySelector("input")?.value === "北冥");
+  assert.ok(label && !label.hidden && label.textContent.includes("固定账号 ID"), "A filled account still needs a visible label");
+  assert.match(label.querySelector("input").getAttribute("aria-label"), /固定账号 ID/);
   ui.elements.get("fp-strict").checked = true; ui.elements.get("fp-api").value = "messages";
   await ui.elements.get("generate").fire("click");
   assert.equal(creates[0].models[0].account, "北冥"); assert.equal(creates[0].strict, true); assert.equal(creates[0].api, "messages");

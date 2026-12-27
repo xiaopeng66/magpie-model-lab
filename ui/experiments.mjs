@@ -1,4 +1,5 @@
 import { repetitionCount } from '../lib/experiments.mjs';
+import { nonnegativeInteger } from '../lib/test-parameters.mjs';
 import { readRunTarget } from '../lib/targets.mjs';
 import { actualRunApi } from '../lib/api-protocol.mjs';
 import { clientConditions } from '../lib/request-plan.mjs';
@@ -20,7 +21,7 @@ export function repeatedResultGroups(records) {
 export function createExperimentControls({ $, kind, targetCount }) {
   let enabled = false;
   const countFor = () => {
-    const count = repetitionCount({ count: Number($('repeat-count').value) }), total = targetCount() * count * (kind() === 'fingerprint' ? 3 : 1);
+    const count = repetitionCount({ count: nonnegativeInteger($('repeat-count').value) }), total = targetCount() * count * (kind() === 'fingerprint' ? 3 : 1);
     if (!Number.isSafeInteger(total)) throw new Error('本批请求数量超出可精确计算的范围，请减少目标或重复次数');
     return count;
   };

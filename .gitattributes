@@ -1,2 +1,4 @@
 vendor/gifenc/CopyGif.ps1 -text
+vendor/json-save/SaveFile.ps1 -text
 vendor/json-save/SaveJson.exe binary
+tools/docker-start.sh text eol=lf

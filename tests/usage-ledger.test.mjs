@@ -14,9 +14,14 @@ import { UsageLedger } from '../lib/usage-ledger.mjs';
 const oldLimits = { enabled: true, timeZone: 'UTC', activation: 'now', requests: 1, tokens: 1,
   providers: { fixture: { requests: 1, tokens: 1 } }, accounts: { '["fixture","a"]': { requests: 1, tokens: 1 } } };
 const request = (provider = 'fixture', accountId = 'a') => ({ physicalRequestId: randomUUID(), runId: randomUUID(), provider, accountId });
-async function ledger(t, clock = () => Date.parse('2026-11-23T10:00:00Z')) {
-  const dir = await temporary(t), usage = new UsageLedger(dir, { now: clock, timeZone: 'UTC', policy: () => oldLimits });
+async function ledger(t, clock = () => Date.parse('2026-11-23T10:00:00Z'), timeZone = 'UTC') {
+  const dir = await temporary(t), usage = new UsageLedger(dir, { now: clock, timeZone, policy: () => oldLimits });
   await usage.init(); t.after(() => usage.close()); return { dir, usage };
+}
+async function occupiedBytes(dir) {
+  const current = await fs.stat(join(dir, '.budgets/state.json'));
+  const previous = await fs.stat(join(dir, '.budgets/state.previous.json'));
+  return Math.max(current.size, previous.size);
 }
 async function issue(usage, input = request(), tokens = 30) {
   const { reservation } = await usage.reserve(input);
@@ -39,6 +44,164 @@ test('restart settles interrupted entries once and leaves completed timestamps u
   const reopen = async () => { at += 60000; const reopened = new UsageLedger(dir, { now: () => at, timeZone: 'UTC' }); await reopened.init(); await reopened.close(); return JSON.parse(await readFile(path)); };
   const once = await reopen(); assert.equal(once.entries[done.physicalRequestId].settledAt, before.entries[done.physicalRequestId].settledAt);
   assert.equal(once.entries[pending.physicalRequestId].possibleUnsent, true); assert.deepEqual(await reopen(), once);
+});
+
+test('a completed request whose settlement write hits the size limit is later archived', async t => {
+  let at = Date.parse('2026-11-23T10:00:00Z'); const { dir, usage } = await ledger(t, () => at), pending = request();
+  await usage.reserve(pending); await usage.start(pending.physicalRequestId); await usage.markStarted(pending.physicalRequestId);
+  const maxBytes = usage.file.maxBytes; usage.file.maxBytes = await occupiedBytes(dir);
+  at += 25 * 86400000;
+  try { await assert.rejects(usage.complete(pending.physicalRequestId), error => error.status === 413); }
+  finally { usage.file.maxBytes = maxBytes; }
+  assert.equal(usage.recoveryError, '');
+  await usage.reserve(request());
+  const saved = JSON.parse(await readFile(join(dir, '.budgets/state.json'), 'utf8'));
+  assert.equal(Object.hasOwn(saved.entries, pending.physicalRequestId), false);
+  assert.equal(saved.archive.requests, 1);
+});
+
+test('startup size rejection can compact interrupted requests after retention without another restart', async t => {
+  let at = Date.parse('2026-11-23T10:00:00Z'); const { dir, usage } = await ledger(t, () => at);
+  await issue(usage);
+  const pending = request(); await usage.reserve(pending); await usage.start(pending.physicalRequestId); await usage.markStarted(pending.physicalRequestId);
+  const maxBytes = await occupiedBytes(dir);
+  await usage.close();
+
+  at += 60 * 60000;
+  const restored = new UsageLedger(dir, { now: () => at, timeZone: 'UTC' }); restored.file.maxBytes = maxBytes;
+  t.after(() => restored.close()); await restored.init();
+  assert.equal(restored.recoveryError, '');
+
+  at += 4 * 86400000;
+  await issue(restored, request());
+  const saved = JSON.parse(await readFile(join(dir, '.budgets/state.json'), 'utf8'));
+  assert.equal(Object.hasOwn(saved.entries, pending.physicalRequestId), false);
+  assert.equal(saved.archive.requests, 2);
+});
+
+async function interruptedLedger(context) {
+  let at = Date.parse('2026-11-23T10:00:00Z');
+  const { dir, usage } = await ledger(context, () => at);
+  const reserved = request(), starting = request(), started = request();
+  for (const input of [reserved, starting, started]) await usage.reserve(input);
+  await usage.start(starting.physicalRequestId);
+  await usage.start(started.physicalRequestId);
+  await usage.markStarted(started.physicalRequestId);
+  await usage.observe(started.physicalRequestId, { total_tokens: 24 }, 1);
+  await usage.close();
+  const path = join(dir, '.budgets/state.json'), original = await readFile(path);
+  const restored = new UsageLedger(dir, { now: () => at, timeZone: 'UTC' });
+  context.after(() => restored.close());
+  restored.file.maxBytes = await occupiedBytes(dir);
+  await restored.init();
+  assert.equal(restored.recoveryError, '');
+  await assert.rejects(restored.reserve(request()), error => error.status === 413);
+  assert.deepEqual(await readFile(path), original);
+  return { path, restored, reserved, starting, started, advance: elapsed => { at += elapsed; } };
+}
+
+test('startup size rejection retries every interrupted state without counting unsent reservations', async context => {
+  const { path, restored, advance } = await interruptedLedger(context);
+  advance(72 * 3600000 + 1);
+  const fresh = await issue(restored);
+  const saved = JSON.parse(await readFile(path));
+  assert.deepEqual(Object.keys(saved.entries), [fresh.physicalRequestId]);
+  assert.deepEqual(saved.archive, { requests: 2, tokens: 24, knownUsage: 1, unknownUsage: 1, usageNeedsReview: 0, possibleUnsent: 1 });
+  await restored.reserve(request());
+  assert.deepEqual(JSON.parse(await readFile(path)).archive, saved.archive);
+});
+
+test('interrupted usage keeps its uncertainty visible until and after an early capacity retry', async context => {
+  const { path, restored, reserved, starting, started, advance } = await interruptedLedger(context);
+  assert.equal(restored.summary().knownRequests, 2);
+  assert.equal(restored.summary().possibleUnsent, 1);
+  restored.file.maxBytes *= 2;
+  await assert.rejects(restored.start(reserved.physicalRequestId), error => error.status === 409);
+  advance(60000);
+  await restored.reserve(request());
+  const saved = JSON.parse(await readFile(path));
+  assert.equal(saved.entries[reserved.physicalRequestId].state, 'released');
+  assert.equal(saved.entries[starting.physicalRequestId].possibleUnsent, true);
+  assert.equal(saved.entries[started.physicalRequestId].settledAt, '2026-11-23T10:00:00.000Z');
+  assert.equal(restored.summary().possibleUnsent, 1);
+});
+
+test('a release rejected when the revision grows is retried without expiring other live reservations', async context => {
+  let at = Date.parse('2026-11-23T10:00:00Z');
+  const { dir, usage } = await ledger(context, () => at);
+  const inputs = Array.from({ length: 9 }, () => request());
+  for (const input of inputs) await usage.reserve(input);
+  const path = join(dir, '.budgets/state.json');
+  usage.file.maxBytes = (await readFile(path)).length;
+  await assert.rejects(usage.release(inputs[0].physicalRequestId), error => error.status === 413);
+  at += 4 * 86400000;
+  usage.file.maxBytes *= 2;
+  await usage.reserve(request());
+  const saved = JSON.parse(await readFile(path));
+  assert.equal(Object.hasOwn(saved.entries, inputs[0].physicalRequestId), false);
+  for (const input of inputs.slice(1)) assert.equal(saved.entries[input.physicalRequestId].state, 'reserved');
+  assert.equal(saved.archive.requests, 0);
+});
+
+async function startAtCapacity(dir, usage) {
+  const input = request();
+  for (let index = 0; index < 7; index++) await usage.reserve(request());
+  await usage.reserve(input); await usage.start(input.physicalRequestId);
+  assert.equal(usage.file.data.revision, 9);
+  usage.file.maxBytes = await occupiedBytes(dir);
+  return input.physicalRequestId;
+}
+
+test('a full ledger records the actual midnight fetch even when the revision grows', async context => {
+  let at = Date.parse('2026-11-01T03:59:59.900Z');
+  const timeZone = 'America/New_York', now = () => at;
+  const { dir, usage } = await ledger(context, now, timeZone);
+  const maxBytes = usage.file.maxBytes, id = await startAtCapacity(dir, usage);
+  at += 200;
+  await usage.markStarted(id);
+  await usage.observe(id, { total_tokens: 27 }, 1);
+  await assert.rejects(usage.release(id), error => error.status === 409);
+  await assert.rejects(usage.complete(id), error => error.status === 413);
+  usage.file.maxBytes = maxBytes;
+  at += 25 * 3600000 - 200;
+  await usage.complete(id); await usage.close();
+  const saved = JSON.parse(await readFile(join(dir, '.budgets/state.json'))).entries[id];
+  assert.equal(saved.day, '2026-11-01');
+  assert.equal(saved.startedAt, '2026-11-01T04:00:00.100Z');
+  assert.equal(saved.settledAt, '2026-11-01T04:00:00.100Z');
+  const restored = new UsageLedger(dir, { now, timeZone });
+  context.after(() => restored.close()); await restored.init();
+  assert.equal(restored.summary().knownRequests, 1);
+  assert.equal(restored.summary().tokens, 27);
+  assert.equal(restored.summary().possibleUnsent, 0);
+  at += 200;
+  assert.equal(restored.summary().knownRequests, 0);
+});
+
+test('a full ledger persists cancellation after preflight instead of counting it on restart', async context => {
+  let at = Date.parse('2026-11-23T10:00:00Z');
+  const { dir, usage } = await ledger(context, () => at);
+  const id = await startAtCapacity(dir, usage);
+  await usage.release(id); await usage.release(id); await usage.close();
+  const restored = new UsageLedger(dir, { now: () => at, timeZone: 'Asia/Shanghai' });
+  restored.file.maxBytes = usage.file.maxBytes;
+  context.after(() => restored.close()); await restored.init();
+  assert.equal(restored.recoveryError, '');
+  assert.equal(restored.summary().knownRequests, 0);
+  at += 4 * 86400000;
+  await restored.reserve(request()); await restored.reserve(request());
+  const saved = JSON.parse(await readFile(join(dir, '.budgets/state.json')));
+  assert.equal(Object.hasOwn(saved.entries, id), false);
+  assert.equal(saved.archive.requests, 0);
+  assert.equal(saved.archive.possibleUnsent, 0);
+});
+
+test('compaction keeps an old request whose completion has not been confirmed', async t => {
+  let at = Date.parse('2026-11-23T10:00:00Z'); const { usage } = await ledger(t, () => at), pending = request();
+  await usage.reserve(pending); await usage.start(pending.physicalRequestId); await usage.markStarted(pending.physicalRequestId);
+  at += 25 * 86400000; await usage.reserve(request());
+  const entry = usage.file.data.entries[pending.physicalRequestId];
+  assert.ok(entry); assert.equal(entry.state, 'started'); assert.equal(entry.settledAt, undefined);
 });
 
 test('a refused recovery write keeps history available and blocks manual and scheduled generation until restart', async t => {

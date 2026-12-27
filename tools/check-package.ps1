@@ -1,19 +1,20 @@
-param([Parameter(Mandatory=$true)][string]$Archive, [switch]$VerifyOnly, [switch]$RequireWindowsSignatures)
+param([Parameter(Mandatory=$true)][string]$Archive, [switch]$VerifyOnly, [switch]$RequireWindowsSignatures, [switch]$RuntimeOnly)
 $ErrorActionPreference = 'Stop'
 $pelicanRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $pelicanArchive = [System.IO.Path]::GetFullPath($Archive)
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $pelicanVendor = Join-Path $pelicanRoot 'vendor'
 $pelicanHelperHashes = Get-Content -LiteralPath (Join-Path $pelicanVendor 'windows-helpers.json') -Raw -Encoding UTF8 | ConvertFrom-Json
-foreach ($helper in @('json-save/SaveJson.exe', 'gifenc/CopyGif.ps1')) {
+foreach ($helper in @('json-save/SaveFile.ps1', 'gifenc/CopyGif.ps1')) {
   $actual = (Get-FileHash -LiteralPath (Join-Path $pelicanVendor $helper) -Algorithm SHA256).Hash.ToLowerInvariant()
   if ($pelicanHelperHashes.$helper -cne $actual) { throw "Windows helper checksum mismatch: $helper" }
 }
 if ($RequireWindowsSignatures) { & (Join-Path $PSScriptRoot 'sign-windows-helpers.ps1') -VerifyOnly }
 $pelicanExpected = @{}
 . (Join-Path $PSScriptRoot 'package-files.ps1')
-foreach ($pelicanFile in Get-LabPackageFile $pelicanRoot) {
+foreach ($pelicanFile in Get-LabPackageFile $pelicanRoot -RuntimeOnly:$RuntimeOnly) {
   $pelicanName = $pelicanFile.FullName.Substring($pelicanRoot.Length + 1).Replace('\','/')
+  if ($pelicanName -match '(?i)\.exe$') { throw "Executable files are not allowed in package: $pelicanName" }
   $pelicanExpected[$pelicanName] = (Get-FileHash -LiteralPath $pelicanFile.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 $pelicanZip = [System.IO.Compression.ZipFile]::OpenRead($pelicanArchive)
@@ -23,6 +24,7 @@ try {
   foreach ($pelicanEntry in $pelicanZip.Entries) {
     if (-not $pelicanEntry.Name) { continue }
     $pelicanName = $pelicanEntry.FullName.Replace('\','/')
+    if ($pelicanName -match '(?i)\.exe$') { throw "Executable files are not allowed in package: $pelicanName" }
     if (-not $pelicanExpected.ContainsKey($pelicanName)) { throw "Unexpected archive entry: $pelicanName" }
     $pelicanStream = $pelicanEntry.Open()
     try { $pelicanDigest = [BitConverter]::ToString($pelicanAlgorithm.ComputeHash($pelicanStream)).Replace('-','').ToLowerInvariant() }

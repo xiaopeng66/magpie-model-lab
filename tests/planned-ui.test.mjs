@@ -130,13 +130,64 @@ test('losing the final simulatable target keeps submission blocked and offers an
   assert.equal(get('client-environment').value, 'match');
   assert.equal(get('use-match').hidden, false);
   assert.equal(get('use-match').textContent, '改为标准 API');
+  assert.equal(get('client-count').textContent, '本批不会发送');
+  assert.doesNotMatch(get('client-groups').textContent, /标准 API|份/);
   await start();
   assert.equal(calls.length, 0, 'an unavailable match plan must not submit');
 
   await get('use-match').fire('click');
   assert.equal(get('client-environment').value, 'standard');
   assert.equal(get('client-problem').hidden, true);
+  assert.equal(get('form-error').hidden, true);
   assert.match(get('client-groups').textContent, /网关R标准 API/);
+});
+
+test('an incompatible fixed client never looks like a planned standard fallback and recovers after explicit correction', async () => {
+  const direct = { ...models[0], routes: { gateway: true, apis: ['responses', 'messages'], clients: ['codex', 'claude'] } };
+  const { ui, get, edit, start, calls } = await setup(() => { throw Error('unexpected request'); }, { models: [direct] });
+  await get('fingerprint-tab').fire('click');
+  await edit('client-environment', 'codex');
+  await edit('client-compare', true);
+  assert.match(get('client-groups').textContent, /Codex.*标准 API 对照/);
+  await edit('fp-api', 'messages');
+  assert.equal(get('client-count').textContent, '本批不会发送');
+  assert.match(get('client-groups').textContent, /直连M.*不发送/);
+  assert.doesNotMatch(get('client-groups').textContent, /标准 API|份/);
+  assert.doesNotMatch(get('client-reasons').textContent, /记入实验室/);
+  for (const id of ['selected-models', 'model-list']) {
+    const badge = ui.descendants(get(id)).find(element => element.className === 'route-badge');
+    assert.match(badge.title, /Messages.*本批不会发送/);
+    assert.doesNotMatch(badge.title, /标准 API/);
+  }
+  await start();
+  assert.equal(calls.length, 0);
+  await get('use-match').fire('click');
+  assert.match(get('client-groups').textContent, /直连MClaude Code1 份/);
+  assert.match(get('client-count').textContent, /1 份.*3 次/);
+  assert.equal(get('client-compare').checked, false);
+});
+
+test('one incompatible target blocks the entire estimate even for a capable paired target', async () => {
+  const { get, edit, start, calls } = await setup(() => { throw Error('unexpected request'); });
+  await get('fingerprint-tab').fire('click');
+  await edit('client-environment', 'codex');
+  assert.equal(get('client-count').textContent, '本批不会发送');
+  assert.doesNotMatch(get('client-groups').textContent, /份|标准 API|Codex/);
+  assert.doesNotMatch(get('client-extra').textContent, /每轮可追加/);
+  assert.equal(get('client-compare').disabled, true);
+  await start();
+  assert.equal(calls.length, 0);
+});
+
+test('a tier changed without a change event is checked even when the route and counts stay the same', async () => {
+  const direct = { ...models[0], nativeEndpoints: ['gemini'], routes: { gateway: true, apis: ['gemini'], clients: ['antigravity'] } };
+  const { get, start, calls } = await setup(() => Response.json({}, { status: 400 }), { models: [direct] });
+  await get('fingerprint-tab').fire('click');
+  get('fp-tier').value = 'ultrafast';
+  await start();
+  assert.equal(calls.length, 0);
+  assert.match(get('form-error').textContent, /Gemini 不支持 ultrafast/);
+  assert.equal(get('client-count').textContent, '本批不会发送');
 });
 
 test('a Gemini service tier error does not suggest changing the client environment as a remedy', async () => {
@@ -151,6 +202,7 @@ test('a Gemini service tier error does not suggest changing the client environme
   await start(); assert.equal(calls.length, 0);
   await edit('fp-tier', 'default');
   assert.equal(get('client-problem').hidden, true);
+  assert.equal(get('form-error').hidden, true);
   assert.equal(get('use-match').hidden, true);
 });
 
@@ -169,6 +221,7 @@ test('an unavailable pinned protocol does not suggest standard API when the same
   await start(); assert.equal(calls.length, 0);
   await edit('generation-api', 'responses');
   assert.equal(get('client-problem').hidden, true);
+  assert.equal(get('form-error').hidden, true);
   assert.match(get('client-groups').textContent, /直连RCodex/);
 });
 
@@ -343,6 +396,7 @@ test('the page freezes a mixed comparison and checks a lost response without res
   const request = calls[0].body;
   assert.equal(request.planDigest, planRequests(request, models).planDigest);
   assert.deepEqual(calls[1].body, { operationId: request.operationId });
+  await edit('client-environment', 'standard');
   assert.match(get('form-error').textContent, /发送状态待核对/);
   assert.equal(get('check-history').hidden, false);
   assert.equal(get('generate').disabled, true);

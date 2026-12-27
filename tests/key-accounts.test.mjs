@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { rm, symlink, writeFile } from 'node:fs/promises';
+import { open, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { temporary } from './helpers.mjs';
 
@@ -193,4 +193,54 @@ test('credential metadata files reject symbolic links instead of following files
   result = await env.read();
   assert.deepEqual(result.accounts, []);
   assert.ok(result.warning);
+});
+
+test('credential metadata reader rejects a regular-file replacement between lstat and open', async t => {
+  const directory = await temporary(t);
+  const file = join(directory, 'config.json');
+  const original = join(directory, 'original.json');
+  const replacement = join(directory, 'replacement.json');
+  await writeFile(file, JSON.stringify({ value: 'original' }));
+  await writeFile(replacement, JSON.stringify({ value: 'replacement' }));
+
+  const replaceBeforeOpen = async (path, flags) => {
+    await rename(file, original);
+    await rename(replacement, file);
+    return open(path, flags);
+  };
+  await assert.rejects(module.readJSON(file, 4096, false, replaceBeforeOpen), /Config changed while opening/);
+});
+
+test('direct supplier credentials reject remote HTTP and endpoint userinfo while allowing loopback HTTP and remote HTTPS', async t => {
+  const env = await fixture(t, [{ id: 'fixture', key: primaryKey, chat: 'http://supplier.example/v1' }]);
+  const model = { id: 'fixture/model', provider: 'fixture' };
+  const transport = new module.LocalDirectTransport({ url, configDir: env.configDir });
+
+  await transport.refresh([model]);
+  assert.equal(transport.capabilities(model.id), null);
+  assert.equal(transport.reason(model.id), 'endpoint');
+
+  for (const chat of [
+    'http://[2001:db8::20]/v1',
+    'http://localhost.example/v1',
+    'http://localhost./v1',
+    'http://[::ffff:127.0.0.1]/v1',
+  ]) {
+    await env.save([{ id: 'fixture', key: primaryKey, chat }]);
+    await transport.refresh([model]);
+    assert.equal(transport.capabilities(model.id), null, chat);
+    assert.equal(transport.reason(model.id), 'endpoint', chat);
+  }
+
+  await env.save([{ id: 'fixture', key: primaryKey, chat: 'http://127.0.0.1:4545/v1' }]);
+  await transport.refresh([model]);
+  assert.equal(transport.capabilities(model.id).apis.includes('chat_completions'), true);
+
+  await env.save([{ id: 'fixture', key: primaryKey, chat: 'https://user@supplier.example/v1' }]);
+  await transport.refresh([model]);
+  assert.equal(transport.capabilities(model.id), null);
+
+  await env.save([{ id: 'fixture', key: primaryKey, chat: 'https://supplier.example/v1' }]);
+  await transport.refresh([model]);
+  assert.equal(transport.capabilities(model.id).apis.includes('chat_completions'), true);
 });

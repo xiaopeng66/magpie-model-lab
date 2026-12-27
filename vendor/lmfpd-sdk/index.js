@@ -203,9 +203,6 @@ function generateChallenges(count = 3, usedLengths = []) {
   });
 }
 
-// shared/detect-request.ts
-import { stripVTControlCharacters } from "node:util";
-
 // shared/completion-request.ts
 var SERVICE_TIERS = ["flex", "default", "fast", "ultrafast"];
 var serviceTierField = (format) => format === "anthropic" ? "speed" : "service_tier";
@@ -308,90 +305,6 @@ function orderedBlockFeature(numbers) {
   return pieces;
 }
 
-// shared/throughput.ts
-var MIN_WINDOW_MS = 250;
-var MIN_EVENTS = 4;
-var MIN_TOKENS = 16;
-var USAGE_RATIO = [0.5, 2];
-var USAGE_GRACE_MS = 1500;
-async function readBefore(reader, deadline) {
-  if (deadline === Infinity)
-    return reader.read();
-  let clear = () => {};
-  const expired = new Promise((resolve) => {
-    const timer = setTimeout(resolve, Math.max(0, deadline - performance.now()));
-    clear = () => clearTimeout(timer);
-  });
-  try {
-    return await Promise.race([reader.read(), expired]);
-  } finally {
-    clear();
-  }
-}
-function estimateTokens(text) {
-  let tokens = 0;
-  for (const [part] of text.matchAll(/ ?\p{L}+|\p{N}+|\s+|[^\s\p{L}\p{N}]+/gu)) {
-    tokens += /\p{N}/u.test(part) ? Math.ceil(part.length / 3) : /\p{L}/u.test(part) ? Math.ceil(part.length / 4) : 1;
-  }
-  return tokens;
-}
-function outputUsage(value) {
-  const usage = value && typeof value === "object" ? value : {};
-  const output = usage.completion_tokens ?? usage.output_tokens;
-  if (typeof output !== "number" || output <= 0)
-    return;
-  const reasoning = (usage.completion_tokens_details ?? usage.output_tokens_details)?.reasoning_tokens;
-  return { output, reasoning: typeof reasoning === "number" ? reasoning : undefined };
-}
-function throughputMeter(startedAt = performance.now()) {
-  let text = "", events = 0, reasoningAt, firstAt = 0, firstLength = 0, lastAt = 0;
-  return {
-    reasoning() {
-      reasoningAt ??= performance.now();
-    },
-    update(value) {
-      if (value.length <= text.length)
-        return;
-      const now = performance.now();
-      if (!events) {
-        firstAt = now;
-        firstLength = value.length;
-      }
-      text = value;
-      lastAt = now;
-      events++;
-    },
-    result(usage) {
-      if (!events)
-        return;
-      const ttftMs = firstAt - startedAt;
-      const total = estimateTokens(text), share = (total - estimateTokens(text.slice(0, firstLength))) / total;
-      const reported = outputUsage(usage), covers = (count) => count >= USAGE_RATIO[0] * total;
-      const plausible = (count) => covers(count) && count <= USAGE_RATIO[1] * total;
-      let tokens = total * share, windowMs = lastAt - firstAt, estimated = true;
-      if (reported?.reasoning !== undefined) {
-        const visible = reported.output - reported.reasoning;
-        if (plausible(visible)) {
-          tokens = visible * share;
-          estimated = false;
-        }
-      } else if (reported && reasoningAt !== undefined && reasoningAt < firstAt) {
-        if (covers(reported.output)) {
-          tokens = reported.output;
-          windowMs = lastAt - reasoningAt;
-          estimated = false;
-        }
-      } else if (reported && plausible(reported.output)) {
-        tokens = reported.output * share;
-        estimated = false;
-      }
-      if (events < MIN_EVENTS || windowMs < MIN_WINDOW_MS || tokens < MIN_TOKENS)
-        return { ttftMs };
-      return { ttftMs, tokensPerSecond: tokens * 1000 / windowMs, ...estimated ? { estimated } : {} };
-    }
-  };
-}
-
 // shared/detect-request.ts
 function requestEndpoint(config) {
   let url;
@@ -412,16 +325,6 @@ function requestEndpoint(config) {
   return url.href;
 }
 var minimumNumbers = (expected) => Math.max(80, Math.ceil(expected * 0.55));
-var acceptedSample = (sample) => sample.state === "complete" || sample.state === "truncated";
-var cleanText = (value) => stripVTControlCharacters(value).replace(/[\x00-\x1f\x7f-\x9f]/g, " ");
-function errorMessage(error, key = "") {
-  const message = error instanceof Error ? error.message : String(error);
-  return cleanText(key ? message.replaceAll(key, "[REDACTED]") : message).slice(0, 500);
-}
-var record = (value) => value !== null && typeof value === "object" && !Array.isArray(value) ? value : {};
-var items = (value) => Array.isArray(value) ? value.map(record) : [];
-var string = (value) => typeof value === "string" ? value : "";
-var responseText = (data) => items(data.output).filter((item) => item.type === "message").flatMap((item) => items(item.content)).filter((part) => part.type === "output_text").map((part) => string(part.text)).join("");
 function buildDetectRequest(config, prompt) {
   const headers = {
     "Content-Type": "application/json",
@@ -443,256 +346,6 @@ function buildDetectRequest(config, prompt) {
       body.stream_options = { include_usage: true };
   }
   return { url: requestEndpoint(config), headers, body };
-}
-async function requestSample(options, challenge, signal, update) {
-  const { config } = options;
-  const controller = new AbortController;
-  const combined = AbortSignal.any([signal, controller.signal]);
-  const sample = {
-    state: "waiting",
-    text: "",
-    rawText: "",
-    count: 0,
-    expectedCount: challenge.expected_count,
-    startedAt: Date.now()
-  };
-  let timedOut = false;
-  const timer = options.timeoutMs > 0 ? setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, options.timeoutMs) : undefined;
-  let reader;
-  let finish = "", terminal = false, truncated = false, raw = "", usage;
-  let meter;
-  const report = () => update({ ...sample });
-  const metadata = (data) => {
-    if (typeof data.model === "string")
-      sample.responseModel = data.model;
-    if (typeof data.id === "string")
-      sample.responseId = data.id;
-    if (data.usage)
-      usage = { ...usage, ...record(data.usage) };
-  };
-  const acceptText = (text, final = false) => {
-    sample.rawText = text;
-    const numbers = parseNumbers(final ? text : text.replace(/[+\-\u2212]?(?:\d+\.?\d*|\.\d+)(?:[eE][+\-]?\d*)?$/, ""));
-    sample.count = numbers.length;
-    sample.text = text;
-    if (!options.strict && numbers.length >= challenge.expected_count) {
-      sample.text = numbers.slice(0, challenge.expected_count).join(", ");
-      sample.count = challenge.expected_count;
-      truncated = !final || numbers.length > challenge.expected_count;
-    }
-    report();
-  };
-  const appendText = (part) => {
-    raw += part;
-    meter?.update(raw);
-    if (!truncated)
-      acceptText(raw);
-  };
-  const upstreamError = (data) => {
-    if (data.error || data.type === "error") {
-      throw new Error(`Upstream error: ${string(data.error?.message) || string(data.message) || string(data.error) || "Request failed."}`);
-    }
-  };
-  const event = (frame) => {
-    const payload = frame.split(/\r\n|\r|\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).replace(/^ /, "")).join(`
-`);
-    if (!payload)
-      return;
-    if (payload.trim() === "[DONE]") {
-      terminal = true;
-      return;
-    }
-    let data;
-    try {
-      data = record(JSON.parse(payload));
-    } catch {
-      throw new Error("The SSE response contains invalid JSON.");
-    }
-    upstreamError(data);
-    metadata(data);
-    if (config.format === "openai") {
-      const choice = items(data.choices).find((choice) => choice.index === 0) ?? items(data.choices)[0];
-      if (choice?.delta?.refusal)
-        throw new Error("The model refused the request.");
-      if (choice?.delta?.reasoning_content || choice?.delta?.reasoning)
-        meter?.reasoning();
-      if (choice?.finish_reason)
-        finish = string(choice.finish_reason);
-      if (typeof choice?.delta?.content === "string")
-        appendText(choice.delta.content);
-    } else if (config.format === "anthropic") {
-      if (data.type === "message_start")
-        metadata(record(data.message));
-      if (["thinking", "redacted_thinking"].includes(data.content_block?.type) || data.delta?.type === "thinking_delta")
-        meter?.reasoning();
-      if (data.type === "content_block_start" && data.content_block?.type === "text")
-        appendText(string(data.content_block.text));
-      if (data.type === "content_block_delta" && data.delta?.type === "text_delta")
-        appendText(string(data.delta.text));
-      if (data.type === "message_delta")
-        finish = string(data.delta?.stop_reason) || finish;
-      if (data.type === "message_stop")
-        terminal = true;
-    } else {
-      if (data.type === "response.created" || data.type === "response.in_progress")
-        metadata(record(data.response));
-      if (string(data.type).startsWith("response.reasoning"))
-        meter?.reasoning();
-      if (data.type === "response.output_text.delta")
-        appendText(string(data.delta));
-      if (data.type === "response.output_text.done" && !sample.rawText)
-        acceptText(string(data.text), true);
-      if (data.type === "response.output_item.done" && !sample.rawText) {
-        acceptText(responseText({ output: [data.item] }), true);
-      }
-      if (data.type === "response.refusal.delta")
-        throw new Error("The model refused the request.");
-      if (data.type === "response.completed") {
-        const response = record(data.response);
-        metadata(response);
-        terminal = true;
-        finish = string(response.status) || "completed";
-        const full = responseText(response);
-        if (full && !truncated)
-          acceptText(full, true);
-      }
-      if (data.type === "response.failed" || data.type === "response.incomplete") {
-        throw new Error(`Responses request did not complete: ${string(data.response?.error?.message) || string(data.response?.incomplete_details?.reason) || data.type}.`);
-      }
-    }
-    if (["refusal", "content_filter"].includes(finish))
-      throw new Error("The model refused the request.");
-  };
-  report();
-  try {
-    combined.throwIfAborted();
-    const { url, headers, body } = buildDetectRequest(config, challenge.prompt);
-    const init = {
-      method: "POST",
-      headers,
-      body: JSON.stringify(body),
-      signal: combined,
-      redirect: "error",
-      timeout: false
-    };
-    const requestStartedAt = performance.now();
-    const response = await fetch(url, init);
-    if (!response.ok) {
-      const body = await response.text();
-      let detail = body;
-      try {
-        const data = record(JSON.parse(body));
-        detail = string(data.error?.message) || string(data.message) || body;
-      } catch {}
-      throw new Error(`HTTP ${response.status}: ${detail || response.statusText}`);
-    }
-    if (response.headers.get("content-type")?.toLowerCase().includes("text/event-stream")) {
-      if (!response.body)
-        throw new Error("The server returned an empty SSE body.");
-      reader = response.body.getReader();
-      meter = throughputMeter(requestStartedAt);
-      const decoder = new TextDecoder;
-      let buffer = "", deadline = Infinity, draining = true;
-      const reading = () => !terminal && (!truncated || draining);
-      const handle = (frame) => {
-        if (!truncated)
-          return event(frame);
-        try {
-          event(frame);
-        } catch {
-          draining = false;
-        }
-      };
-      while (reading()) {
-        if (truncated && deadline === Infinity)
-          deadline = performance.now() + USAGE_GRACE_MS;
-        const chunk = await readBefore(reader, deadline);
-        if (!chunk)
-          break;
-        const { done, value } = chunk;
-        if (value?.length && sample.firstByteMs === undefined) {
-          clearTimeout(timer);
-          sample.firstByteMs = Date.now() - sample.startedAt;
-          sample.state = "streaming";
-          report();
-        }
-        buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
-        let boundary;
-        while (reading() && (boundary = /\r\n\r\n|\n\n|\r\r/.exec(buffer))) {
-          handle(buffer.slice(0, boundary.index));
-          buffer = buffer.slice(boundary.index + boundary[0].length);
-        }
-        if (done) {
-          if (reading() && buffer.trim())
-            handle(buffer);
-          break;
-        }
-      }
-    } else {
-      let data;
-      try {
-        data = record(await response.json());
-      } catch (error) {
-        if (combined.aborted)
-          throw error;
-        throw new Error("The server did not return valid JSON or SSE.");
-      }
-      clearTimeout(timer);
-      sample.firstByteMs = Date.now() - sample.startedAt;
-      upstreamError(data);
-      metadata(data);
-      let text;
-      if (config.format === "responses") {
-        text = responseText(data);
-        finish = string(data.status);
-        terminal = finish === "completed";
-      } else if (config.format === "anthropic") {
-        text = items(data.content).filter((part) => part.type === "text").map((part) => string(part.text)).join("");
-        finish = string(data.stop_reason);
-        terminal = true;
-      } else {
-        const choice = items(data.choices)[0];
-        if (choice?.message?.refusal)
-          throw new Error("The model refused the request.");
-        text = string(choice?.message?.content);
-        finish = string(choice?.finish_reason);
-        terminal = true;
-      }
-      if (["refusal", "content_filter"].includes(finish))
-        throw new Error("The model refused the request.");
-      if (!terminal || !["stop", "end_turn", "completed"].includes(finish)) {
-        throw new Error(`The response did not complete (${finish || "missing finish status"}).`);
-      }
-      acceptText(text, true);
-    }
-    combined.throwIfAborted();
-    if (!truncated && (!terminal || !["stop", "end_turn", "completed"].includes(finish))) {
-      throw new Error(`The response did not complete (${finish || "missing finish status"}).`);
-    }
-    if (!truncated)
-      acceptText(sample.rawText, true);
-    if (sample.count < minimumNumbers(challenge.expected_count)) {
-      throw new Error(`Too few valid numbers: ${sample.count}; need at least ${minimumNumbers(challenge.expected_count)}.`);
-    }
-    sample.state = truncated ? "truncated" : "complete";
-  } catch (error) {
-    sample.state = signal.aborted ? "cancelled" : "failed";
-    sample.error = signal.aborted ? "Cancelled." : timedOut ? `Timed out after ${options.timeoutMs / 1000}s waiting for ${config.stream ? "the first SSE byte" : "the JSON response"}.` : errorMessage(error, config.apiKey);
-  } finally {
-    clearTimeout(timer);
-    controller.abort();
-    if (reader) {
-      await reader.cancel().catch(() => {});
-      reader.releaseLock();
-    }
-    sample.finishedAt = Date.now();
-    sample.throughput = meter?.result(usage);
-    report();
-  }
-  return { ...sample };
 }
 
 // shared/positional.ts
@@ -1006,28 +659,6 @@ function analyzeSharedOutputs(outputs, bank, artifact, options = {}) {
   };
 }
 
-// shared/tokenizer-posterior.ts
-var TOKENIZER_MODEL = {
-  prior: { known: 0.8, relative: 0.1, alien: 0.1 },
-  knownRates: [[0.02, 0.4], [0.06, 0.4], [0.15, 0.2]],
-  relativeRates: [[0.2, 0.3], [0.4, 0.4], [0.7, 0.3]],
-  narrow: 0.02,
-  wide: 0.85,
-  floor: 0.000001,
-  offsetWindow: 3,
-  alienSpread: 0.15,
-  minimumProbes: 4,
-  maximumProbes: 20,
-  stopAt: 0.99,
-  minimumGain: 0.0001,
-  planned: 24
-};
-var prepared = new WeakMap;
-var BASELINE_RATE = TOKENIZER_MODEL.knownRates[0][0];
-var densityTables = new Map;
-var plans = new WeakMap;
-var initialPlans = new WeakMap;
-
 // shared/detect-run.ts
 function englishAnalysis(analysis) {
   let label, reason;
@@ -1052,58 +683,6 @@ function englishAnalysis(analysis) {
     prediction_name: analysis.decision === "unscorable" ? "Not scored" : analysis.decision === "not_model" ? "Not a model reply" : analysis.prediction_name,
     evidence: { ...analysis.evidence, label, reason }
   };
-}
-function scoreRound(round, options, bank, detector) {
-  round.outputs = round.samples.map((sample) => ({
-    text: acceptedSample(sample) ? sample.text : "",
-    expected_count: sample.expectedCount
-  }));
-  const accepted = round.samples.filter(acceptedSample).length;
-  if (!accepted || options.strict && accepted !== 3) {
-    round.error = options.strict ? `Strict mode requires 3/3 successful samples; received ${accepted}/3.` : "No valid samples. This round cannot be scored.";
-    return;
-  }
-  try {
-    round.analysis = englishAnalysis(analyzeSharedOutputs(round.outputs, bank, detector, { allowPartial: !options.strict }));
-    if (!round.analysis.results.length)
-      round.error = round.analysis.evidence.reason;
-  } catch {
-    round.error = "Scoring failed. Check that the reference bank and detector files are valid.";
-  }
-}
-function newRound(index, challenges) {
-  return {
-    index,
-    challenges,
-    outputs: [],
-    startedAt: Date.now(),
-    samples: challenges.map((challenge) => ({ state: "queued", text: "", rawText: "", count: 0, expectedCount: challenge.expected_count }))
-  };
-}
-async function runRound(round, options, bank, detector, signal, onSample) {
-  let next = 0;
-  const worker = async () => {
-    while (!signal.aborted && next < round.challenges.length) {
-      const index = next++;
-      round.samples[index] = await requestSample(options, round.challenges[index], signal, (sample) => {
-        round.samples[index] = sample;
-        onSample(index);
-      });
-    }
-  };
-  await Promise.all(Array.from({ length: options.parallel }, worker));
-  if (signal.aborted) {
-    round.samples.forEach((sample, index) => {
-      if (sample.state !== "queued")
-        return;
-      round.samples[index] = { ...sample, state: "cancelled", error: "Cancelled before dispatch." };
-      onSample(index);
-    });
-    round.outputs = round.samples.map((sample) => ({ text: acceptedSample(sample) ? sample.text : "", expected_count: sample.expectedCount }));
-    round.error = "Cancelled. This round was not scored.";
-  } else
-    scoreRound(round, options, bank, detector);
-  round.finishedAt = Date.now();
 }
 
 // sdk/ts/src/analysis.ts
@@ -1154,7 +733,7 @@ function analyzeOutputs(outputs, bank, detector, strict) {
 
 // sdk/ts/src/config.ts
 var FORMATS = { responses: "responses", chat_completions: "openai", messages: "anthropic" };
-function detectOptions(input) {
+function requestConfig(input) {
   const baseUrl = String(input.baseUrl ?? "").trim(), apiKey = String(input.apiKey ?? "").trim();
   const model = String(input.model ?? "").trim();
   if (!baseUrl || !apiKey || !model)
@@ -1165,18 +744,7 @@ function detectOptions(input) {
   const serviceTier = input.serviceTier ?? "default";
   if (!SERVICE_TIERS.includes(serviceTier))
     throw new Error("service_tier must be flex, default, fast, or ultrafast.");
-  const count = input.count ?? 3, parallel = input.parallel ?? 3, timeout = input.timeout ?? 120;
-  if (!Number.isSafeInteger(count) || count < 1 || count > 3)
-    throw new Error("count must be an integer from 1 to 3.");
-  if (!Number.isSafeInteger(parallel) || parallel < 1 || parallel > 3)
-    throw new Error("parallel must be an integer from 1 to 3.");
-  if (!Number.isFinite(timeout) || timeout !== 0 && (timeout < 0.001 || timeout > 2147483.647)) {
-    throw new Error("timeout must be 0 (no timeout) or between 0.001 and 2147483.647 seconds.");
-  }
-  const strict = input.strict ?? false;
-  if (strict && count !== 3)
-    throw new Error("strict requires count 3.");
-  const config = {
+  return {
     baseUrl,
     apiKey,
     model,
@@ -1185,23 +753,7 @@ function detectOptions(input) {
     stream: input.stream ?? true,
     effort: input.effort ?? ""
   };
-  requestEndpoint(config);
-  return {
-    config,
-    count,
-    parallel: Math.min(parallel, count),
-    repeat: 1,
-    strict,
-    timeoutMs: Math.round(timeout * 1000),
-    tokenizer: false,
-    maxProbes: 20
-  };
 }
-
-// sdk/ts/src/data.ts
-import { randomBytes } from "node:crypto";
-import { mkdir, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
-import { dirname, join as join2 } from "node:path";
 
 // node_modules/.bun/fzstd@0.1.1/node_modules/fzstd/esm/index.mjs
 var ab = ArrayBuffer;
@@ -1824,15 +1376,6 @@ function decompress(dat, buf) {
   return cct(bufs, ol);
 }
 
-// shared/cache-dir.ts
-import { homedir } from "node:os";
-import { join } from "node:path";
-function cacheRoot() {
-  const home = homedir();
-  const root = process.env.XDG_CACHE_HOME || (process.platform === "darwin" ? join(home, "Library/Caches") : process.platform === "win32" ? process.env.LOCALAPPDATA || join(home, "AppData/Local") : join(home, ".cache"));
-  return join(root, "lmfpd");
-}
-
 // shared/detector-codec.ts
 function decodeDetector(data) {
   const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
@@ -1848,184 +1391,34 @@ function decodeDetector(data) {
   return JSON.parse(new TextDecoder().decode(data.subarray(4, 4 + headerLength)), (_, value) => value && typeof value === "object" && ("$f32" in value) ? Array.from(floats.subarray(value.$f32, value.$f32 + value.n)) : value);
 }
 
-// sdk/ts/src/types.ts
-var DEFAULT_DATA_URLS = [
-  "https://lm.ikale.io/data/",
-  "https://cdn.jsdmirror.com/npm/lmfpd-data@latest/"
-];
-
-// sdk/ts/src/data.ts
-var DATA_SCHEMA = "lmfpd-data-v1";
-var DETECTOR_SCHEMA = "shared-detector-v2";
-var DETECTOR = "shared_detector.bin";
-var text = (bytes) => new TextDecoder().decode(bytes);
-var message = (error) => error instanceof Error ? error.message : String(error);
-function referenceData(bank, detector) {
+function createDetector(bank, bytes) {
+  const detector = decodeDetector(bytes);
   if (!Array.isArray(bank?.models) || !supportsSharedDetector(bank, detector)) {
     throw new Error("The reference bank does not match its detector.");
   }
   validateSharedRanker(detector);
-  return { bank, detector };
-}
-async function readDir(dir) {
-  const read = async (name, parse) => {
-    const path = join2(dir, name);
-    try {
-      return parse(await readFile(path));
-    } catch {
-      throw new Error(`Cannot read ${path}.`);
+  return {
+    analyze(outputs, options = {}) {
+      return analyzeOutputs(outputs, bank, detector, options.strict ?? false);
     }
   };
-  return referenceData(await read("unified_bank.json", (bytes) => JSON.parse(text(bytes))), await read(DETECTOR, decodeDetector));
-}
-async function readCache(path) {
-  try {
-    const [bytes, info] = await Promise.all([readFile(path), stat(path)]);
-    const length = bytes.readUInt32LE(0);
-    const bundle = JSON.parse(text(bytes.subarray(4, 4 + length)));
-    const data = referenceData(bundle, decodeDetector(bytes.subarray(4 + length)));
-    return { data, version: bundle.files[DETECTOR].sha256, checkedAt: info.mtimeMs };
-  } catch {
-    return;
-  }
-}
-async function writeCache(path, bundle, detector) {
-  const length = Buffer.alloc(4);
-  length.writeUInt32LE(bundle.length);
-  const staging = `${path}.tmp-${randomBytes(8).toString("hex")}`;
-  try {
-    await mkdir(dirname(path), { recursive: true });
-    await writeFile(staging, Buffer.concat([length, bundle, detector]));
-    await rename(staging, path);
-  } catch {
-    await rm(staging, { force: true }).catch(() => {});
-  }
-}
-async function download(url, timeoutMs) {
-  const response = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
-  if (!response.ok)
-    throw new Error(`HTTP ${response.status}`);
-  return new Uint8Array(await response.arrayBuffer());
-}
-async function refresh(sources, cachePath, cachedVersion) {
-  const failures = [];
-  for (const source of sources) {
-    try {
-      const bundleBytes = await download(`${source}bundle.json`, 1e4);
-      const bundle = JSON.parse(text(bundleBytes));
-      if (bundle.schema !== DATA_SCHEMA || bundle.detector_schema !== DETECTOR_SCHEMA) {
-        throw new Error(`data schema ${bundle.schema}/${bundle.detector_schema} is not supported by this SDK version. Upgrade lmfpd.`);
-      }
-      const file = bundle.files[DETECTOR];
-      if (file.sha256 === cachedVersion) {
-        const now = new Date;
-        await utimes(cachePath, now, now).catch(() => {});
-        return;
-      }
-      const parts = [];
-      for (const part of file.parts)
-        parts.push(await download(`${source}chunks/${part}`, 120000));
-      const detectorBytes = decompress(Buffer.concat(parts));
-      const data = referenceData(bundle, decodeDetector(detectorBytes));
-      await writeCache(cachePath, bundleBytes, detectorBytes);
-      return data;
-    } catch (error) {
-      failures.push(`${source} (${message(error)})`);
-    }
-  }
-  throw new Error(`lmfpd: cannot download reference data from ${failures.join(", ")}`);
-}
-async function loadData(source = DEFAULT_DATA_URLS, cachePath = join2(cacheRoot(), "data.bin"), ttl = 86400) {
-  const sources = typeof source === "string" ? [source] : source;
-  if (sources.length === 1 && !/^https?:\/\//i.test(sources[0]))
-    return readDir(sources[0]);
-  const cached = await readCache(cachePath);
-  if (!cached)
-    return await refresh(sources, cachePath);
-  if (Date.now() - cached.checkedAt >= ttl * 1000)
-    refresh(sources, cachePath, cached.version).catch(() => {});
-  return cached.data;
-}
-
-// sdk/ts/src/index.ts
-var canonicalSample = (sample) => ({
-  state: sample.state,
-  text: sample.text,
-  raw_text: sample.rawText,
-  count: sample.count,
-  expected_count: sample.expectedCount,
-  first_byte_ms: sample.firstByteMs ?? null,
-  response_model: sample.responseModel ?? null,
-  response_id: sample.responseId ?? null,
-  error: sample.error ?? null
-});
-var createDetector;
-
-class Detector {
-  static {
-    createDetector = (data) => new Detector(data);
-  }
-  #data;
-  builtAt;
-  constructor(data) {
-    this.#data = data;
-    this.builtAt = data.bank.built_at;
-  }
-  analyze(outputs, options = {}) {
-    return analyzeOutputs(outputs, this.#data.bank, this.#data.detector, options.strict ?? false);
-  }
-  async detect(config, { signal, onSample } = {}) {
-    const options = detectOptions(config);
-    if (signal?.aborted)
-      return { challenges: [], samples: [], analysis: null, error: "Cancelled. This round was not scored." };
-    const round = newRound(1, generateChallenges(options.count));
-    const emit = onSample ? (index) => {
-      try {
-        onSample(index, canonicalSample(round.samples[index]));
-      } catch (error) {
-        queueMicrotask(() => {
-          throw error;
-        });
-      }
-    } : () => {};
-    round.samples.forEach((_, index) => emit(index));
-    await runRound(round, options, this.#data.bank, this.#data.detector, signal ?? new AbortController().signal, emit);
-    return {
-      challenges: round.challenges,
-      samples: round.samples.map(canonicalSample),
-      analysis: round.analysis ? canonicalAnalysis(round.analysis) : null,
-      error: round.error ?? null
-    };
-  }
-}
-async function loadDetector(options = {}) {
-  return createDetector(await loadData(options.source, options.cache, options.ttl));
 }
 function generateChallenges2(count = 3) {
   if (!Number.isSafeInteger(count) || count < 1 || count > 3)
     throw new Error("count must be an integer from 1 to 3.");
   return generateChallenges(count);
 }
-function parseNumbers2(text) {
-  return parseNumbers(text);
-}
 function buildRequest(config, prompt) {
   try {
-    return buildDetectRequest(detectOptions(config).config, prompt);
+    return buildDetectRequest(requestConfig(config), prompt);
   } catch (error) {
     return { error: error instanceof Error ? error.message : String(error) };
   }
 }
-async function requestSample2(config, challenge) {
-  return canonicalSample(await requestSample(detectOptions(config), challenge, new AbortController().signal, () => {}));
-}
 export {
-  DEFAULT_DATA_URLS,
-  Detector,
+  createDetector,
   decompress,
   buildRequest,
   generateChallenges2 as generateChallenges,
-  loadDetector,
-  parseNumbers2 as parseNumbers,
-  requestSample2 as requestSample
+  parseNumbers
 };

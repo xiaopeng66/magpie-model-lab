@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFile, writeFile, mkdir, rm, symlink, access, readdir, unlink, rmdir } from "node:fs/promises";
+import { readFile, writeFile, mkdir, rm, symlink, access, readdir, unlink, rmdir, utimes, lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
@@ -13,6 +13,16 @@ test("a second owner is refused until normal release; release is idempotent", as
   await assert.rejects(() => acquireDataOwner(dir), e => e.status === 503);
   await first.release(); await first.release();
   await (await acquireDataOwner(dir)).release();
+});
+test("concurrent releases finish together and leave the directory ready for the next owner", async context => {
+  const directory = await temporary(context), first = await acquireDataOwner(directory);
+  const releases = await Promise.allSettled([first.release(), first.release(), first.release()]);
+  for (const result of releases) assert.equal(result.status, 'fulfilled', result.reason?.message);
+  const next = await acquireDataOwner(directory);
+  try {
+    await first.release();
+    assert.equal(JSON.parse(await readFile(join(directory, '.data-owner', 'owner.json'), 'utf8')).token, next.owner.token);
+  } finally { await next.release(); }
 });
 test("a local pipe cannot establish that an owner on a UNC share is gone", async () => {
   const owner = { token: randomUUID(), pid: process.pid, startedAt: new Date().toISOString(), lease: "win32-pipe-v1" };
@@ -48,6 +58,33 @@ test("Linux preserves a changed lock file and refuses ambiguous legacy markers",
   await writeFile(path, JSON.stringify(owner));
   await assert.rejects(acquireDataOwner(directory), error => error.status === 503);
   assert.equal(await readFile(path, "utf8"), JSON.stringify(owner));
+});
+
+test("pruning removes only old, complete owner artifacts with a matching marker token", { skip: !["linux", "win32"].includes(process.platform) }, async context => {
+  const directory = await temporary(context), ownerLease = await acquireDataOwner(directory), marker = structuredClone(ownerLease.owner);
+  await ownerLease.release();
+  const now = Date.now(), cutoff = 30 * 24 * 60 * 60 * 1000, oldAt = new Date(now - cutoff - 1000);
+  const makeArtifact = async (kind, artifactToken, owner, { time = now - cutoff - 1000, extra = false, linked = false } = {}) => {
+    const path = join(directory, `.data-owner.${kind}-${artifactToken}-${time}-${randomUUID()}`);
+    if (linked) { await symlink(join(directory, 'outside-owner-artifact'), path, 'dir'); return path; }
+    await mkdir(path); await writeFile(join(path, 'owner.json'), JSON.stringify(owner));
+    if (extra) await writeFile(join(path, 'keep.txt'), 'preserve');
+    await utimes(path, oldAt, oldAt);
+    return path;
+  };
+  const removed = await makeArtifact('released', marker.token, marker);
+  const wrongToken = await makeArtifact('pending', randomUUID(), marker);
+  const malformed = await makeArtifact('stale', randomUUID(), { ...marker, token: 'invalid' });
+  const incompatibleLease = await makeArtifact('released', marker.token, { ...marker, lease: 'linux-flock-v1', lockId: '1:2' });
+  const extra = await makeArtifact('released', randomUUID(), marker, { extra: true });
+  const recent = await makeArtifact('pending', marker.token, marker, { time: now });
+  const linked = await makeArtifact('stale', randomUUID(), marker, { linked: true });
+  const oldRandomLegacy = join(directory, `.data-owner.stale-${randomUUID()}`);
+  await mkdir(oldRandomLegacy); await writeFile(join(oldRandomLegacy, 'owner.json'), JSON.stringify(marker)); await utimes(oldRandomLegacy, oldAt, oldAt);
+  const recovered = await acquireDataOwner(directory); context.after(() => recovered.release());
+  await assert.rejects(lstat(removed), error => error.code === 'ENOENT');
+  for (const path of [wrongToken, malformed, incompatibleLease, extra, recent, linked, oldRandomLegacy]) await lstat(path);
+  assert.equal(await readFile(join(extra, 'keep.txt'), 'utf8'), 'preserve');
 });
 test("a non-Windows host cannot use a local pipe to retire a Windows marker", async () => {
   const owner = { token: randomUUID(), pid: process.pid, startedAt: new Date().toISOString(), lease: "win32-pipe-v1" };

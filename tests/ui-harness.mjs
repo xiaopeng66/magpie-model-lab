@@ -15,7 +15,7 @@ import { createRequestControls } from '../ui/request-controls.mjs';
 import { CLIENT_LABELS, ROUTE_LABELS, chooseClient, clientText, pairEvidence, planRequests } from '../lib/request-plan.mjs';
 import { createExperimentControls, repeatedResultGroups } from '../ui/experiments.mjs';
 import { createPresetManager } from '../ui/presets.mjs';
-import { generationTimeoutFromSeconds, MESSAGES_ZERO_MAX_TOKENS } from '../lib/test-parameters.mjs';
+import { canRememberEffort, generationTimeoutFromSeconds, nonnegativeInteger, MESSAGES_ZERO_MAX_TOKENS } from '../lib/test-parameters.mjs';
 import { createRunNotes } from '../ui/run-notes.mjs';
 import { targetLabel, normalizeTarget } from '../lib/targets.mjs';
 import { readGrade, suiteCatalog } from '../lib/suites.mjs';
@@ -181,7 +181,7 @@ export async function uiHarness({ bootstrap, detail, create, cleanup, open, open
     static now() { return now(); }
   }
   runInNewContext(source, { Date: TestDate, performance: { now: monotonicNow }, crypto: webcrypto, URL: TestURL, Blob, document, fetch, window, parent, history, structuredClone, batchKey, historyBatches, historyTime, recentTestBatches, renderDailyHistory, createBatchRetest, openRetestDrawer, failureInfo, requestDiagnosticReport, API_LABELS, resolveApi, apiSelectionText, createResultInsights, createSettingsUI, mergeProgress, createRuntimeClock, createRunProgressView, createAccountTargets, createExperimentControls, repeatedResultGroups, createPresetManager, generationTimeoutFromSeconds, MESSAGES_ZERO_MAX_TOKENS, createRunNotes, createLabTools, createChangelog, targetLabel, normalizeTarget, readGrade, suiteCatalog, historyMatches, AbortController,
-    hostedPreview, createRequestControls, CLIENT_LABELS, ROUTE_LABELS, chooseClient, clientText, pairEvidence, planRequests, actualRunApi, ...(trackCollections ? { Map: TestMap, Set: TestSet } : {}),
+    hostedPreview, createRequestControls, CLIENT_LABELS, ROUTE_LABELS, chooseClient, clientText, pairEvidence, planRequests, actualRunApi, canRememberEffort, nonnegativeInteger, ...(trackCollections ? { Map: TestMap, Set: TestSet } : {}),
     navigator: { clipboard: { writeText: writeClipboard || (async value => copied.push(value)) } }, location, matchMedia: () => ({ matches: false }), CSS: { supports: () => true },
     URLSearchParams, Response, TextDecoder, ResizeObserver, ...(intersection ? { IntersectionObserver } : {}), innerWidth: viewport.width, innerHeight: viewport.height, setInterval(callback, delay) { intervals.set(callback, delay); }, setTimeout(callback) { timers.set(++nextTimer, callback); return nextTimer; }, clearTimeout(id) { timers.delete(id); },
     requestAnimationFrame(listener) { frames.set(++nextFrame, listener); return nextFrame; }, cancelAnimationFrame(id) { frames.delete(id); },

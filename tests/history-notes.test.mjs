@@ -7,17 +7,17 @@ import { Annotations } from '../lib/annotations.mjs';
 import { temporary } from './helpers.mjs';
 const search=await import('../lib/history-index.mjs').catch(()=>({}));
 
-test('notes migrate annotations to schema 2 and local record CAS merges unrelated edits',async t=>{
+test('notes migrate annotations to schema 4 and local record CAS merges unrelated edits',async t=>{
   const dir=await temporary(t),annotations=new Annotations(dir);await annotations.init();t.after(()=>annotations.close());const a=randomUUID(),b=randomUUID();
   await annotations.save({runId:a,expectedRevision:0,protected:true});
   const first=await annotations.save({runId:a,expectedRunRevision:0,note:'需要再核对'});
   const other=await annotations.save({runId:b,expectedRunRevision:0,note:'另一条'});
-  assert.equal(first.annotation.note,'需要再核对');assert.equal(first.annotation.protected,true);assert.equal(other.annotation.note,'另一条');assert.equal(annotations.snapshot().schema,2);
+  assert.equal(first.annotation.note,'需要再核对');assert.equal(first.annotation.protected,true);assert.equal(other.annotation.note,'另一条');assert.equal(annotations.snapshot().schema,4);
   await assert.rejects(annotations.save({runId:a,expectedRunRevision:0,note:'过期草稿'}),error=>error.status===409);
   await annotations.save({runId:a,expectedRunRevision:first.runRevision,protected:false});assert.equal(annotations.detail(a).annotation.note,'需要再核对');assert.equal(Object.hasOwn(annotations.detail(a).annotation,'tags'),false);
   assert.ok(annotations.projection([a,b]).byRunId[a]);
   const recovered=new Annotations(dir);await recovered.init();t.after(()=>recovered.close());assert.equal(recovered.detail(a).annotation.note,'需要再核对');
-  const disk=JSON.parse(await readFile(join(dir,'.annotations','state.json'),'utf8'));assert.equal(disk.schema,2);
+  const disk=JSON.parse(await readFile(join(dir,'.annotations','state.json'),'utf8'));assert.equal(disk.schema,4);
 });
 
 test('note limits are enforced without changing unrelated annotations or output',async t=>{

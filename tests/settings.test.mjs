@@ -21,10 +21,14 @@ test("older settings and presets acquire automatic interfaces during migration",
   await initial.close();
   const path = join(dir, ".settings/state.json"), legacy = JSON.parse(await readFile(path, "utf8"));
   delete legacy.manual.pelican.api; delete legacy.manual.candy.api; delete legacy.presets[0].parameters.api;
+  const staleEfforts = Object.fromEntries(Array.from({ length: 501 }, (_, index) => [`retired/model-${index}`, index === 0 ? "high" : ""]));
+  legacy.manual.candy.effortByModel = staleEfforts; legacy.presets[0].parameters.effortByModel = staleEfforts;
   await writeFile(path, JSON.stringify(legacy));
   const restored = new Settings(dir, { defaultPrompt: "animate", capabilities: { presets: true } }); await restored.init();
   assert.equal(restored.snapshot().manual.pelican.api, "auto"); assert.equal(restored.snapshot().manual.candy.api, "auto");
   assert.equal(restored.snapshot().presets[0].id, created.preset.id); assert.equal(restored.snapshot().presets[0].parameters.api, "auto");
+  assert.deepEqual(restored.snapshot().manual.candy.effortByModel, { "retired/model-0": "high" });
+  assert.deepEqual(restored.snapshot().presets[0].parameters.effortByModel, { "retired/model-0": "high" });
   assert.equal(restored.snapshot().revision, 2); await restored.close();
 });
 test("damaged, missing and unknown schema settings remain read-only with original bytes intact", async t => {

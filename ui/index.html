@@ -8,7 +8,6 @@
   <link rel="stylesheet" href="polish.css">
   <link rel="stylesheet" href="enhancements.css">
   <link rel="stylesheet" href="workbench.css">
-  <script src="ui/favorites.js" defer></script>
   <script src="ui/app.js" type="module"></script>
 </head>
 <body>
@@ -38,9 +37,9 @@
   </svg>
   <main class="app">
     <header class="app-header">
-      <div class="brand"><span class="brand-mark"><img src="icon.png" width="32" height="32" alt=""></span><h1>模型实验室</h1><span id="connection" class="connection" role="status" aria-label="正在连接" title="正在连接"></span><button id="release-notes" class="header-changelog" type="button" aria-haspopup="dialog" aria-label="查看 1.1.5 更新日志" title="更新日志"><span id="header-version">v1.1.5</span><span>更新日志</span></button></div>
+      <div class="brand"><span class="brand-mark"><img src="icon.png" width="32" height="32" alt=""></span><h1>模型实验室</h1><span id="connection" class="connection" role="status" aria-label="正在连接" title="正在连接"></span><button id="release-notes" class="header-changelog" type="button" aria-haspopup="dialog" aria-label="查看 1.1.6 更新日志" title="更新日志"><span id="header-version">v1.1.6</span><span>更新日志</span></button></div>
       <div class="header-actions app-actions">
-        <div class="header-run-slot"><button id="generate" class="primary" type="button"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span id="generate-label">开始生成</span></button></div>
+        <div class="header-run-slot"><button id="generate" class="primary" type="button" disabled><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span id="generate-label">开始生成</span></button></div>
         <button id="local-settings" class="header-settings" type="button" aria-haspopup="dialog" hidden><svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg><span>本地设置</span></button>
         <button id="theme" type="button" class="icon-button" aria-label="切换主题" title="切换主题"><svg class="icon theme-moon" aria-hidden="true"><use href="#i-moon"/></svg><svg class="icon theme-sun" aria-hidden="true"><use href="#i-sun"/></svg></button>
       </div>
@@ -52,6 +51,8 @@
       <button id="favorites-tab" type="button" class="view-tab" role="tab" aria-selected="false" aria-controls="favorites-panel" tabindex="-1"><svg class="icon" aria-hidden="true"><use href="#i-calendar"/></svg>自动测试</button>
       <button id="history-tab" type="button" class="view-tab" role="tab" aria-selected="false" aria-controls="history-panel" tabindex="-1"><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg>历史记录 <span id="history-count" class="count">0 批</span></button>
     </div>
+    <button id="settings-correction" type="button" aria-controls="setup-sidebar" aria-describedby="settings-save-status" hidden>定位待修改的参数</button>
+    <div id="favorite-selected-result" class="notice" role="status" hidden></div>
     <section id="running-batches" class="running-batches" aria-label="正在生成的测试" hidden><span class="help">正在生成</span><div id="running-batch-list" class="running-batch-list"></div></section>
     <div id="workspace" class="workspace">
       <button id="setup-toggle" type="button" aria-controls="setup-sidebar" aria-expanded="false"><svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg><span id="setup-label">展开测试设置</span><small id="setup-count"></small><svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg></button>
@@ -65,6 +66,7 @@
           <div class="model-list-footer"><span id="model-visible-count" class="help"></span><button id="request-jump" type="button" class="quiet desk-jump" aria-controls="request-settings">接口与客户端</button></div>
           <div id="selected-models" class="selected-models"></div>
           <button id="favorite-selected" class="favorite-selected quiet" type="button" title="带入接口和参数；客户端在计划中单独设置" disabled><svg class="icon" aria-hidden="true"><use href="#i-star"/></svg>加入自动测试</button>
+          <div id="favorite-selected-progress" class="help" role="status" tabindex="-1" hidden>正在核对并保存自动测试目标…</div>
           </section>
           <section id="parameter-card" class="setup-card" aria-labelledby="parameter-heading">
           <div class="section-heading parameter-heading"><h2 id="parameter-heading">测试设置</h2><span id="test-mode-label" class="help">鹈鹕动画</span></div>
@@ -91,7 +93,7 @@
           </div>
           </div>
           <div id="fingerprint-settings" hidden>
-            <div class="bank-heading"><span id="bank-status" class="help" role="status">参考库未下载</span><span id="bank-update-badge" class="bank-update-badge" role="status" aria-label="参考库有更新" aria-live="polite" hidden>有更新</span><button id="bank-refresh" type="button" class="icon-button" aria-label="下载参考库" title="下载参考库"><svg class="icon" aria-hidden="true"><use href="#i-replay"/></svg></button></div>
+            <div class="bank-heading"><span id="bank-status" class="help" role="status" tabindex="-1">参考库未下载</span><span id="bank-update-badge" class="bank-update-badge" role="status" aria-label="参考库有更新" aria-live="polite" hidden>有更新</span><button id="bank-refresh" type="button" class="icon-button" aria-label="下载参考库" title="下载参考库"><svg class="icon" aria-hidden="true"><use href="#i-replay"/></svg></button></div>
             <p id="fingerprint-unavailable" class="help" hidden>重新开启插件以加载指纹检测功能</p>
             <details class="settings-details"><summary class="disclosure-row"><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg><span>参考库详情</span><svg class="icon chevron" aria-hidden="true"><use href="#i-chevron"/></svg></summary><div class="settings-content"><p id="bank-meta" class="help">首次检测前自动下载，也可点击更新。</p><p class="help fingerprint-explainer">候选表示回答更接近哪些参考模型；库内概率不能证明模型身份。</p></div></details>
           </div>
@@ -101,7 +103,7 @@
             <p id="preset-help" class="help">保存接口和参数，客户端环境可单独选择。</p>
             <button id="manage-presets" type="button" aria-haspopup="dialog" hidden>添加或编辑方案</button>
           </div>
-          <div id="settings-feedback" class="phase-settings-feedback" hidden><p id="settings-save-status" class="help" role="status" aria-live="polite"></p><button id="settings-retry" class="quiet" type="button" hidden>重试保存</button></div>
+          <div id="settings-feedback" class="phase-settings-feedback" hidden><p id="settings-save-status" class="help" role="status" aria-live="polite" tabindex="-1"></p><button id="settings-retry" class="quiet" type="button" hidden>重试保存</button></div>
           <details id="advanced-settings" class="settings-details"><summary class="disclosure-row"><svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg><span>高级设置</span><span id="desk-advanced-summary" class="help"></span><svg class="icon chevron" aria-hidden="true"><use href="#i-chevron"/></svg></summary>
             <div class="settings-content"><div class="settings-fields">
             <div class="settings-field"><div class="token-row"><label for="max-tokens">输出上限</label><div><input id="max-tokens" type="number" min="0" step="1" value="64000" aria-describedby="max-tokens-help"><span>Token</span></div></div>
@@ -117,7 +119,7 @@
             </div>
             <div class="storage"><div class="storage-heading"><button id="open-data-dir" class="storage-open quiet" type="button" aria-label="打开保存文件夹" title="打开保存文件夹" disabled><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg><span>保存位置</span><svg class="icon" aria-hidden="true"><use href="#i-external"/></svg></button><button id="toggle-data-dir" class="icon-button" type="button" aria-label="查看保存路径" title="查看保存路径" aria-expanded="false" aria-controls="data-dir"><svg class="icon chevron" aria-hidden="true"><use href="#i-chevron"/></svg></button></div><p id="data-dir" class="path" hidden></p><p id="storage-status" class="help" role="status" hidden></p></div>
             <details id="plugin-location" class="settings-details" hidden><summary class="disclosure-row"><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg><span>插件加载路径</span><svg class="icon chevron" aria-hidden="true"><use href="#i-chevron"/></svg></summary><p id="plugin-dir" class="path"></p></details>
-            <p class="advanced-meta">Model Lab <span id="version">1.1.5</span></p></div>
+            <p class="advanced-meta">Model Lab <span id="version">1.1.6</span></p></div>
           </details>
           <p id="experiment-estimate" class="help phase-estimate" role="status" hidden></p>
           <details id="request-plan" class="settings-details" hidden>
@@ -155,7 +157,7 @@
           <div class="favorite-toolbar"><div class="segments" role="group" aria-label="自动测试类型"><button id="favorite-candy" type="button" aria-pressed="true">糖果概览</button><button id="favorite-pelican" type="button" aria-pressed="false">动画长廊</button></div><div class="favorite-filters"><label for="favorite-provider" class="sr-only">筛选供应商</label><select id="favorite-provider"><option value="">全部供应商</option></select></div></div>
           <div id="gallery-navigation" class="gallery-navigation" hidden><span class="help">按模型查看时段结果</span><div class="segments" role="group" aria-label="动画时段"><button id="gallery-earlier" type="button" aria-pressed="false">较早时段</button><button id="gallery-now" type="button" aria-pressed="false">当前时段</button><button id="gallery-newer" type="button" aria-pressed="false">较新时段</button></div></div>
           <p id="favorite-status" class="help favorite-status" role="status" hidden></p>
-          <div id="favorite-card-legend" class="status-legend favorite-global-legend"><span><i class="legend-match"></i>答案匹配</span><span><i class="legend-mismatch"></i>答案不匹配</span><span><i class="legend-failure"></i>失败 / 中断</span><span><i class="legend-pending"></i>待运行</span><span><i class="legend-not-run"></i>已暂停 / 已错过 / 已跳过</span></div>
+          <div id="favorite-card-legend" class="status-legend favorite-global-legend"><span><i class="legend-match"></i>答案匹配</span><span><i class="legend-mismatch"></i>答案不匹配</span><span><i class="legend-failure"></i>失败 / 中断 / 取消</span><span><i class="legend-pending"></i>待运行</span><span><i class="legend-not-run"></i>已暂停 / 已错过 / 已跳过</span></div>
           <div id="favorite-scroll" class="preview-scroll" role="region" aria-label="自动测试结果" tabindex="0"><div id="favorite-candy-grid" class="favorite-candy-grid"></div><div id="favorite-results" class="animation-gallery" hidden></div><div id="favorite-empty" class="favorite-empty" hidden><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg><h3>让常用模型按时测试</h3><p class="help">添加模型，分别设置糖果与动画计划。</p><button id="favorite-empty-add" type="button">添加模型</button></div></div>
           <div class="favorite-pagination"><span id="favorite-page-info" class="help"></span><div><button id="favorite-prev" class="quiet" type="button">上一页</button><button id="favorite-next" class="quiet" type="button">下一页</button></div></div>
         </section>
@@ -176,7 +178,7 @@
           </div>
           <div id="cleanup-panel" class="cleanup-panel" hidden>
             <div class="cleanup-actions"><div class="cleanup-cutoff"><label for="cleanup-before">此时间之前</label><div class="cleanup-row"><div class="date-field"><input id="cleanup-before" type="text" inputmode="numeric" placeholder="YYYY-MM-DD HH:mm" maxlength="16" aria-describedby="cleanup-hint" autocomplete="off" spellcheck="false"><button id="choose-date" class="icon-button" type="button" aria-label="选择截止日期" title="选择截止日期" aria-expanded="false" aria-controls="cleanup-calendar"><svg class="icon" aria-hidden="true"><use href="#i-calendar"/></svg></button><div id="cleanup-calendar" class="calendar" role="dialog" aria-label="选择截止日期" hidden><div class="calendar-heading"><button id="calendar-prev" class="icon-button" type="button" aria-label="上个月"><svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg></button><span id="calendar-month" aria-live="polite"></span><button id="calendar-next" class="icon-button" type="button" aria-label="下个月"><svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg></button></div><div class="calendar-week" aria-hidden="true"><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span></div><div id="calendar-days" class="calendar-days"></div><div class="calendar-footer"><button id="calendar-today" class="quiet" type="button">今天</button><button id="calendar-close" class="quiet" type="button">关闭</button></div></div></div><button id="clear-before" type="button">清理此时间前</button></div></div><div class="cleanup-all"><span class="help">全部历史记录</span><button id="clear-all" class="danger" type="button">清除全部</button></div></div>
-            <p id="cleanup-hint" class="help">本地时间 · 删除记录及文件，保留未完成任务。</p>
+            <p id="cleanup-hint" class="help">本地时间 · 清理记录及生成文件，保留未完成任务和受保护记录。</p>
             <p id="cleanup-status" class="help" role="status"></p>
           </div>
           <p id="history-status" class="help history-status" role="status" hidden></p>

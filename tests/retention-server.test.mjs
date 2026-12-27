@@ -23,22 +23,41 @@ async function fixture(t, days = 30) {
 }
 test("shortening requires a fixed-time preview, save does not delete, and restart applies the live cutoff", async t => {
   const f = await fixture(t), api = await f.start();
-  assert.equal((await api.post("api/settings/save", { expectedRevision: 1, patch: { retention: { days: 7 } } })).status, 409);
+  const current = await (await api.get("api/settings")).json(), revision = current.settings.revision;
+  assert.equal((await api.post("api/settings/save", { expectedRevision: revision, patch: { retention: { days: 7 } } })).status, 409);
   const preview = await (await api.post("api/retention/preview", { days: 7 })).json(); assert.equal(preview.candidateCount, 1); assert.equal(preview.skippedProtected, 1);
   assert.ok(preview.measuredFileBytes >= preview.estimatedMetadataBytes); f.advance(120000);
-  const save = await api.post("api/settings/save", { expectedRevision: 1, patch: { retention: { days: 7 } }, previewToken: preview.previewToken }); assert.equal(save.status, 200);
+  const save = await api.post("api/settings/save", { expectedRevision: revision, patch: { retention: { days: 7 } }, previewToken: preview.previewToken }); assert.equal(save.status, 200);
   assert.ok(await readFile(join(f.dir, f.ids[0], "run.json"))); assert.ok(await readFile(join(f.dir, f.ids[2], "run.json")));
   await f.close(); const again = await f.start(); const boot = await (await again.get("api/bootstrap")).json();
   assert.deepEqual(boot.runs.map(run => run.id), [f.ids[1]]); assert.equal(boot.retentionDays, 7); assert.equal(f.upstream.seen.requests.length, 0);
 });
 test("protection or setting changes invalidate the preview; permanent survives restart", async t => {
   const f = await fixture(t), api = await f.start(), preview = await (await api.post("api/retention/preview", { days: 7 })).json();
-  assert.equal((await api.post("api/runs/annotations", { runId: f.ids[0], expectedRevision: 1, protected: true })).status, 200);
-  assert.equal((await api.post("api/settings/save", { expectedRevision: 1, patch: { retention: { days: 7 } }, previewToken: preview.previewToken })).status, 409);
-  assert.equal((await api.post("api/settings/save", { expectedRevision: 1, patch: { retention: { days: null } } })).status, 200);
+  const initial = await (await api.get("api/settings")).json(), annotations = await (await api.get("api/bootstrap")).json();
+  const settingsRevision = initial.settings.revision;
+  assert.equal((await api.post("api/runs/annotations", { runId: f.ids[0], expectedRevision: annotations.annotations.revision, protected: true })).status, 200);
+  assert.equal((await api.post("api/settings/save", { expectedRevision: settingsRevision, patch: { retention: { days: 7 } }, previewToken: preview.previewToken })).status, 409);
+  assert.equal((await api.post("api/settings/save", { expectedRevision: settingsRevision, patch: { retention: { days: null } } })).status, 200);
   await f.close(); f.advance(100 * 86400000); const again = await f.start(), boot = await (await again.get("api/bootstrap")).json();
   assert.equal(boot.retentionDays, null); assert.equal(boot.runs.length, 3);
-  assert.equal((await again.post("api/settings/save", { expectedRevision: 2, patch: { retention: { days: 7 } } })).status, 409);
+  const restoredSettings = await (await again.get("api/settings")).json();
+  assert.equal((await again.post("api/settings/save", { expectedRevision: restoredSettings.settings.revision, patch: { retention: { days: 7 } } })).status, 409);
+});
+test("a stale shortening preview cannot extend a newer policy even with its latest revision", async context => {
+  const service = await fixture(context), api = await service.start();
+  const { settings } = await (await api.get("api/settings")).json();
+  const preview = async days => (await api.post("api/retention/preview", { days })).json();
+  const save = (days, expectedRevision, proof) => api.post("api/settings/save", { expectedRevision, patch: { retention: { days } }, previewToken: proof.previewToken });
+  const older = await preview(2), newer = await preview(1);
+  const accepted = await save(1, settings.revision, newer);
+  assert.equal(accepted.status, 200);
+  const { revision } = await accepted.json();
+  assert.equal((await save(2, revision, older)).status, 409);
+  const current = await (await api.get("api/settings")).json();
+  assert.equal(current.settings.retention.days, 1);
+  assert.equal(current.settings.revision, revision);
+  assert.equal((await api.post("api/settings/save", { expectedRevision: revision, patch: { retention: { days: 2 } } })).status, 200);
 });
 test("broken settings or protection pause startup and manual cleanup while healthy history remains readable", async t => {
   for (const name of [".settings", ".annotations"]) {

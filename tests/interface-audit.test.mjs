@@ -177,6 +177,28 @@ test("initial connection failure can retry bootstrap without creating a model re
   assert.equal(ui.elements.get("notice").hidden, true); assert.equal(attempts, 2); assert.ok(!calls.includes("api/runs"));
 });
 
+test("web bootstrap reports an inaccessible proxy API and retries without sending tests", async () => {
+  for (const failure of [() => { throw new TypeError('Failed to fetch'); }, () => new Response('<html>Login</html>'), () => new Response('Forbidden', { status: 403 })]) {
+    const calls = [];
+    const ui = await uiHarness({ search: '?web=1', request: path => {
+      calls.push(path);
+      if (path === 'api/bootstrap') return calls.length === 1 ? failure() : Response.json({ ...boot, runs: [] });
+      if (path === 'api/events') return new Response(new ReadableStream());
+      throw new Error('unexpected ' + path);
+    } });
+    const notice = ui.elements.get('notice');
+    await waitFor(() => !notice.hidden);
+    assert.match(notice.textContent, /api\/bootstrap/);
+    assert.match(notice.textContent, /反向代理/);
+    assert.doesNotMatch(notice.textContent, /<html>/);
+    assert.equal(ui.elements.get('startup-status').hidden, true);
+    await label(ui, notice, '重试连接').fire('click');
+    await waitFor(() => !ui.elements.get('generate').disabled);
+    assert.equal(notice.hidden, true);
+    assert.deepEqual(calls, ['api/bootstrap', 'api/bootstrap', 'api/events']);
+  }
+});
+
 test("provider and type changes start automatic results at the top", async () => {
   const ui = await uiHarness({ bootstrap: boot }); await ready(ui);
   const scroll = ui.elements.get("favorite-scroll"); scroll.scrollTop = 420;

@@ -441,6 +441,8 @@ for (const [model, client] of [['responses', 'codex'], ['messages', 'claude']]) 
         assert.equal(JSON.parse(item.headers['x-codex-turn-metadata']).sandbox, 'none');
         assert.equal(item.headers.authorization, 'Bearer ' + key);
         assert.equal(item.payload.store, false);
+        assert.deepEqual(item.payload.include, ['reasoning.encrypted_content']);
+        assert.equal(item.payload.prompt_cache_key, item.headers['session-id']);
         assert.match(item.payload.instructions, /You are Codex/);
         assert.equal(item.payload.reasoning.effort, 'high');
       } else {

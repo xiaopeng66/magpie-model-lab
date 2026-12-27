@@ -1,0 +1,11 @@
+services:
+  magpie:
+    environment:
+      MAGPIE_BUN: /opt/magpie-bun
+    volumes:
+      - type: bind
+        source: ${MAGPIE_LAB_BUN:?Set MAGPIE_LAB_BUN to the absolute path of the Linux Bun executable}
+        target: /opt/magpie-bun
+        read_only: true
+        bind:
+          create_host_path: false

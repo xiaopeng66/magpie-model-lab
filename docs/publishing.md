@@ -111,21 +111,23 @@ npm pack --dry-run --json
 powershell -NoProfile -File tests/tools-regression.ps1
 ```
 
-打包先写唯一临时 ZIP，逐文件核验成功后才生成最终文件名；失败不留下半包，补齐文件后可在同一目录重试。脚本拒绝覆盖已经存在的同名 ZIP；需要再次构建时通过 `-OutputDirectory` 指定新目录。核对 `.zip.sha256` 和 ZIP 内实际文件清单后再发布。
+打包先写唯一临时 ZIP，逐文件核验成功后才生成最终文件名；失败不留下半包，补齐文件后可在同一目录重试。脚本拒绝覆盖已经存在的同名 ZIP；需要再次构建时通过 `-OutputDirectory` 指定新目录。`tools/package.ps1` 输出 ZIP 路径和 SHA-256，不会单独写校验文件。文首第二条脚本 `tools/check-package.ps1` 不带 `-VerifyOnly` 时才会生成 `.zip.sha256` 和 `.test-data/` 下的核对报告；验证 `-RuntimeOnly` 包时也须传入该开关。核对校验文件和 ZIP 内实际文件清单后再发布。
 
 ## 可选签署 Windows 辅助文件
 
 普通发布直接使用 `tools/package.ps1` 生成安装包，并按 SHA-256 清单核验辅助文件。
 
-准备好正式版的代码和版本号后，在装有 Windows SDK SignTool 和代码签名证书的 Windows 机器上运行签名脚本。证书需在当前用户或本机的个人证书库中可用，并能访问对应私钥。公开分发应使用目标 Windows 设备信任的证书。
+准备好正式版的代码和版本号后，在支持 PowerShell Authenticode 命令的 Windows 机器上运行签名脚本，无需另装 Windows SDK SignTool。代码签名证书需在当前用户或本机的个人证书库中可用，并能访问对应私钥。公开分发应使用目标 Windows 设备信任的证书。
 
 ```powershell
 .\tools\sign-windows-helpers.ps1 -CertificateThumbprint '<代码签名证书指纹>' -OutputDirectory dist/release-1.1.3-signed
 ```
 
-本机证书库使用 `-CertificateStore LocalMachine`。如需指定 SignTool 位置，传入 `-SignToolPath`。签名采用 SHA-256 和 RFC 3161 时间戳，`-TimestampUrl` 可指定证书颁发方提供的时间戳地址。
+本机证书库使用 `-CertificateStore LocalMachine`。脚本通过 PowerShell `Set-AuthenticodeSignature` 写入 SHA-256 签名，`-TimestampUrl` 可指定与该命令兼容的时间戳服务。脚本检查 Windows 返回的签名状态及时间戳证书，不单独验证时间戳协议。
 
-脚本在临时目录给 `SaveJson.exe` 和 `CopyGif.ps1` 签名。两个签名均须通过 Windows 验证、带时间戳并对应所选证书。随后按签名后的文件重算 `vendor/windows-helpers.json`，生成核验后的 ZIP 和 `.zip.sha256`。
+只检查当前源码中的两个辅助脚本时，运行 `.\tools\sign-windows-helpers.ps1 -VerifyOnly`，无需传入证书指纹或输出目录。该检查要求两个脚本有有效签名、时间戳且签名者一致；未签名的普通包不会通过这个可选检查。
+
+脚本在临时目录给 `SaveFile.ps1` 和 `CopyGif.ps1` 签名。两个签名均须通过 Windows 验证、带时间戳并对应所选证书。随后按签名后的文件重算 `vendor/windows-helpers.json`，生成核验后的 ZIP 和 `.zip.sha256`。
 
 Magpie 的 GitHub 更新从插件仓库取文件。将签名 ZIP 解压作为正式发布源码，两个助手、哈希清单及 `.gitattributes` 应随同一提交进入默认分支。保留包名和仓库地址。提交后可再对发布源码运行 `tools/check-package.ps1 -Archive <签名ZIP路径> -RequireWindowsSignatures`。签名后应保留两个文件的原始字节，尤其是 `CopyGif.ps1` 的换行和编码。
 

@@ -10,6 +10,11 @@ export async function openRetestDrawer({ document, openDrawer, closeDrawer, api,
   const node = (tag, className = "", value) => { const element = document.createElement(tag); element.className = className; if (value !== undefined) element.textContent = value; return element; };
   const text = (element, value) => { const next = String(value ?? ""); if (element.textContent !== next) element.textContent = next; };
   const button = (label, action, className = "quiet") => { const control = node("button", className, label); control.type = "button"; control.addEventListener("click", action); return control; };
+  const conditionLine = (...groups) => {
+    const line = node("p", "retest-condition-line help");
+    for (const [index, group] of groups.entries()) line.append(node("span", "", index ? ` · ${group}` : group));
+    return line;
+  };
   const post = (path, body) => api(path, { method: "POST", body: JSON.stringify(body) });
   const $ = id => document.getElementById(id);
   let alive = true, submitting = false, operation = null, kind = "", items = [];
@@ -41,12 +46,20 @@ export async function openRetestDrawer({ document, openDrawer, closeDrawer, api,
     const picks = selected(), key = picks.map(item => item.id).sort().join("|");
     if (!picks.length) return;
     if (operation?.key !== key) operation = { key, id: operationId(crypto) };
+    const pendingFocus = document.activeElement === start ? $("drawer-title") : null;
+    pendingFocus?.focus({ preventScroll: true });
     submitting = true; clearFailure(); update(); onSubmitting(true);
     try {
       const result = await post("api/retests", { runIds: picks.map(item => item.id), operationId: operation.id });
       const wasOpen = alive; if (wasOpen) closeDrawer(); onCreated(result, wasOpen);
     } catch (error) { if (alive) fail(error.message); else onError(error.message); }
-    finally { submitting = false; onSubmitting(false); if (alive) update(); }
+    finally {
+      submitting = false; onSubmitting(false);
+      if (alive) {
+        update();
+        if (pendingFocus && document.activeElement === pendingFocus && !start.disabled) start.focus({ preventScroll: true });
+      }
+    }
   }, "primary");
   start.disabled = true;
   $("drawer-footer").append(node("span", "help", "原记录保留"), button("取消", closeDrawer), start);
@@ -76,13 +89,13 @@ export async function openRetestDrawer({ document, openDrawer, closeDrawer, api,
       result.dataset.tone = diagnostic?.tone || (["error", "invalid"].includes(item.run.status) ? "error" : item.abnormal ? "warning" : item.run.status === "completed" && grade?.verdict === "mismatch" ? "error" :
         item.run.status === "completed" && grade?.verdict === "match" ? "success" : "muted");
       heading.append(result); root.append(heading);
-      root.append(node('p', 'retest-condition-line help', `${clientText(item.run)} · ${API_LABELS[actualRunApi(item.run)] || '接口待核对'}`));
+      root.append(conditionLine(clientText(item.run), API_LABELS[actualRunApi(item.run)] || "接口待核对"));
       if (diagnostic?.abnormal) root.append(node("p", "help retest-cause-advice", diagnostic.advice));
       if (item.conditions) {
         const conditions = item.conditions, details = node("details", "retest-evidence"), summary = node("summary", "", "查看原题面与条件");
         const cap = conditions.maxTokens === 0 ? (conditions.api || actualRunApi(item.run)) === 'messages' ? `Messages 上限 ${MESSAGES_ZERO_MAX_TOKENS} Token` : "输出上限按上游默认" : `输出上限 ${conditions.maxTokens.toLocaleString()} Token`;
         const timeout = conditions.timeoutMs === 0 ? "不设超时" : `超时 ${(conditions.timeoutMs ?? 600000) / 1000} 秒`;
-        root.append(node("p", "retest-condition-line help", `思考 ${conditions.effort || "默认"} · ${cap} · ${timeout} · ${conditions.concurrency === 0 ? "不设并行上限" : `并行 ${conditions.concurrency}`}`));
+        root.append(conditionLine(`思考 ${conditions.effort || "默认"}`, cap, timeout, conditions.concurrency === 0 ? "不设并行上限" : `并行 ${conditions.concurrency}`));
         const evidence = item.kind === "fingerprint" ? `${conditions.api} · ${conditions.strict ? "严格采样" : "普通采样"} · ${conditions.serviceTier}\n账号 ${accountLabel(conditions.accountTarget) || conditions.account || "自动分配"}\n参考库 ${conditions.bank?.builtAt || "—"}\n${conditions.bank?.sha256 || ""}\n\n${(conditions.challenges || []).map((challenge, index) => `采样 ${index + 1} · ${challenge.expected_count} 个数字\n${challenge.prompt}`).join("\n\n")}` : conditions.prompt;
         const original = node("pre", "source-view", evidence); original.setAttribute("tabindex", "0"); details.append(summary, original); root.append(details);
       }

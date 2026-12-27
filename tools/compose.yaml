@@ -1,0 +1,24 @@
+name: magpie-model-lab-check
+services:
+  magpie:
+    image: ghcr.io/yetone/magpie:0.1.7211
+    entrypoint: ["/bin/sh", "/opt/magpie-model-lab/tools/docker-start.sh"]
+    command: ["serve", "--web=0.0.0.0:3430"]
+    environment:
+      MAGPIE_BUN: /config/model-lab-runtime/bun-1.5.0
+    healthcheck:
+      start_period: 1h
+    ports:
+      - "127.0.0.1:${MAGPIE_LAB_PORT:-3431}:3430"
+    volumes:
+      - lab-config:/config
+      - ../package.json:/opt/magpie-model-lab/package.json:ro
+      - ../index.mjs:/opt/magpie-model-lab/index.mjs:ro
+      - ../serve.mjs:/opt/magpie-model-lab/serve.mjs:ro
+      - ../lib:/opt/magpie-model-lab/lib:ro
+      - ../page:/opt/magpie-model-lab/page:ro
+      - ../ui:/opt/magpie-model-lab/ui:ro
+      - ../vendor:/opt/magpie-model-lab/vendor:ro
+      - ./docker-start.sh:/opt/magpie-model-lab/tools/docker-start.sh:ro
+volumes:
+  lab-config:

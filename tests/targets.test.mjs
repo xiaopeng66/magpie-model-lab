@@ -21,6 +21,9 @@ test('target identity separates accounts and ignores display aliases; old overri
   assert.equal(targets.readRunTarget({ model: 'fixture/one', kind: 'candy', account: 'a' }).account.mode, 'auto');
   assert.equal(targets.readRunTarget({ model: 'fixture/one', kind: 'fingerprint', account: 'a' }).account.id, 'a');
   for (const id of ['', 'a\n', 'x'.repeat(257)]) assert.throws(() => targets.normalizeTarget({ modelId: 'fixture/one', account: { mode: 'pinned', id } }), /账号/);
+  assert.throws(() => targets.normalizeTarget({ modelId: 'fixture/' + 'm'.repeat(505) }), /模型/);
+  assert.throws(() => targets.normalizeTarget({ modelId: 'p'.repeat(129) + '/model' }), /供应商/);
+  assert.equal(targets.normalizeTarget({ modelId: 'p'.repeat(128) + '/' + 'm'.repeat(383) }).modelId.length, 512);
   assert.equal(targets.accountHeader('北冥'), '%E5%8C%97%E5%86%A5');
 });
 
@@ -108,4 +111,9 @@ test('schema 2 migration keeps UUID, revisions and claims; pinned favorites add 
 test('upstream status and Retry-After survive gateway errors for admission cooling', async t => {
   const { gateway } = await enhancementSetup(t, { handler({ res }) { res.writeHead(429, { 'retry-after': '120', 'x-request-id': 'rate-one' }); res.end('{"error":{"message":"rate"}}'); } });
   await assert.rejects(gateway.generate({ model: 'fixture/one' }), error => error.upstreamStatus === 429 && error.retryAfterMs === 120000 && error.requestId === 'rate-one');
+});
+
+test('fractional Retry-After headers are rounded up to integer milliseconds', async t => {
+  const { gateway } = await enhancementSetup(t, { handler({ res }) { res.writeHead(429, { 'retry-after': '1.2345' }); res.end('{}'); } });
+  await assert.rejects(gateway.generate({ model: 'fixture/one' }), error => error.upstreamStatus === 429 && error.retryAfterMs === 1235 && Number.isSafeInteger(error.retryAfterMs));
 });

@@ -10,7 +10,7 @@ import { Annotations } from '../lib/annotations.mjs';
 import { Favorites } from '../lib/favorites.mjs';
 import { UsageLedger } from '../lib/usage-ledger.mjs';
 import { QueuePolicy, DEFAULT_QUEUE } from '../lib/queue-policy.mjs';
-import { FIXTURE_HTML } from './helpers.mjs';
+import { FIXTURE_HTML, listenForFetch } from './helpers.mjs';
 
 export async function enhancementSetup(t, { handler, accounts, runnerOptions = {}, settings: settingsPatch, gatewayOptions = {} } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'model-lab-bd-')), seen = [];
@@ -33,16 +33,12 @@ export async function enhancementSetup(t, { handler, accounts, runnerOptions = {
     };
     try { if (handler) await handler({ req, res, payload, account, session, complete }); else complete(); } catch { res.destroy(); }
   });
-  for (let attempt = 0; attempt < 16; attempt++) {
-    await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
-    try { await (await fetch(`http://127.0.0.1:${upstream.address().port}/`)).arrayBuffer(); break; }
-    catch (error) { upstream.closeAllConnections(); await new Promise(resolve => upstream.close(resolve)); if (error.cause?.message !== 'bad port' || attempt === 15) throw error; }
-  }
+  const url = await listenForFetch(upstream);
   const store = new RunStore(dir); await store.init();
   const settings = new Settings(dir, { capabilities: { presets: true, retention: true, progressNotice: true, queue: true, usage: true } }); await settings.init();
   if (settingsPatch) await settings.save({ expectedRevision: settings.snapshot().revision, patch: settingsPatch });
   const annotations = new Annotations(dir); await annotations.init();
-  const gateway = new Gateway({ url: `http://127.0.0.1:${upstream.address().port}`, ...gatewayOptions });
+  const gateway = new Gateway({ url, ...gatewayOptions });
   const usage = new UsageLedger(dir); await usage.init();
   const queuePolicy = new QueuePolicy(() => settings.snapshot().queue || DEFAULT_QUEUE, { dir }); await queuePolicy.init();
   const runner = new Runner({ store, gateway, settings, annotations, usage, queuePolicy, ...runnerOptions });

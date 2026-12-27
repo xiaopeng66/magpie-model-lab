@@ -46,13 +46,13 @@ function New-TestProject([string]$Name, [switch]$MissingIndex) {
   Write-TestFile (Join-Path $root 'package.json') '{"name":"fixture-model-lab","version":"1.0.4"}'
   if (-not $MissingIndex) { Write-TestFile (Join-Path $root 'index.mjs') 'new-version' }
   $helperHashes = [ordered]@{}
-  foreach ($helper in @('json-save/SaveJson.exe', 'gifenc/CopyGif.ps1')) {
+  foreach ($helper in @('json-save/SaveFile.ps1', 'gifenc/CopyGif.ps1')) {
     $helperPath = Join-Path $root ('vendor/' + $helper)
     Write-TestFile $helperPath ('fixture ' + $helper)
     $helperHashes[$helper] = (Get-FileHash -LiteralPath $helperPath -Algorithm SHA256).Hash.ToLowerInvariant()
   }
   Write-TestFile (Join-Path $root 'vendor/windows-helpers.json') ($helperHashes | ConvertTo-Json)
-  foreach ($name in @('package.ps1','check-package.ps1','package-files.ps1','replace-local.ps1','sign-windows-helpers.ps1')) {
+  foreach ($name in @('package.ps1','check-package.ps1','package-files.ps1','replace-local.ps1','sign-windows-helpers.ps1','compose.yaml','compose.bun.yaml','docker-start.sh')) {
     $source = Join-Path $toolsProject ('tools/' + $name)
     if (Test-Path -LiteralPath $source) { Copy-Item -LiteralPath $source -Destination (Join-Path $root ('tools/' + $name)) }
   }
@@ -209,6 +209,30 @@ public static class LabTestJournalLock {
     catch { $rejected = $_.Exception.Message -like '*Unexpected archive entry*' }
     Check $rejected 'Unexpected ignored entry passed verification'
   }
+  Invoke-Case 'Runtime ZIP contains Docker launchers but not development fixtures or packaging scripts' {
+    $root = New-TestProject 'runtime-package'
+    $out = Assert-TestPath (Join-Path $toolsTestRoot 'runtime-package-out')
+    Write-TestFile (Join-Path $root 'tests/example.test.mjs') 'source only'
+    & (Join-Path $root 'tools/package.ps1') -OutputDirectory $out -RuntimeOnly | Out-Null
+    $archive = Join-Path $out 'magpie-pelican-bench-1.0.4.zip'
+    & (Join-Path $root 'tools/check-package.ps1') -Archive $archive -VerifyOnly -RuntimeOnly | Out-Null
+    $zip = [IO.Compression.ZipFile]::OpenRead($archive)
+    try {
+      foreach ($name in @('index.mjs','vendor/json-save/SaveFile.ps1','tools/compose.yaml','tools/compose.bun.yaml','tools/docker-start.sh','THIRD_PARTY_NOTICES.md')) {
+        Check ($null -ne $zip.GetEntry($name)) "Runtime file omitted: $name"
+      }
+      Check (-not ($zip.Entries.FullName -match '^(tests/|tools/.*\.ps1$)')) 'Unexpected development files in runtime ZIP'
+    } finally { $zip.Dispose() }
+  }
+  Invoke-Case 'An unexpected executable in the source tree cannot enter a ZIP' {
+    $root = New-TestProject 'package-executable'
+    Write-TestFile (Join-Path $root 'vendor/obsolete.EXE') 'not an actual program'
+    $out = Assert-TestPath (Join-Path $toolsTestRoot 'package-executable-out')
+    $rejected = $false
+    try { & (Join-Path $root 'tools/package.ps1') -OutputDirectory $out | Out-Null }
+    catch { $rejected = $_.Exception.Message -match 'executable' }
+    Check $rejected 'A package with a bundled executable passed verification'
+  }
   Invoke-Case '015 failure leaves no final or temporary ZIP' {
     $root = New-TestProject 'package-failure' -MissingIndex; $out = Assert-TestPath (Join-Path $toolsTestRoot 'package-failure-out')
     try { & (Join-Path $root 'tools/package.ps1') -OutputDirectory $out | Out-Null; throw 'Expected packaging failure' } catch { Check ($_.Exception.Message -notmatch 'Expected packaging failure') 'The invalid project unexpectedly packaged' }
@@ -223,12 +247,22 @@ public static class LabTestJournalLock {
     try { & (Join-Path $root 'tools/package.ps1') -OutputDirectory $out | Out-Null; throw 'Expected existing archive rejection' } catch { Check ($_.Exception.Message -match 'already exists') 'Existing ZIP protection did not explain the conflict' }
     Check ((Get-FileHash -LiteralPath $archive).Hash -eq $hash) 'Existing ZIP was changed'
   }
+  Invoke-Case 'VerifyOnly can run without signing arguments and cannot bind to signing mode' {
+    $helper = Get-Command (Join-Path $toolsProject 'tools/sign-windows-helpers.ps1')
+    $sets = @($helper.ParameterSets | Where-Object { $_.Parameters.Name -contains 'VerifyOnly' })
+    Check ($sets.Count -eq 1) 'VerifyOnly must select a single parameter set'
+    $required = @($sets[0].Parameters | Where-Object IsMandatory)
+    Check ($required.Count -eq 1 -and $required[0].Name -eq 'VerifyOnly') 'Verification requires signing arguments'
+  }
   Invoke-Case 'signed release rejects unsigned Windows helpers even when their hashes match' {
     $root = New-TestProject 'package-unsigned-helpers'
     $out = Assert-TestPath (Join-Path $toolsTestRoot 'package-unsigned-helpers-out')
     $rejected = $false
     try { & (Join-Path $root 'tools/package.ps1') -OutputDirectory $out -RequireWindowsSignatures | Out-Null }
-    catch { $rejected = $_.Exception.Message -like '*Authenticode signature is not valid*' }
+    catch {
+      if ($_.Exception.Message -notlike '*Authenticode signature is not valid*') { throw }
+      $rejected = $true
+    }
     Check $rejected 'The signed package did not reject the unsigned helpers'
     Check (@(Get-ChildItem -LiteralPath $out -Force -File).Count -eq 0) 'The rejected package left a ZIP behind'
   }

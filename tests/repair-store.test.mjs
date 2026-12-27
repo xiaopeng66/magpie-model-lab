@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdir, writeFile, readFile } from "node:fs/promises";
+import { link, mkdir, readFile, readdir, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { RunStore } from "../lib/store.mjs";
 import { failureInfo } from "../lib/diagnostics.mjs";
@@ -25,6 +25,28 @@ test("A100-002: malformed optional samples are isolated without breaking healthy
     if (data.runs) assert.deepEqual(data.runs.map(run => run.id), [healthy.id]);
     else assert.equal(data.id, healthy.id);
   }
+  assert.equal(upstream.seen.requests.length, 0);
+});
+
+test("owned service startup reclaims only old, exact RunStore scratch files", async t => {
+  const dir = await temporary(t), id = randomUUID(), store = new RunStore(dir); await store.init();
+  const at = new Date().toISOString();
+  await store.save({ id, kind: "candy", status: "completed", createdAt: at, finishedAt: at, content: "retained", reasoning: "", html: "" });
+  const favoritesDir = join(dir, ".favorites"); await mkdir(favoritesDir);
+  const staleRun = `run.json.${randomUUID()}.tmp`, staleFavorites = `state.json.${randomUUID()}.tmp`;
+  const recent = `response.txt.${randomUUID()}.tmp`, unknown = "run.json.unknown.tmp", directory = `run.json.${randomUUID()}.tmp`, linked = `response.txt.${randomUUID()}.tmp`;
+  const old = new Date(Date.now() - 25 * 60 * 60 * 1000);
+  await writeFile(join(dir, id, staleRun), "interrupted metadata"); await writeFile(join(favoritesDir, staleFavorites), "interrupted migration");
+  await writeFile(join(dir, id, recent), "recent output"); await writeFile(join(dir, id, unknown), "unknown output");
+  await mkdir(join(dir, id, directory)); await link(join(dir, id, "response.txt"), join(dir, id, linked));
+  for (const path of [join(dir, id, staleRun), join(favoritesDir, staleFavorites), join(dir, id, unknown), join(dir, id, linked)]) await utimes(path, old, old);
+
+  const unowned = new RunStore(dir); await unowned.init();
+  assert.ok((await readdir(join(dir, id))).includes(staleRun), "unowned store initialization cannot reclaim scratch files");
+  const upstream = await fakeGateway(t), service = await startTestServer({ port: 0, dataDir: dir, gatewayUrl: upstream.url }); t.after(() => service.close());
+  assert.ok(!(await readdir(join(dir, id))).includes(staleRun));
+  assert.ok((await readdir(favoritesDir)).includes(staleFavorites), "missing favorites state preserves migration scratch");
+  for (const name of [recent, unknown, directory, linked, "run.json", "response.txt"]) assert.ok((await readdir(join(dir, id))).includes(name), `Preserved ${name}`);
   assert.equal(upstream.seen.requests.length, 0);
 });
 

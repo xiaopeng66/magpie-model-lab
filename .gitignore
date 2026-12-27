@@ -1,6 +1,7 @@
 node_modules/
 .test-data/
 .local-data/
+/tmp/
 dist/
 screenshots/
 *.log

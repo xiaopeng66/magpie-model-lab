@@ -10,7 +10,7 @@ const excluded = new Set([".test-data", ".local-data", "dist", "node_modules", "
 async function filesIn(directory) {
   const files = [];
   for (const entry of await readdir(directory, { withFileTypes: true })) {
-    if (excluded.has(entry.name)) continue;
+    if (excluded.has(entry.name) || (directory === root && entry.isDirectory() && entry.name === "tmp")) continue;
     const path = join(directory, entry.name);
     if (entry.isDirectory()) files.push(...await filesIn(path));
     else if (entry.isFile()) files.push(path);
@@ -46,7 +46,7 @@ for (const id of ["max-tokens", "concurrency"]) {
 const metadata = JSON.parse(await readFile(join(root, "package.json"), "utf8"));
 await access(join(root, metadata.magpie.page.file));
 await access(join(root, metadata.magpie.page.icon));
-await access(join(root, 'vendor/json-save/SaveJson.exe'));
+await access(join(root, 'vendor/json-save/SaveFile.ps1'));
 const boot = await readFile(join(root, "page/index.html"), "utf8");
 const bootCSS = boot.match(/<style>([\s\S]*?)<\/style>/)?.[1];
 assert.ok(bootCSS, "Missing entry page styles");

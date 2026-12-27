@@ -38,6 +38,19 @@ test("safeError redacts sensitive JSON keys, encoded keys, nested JSON strings, 
   assert.ok(safeError(tooDeep).length <= 600);
 });
 
+test('safeError redacts prefixed credential headers without hiding token usage fields', () => {
+  const fields = ['x-api-key', 'x-auth-token', 'x-access-token', 'proxy-authorization', 'cookie', 'provider_api_key'];
+  const usage = { prompt_tokens: 12, completion_tokens: 34, total_tokens: 46 };
+  for (const field of fields) {
+    const value = JSON.parse(safeError(JSON.stringify({ [field]: 'synthetic-' + field, usage, prompt_tokens: 12, completion_tokens: 34, total_tokens: 46 })));
+    assert.equal(value[field], '[已隐藏凭据]', field);
+    assert.deepEqual(value.usage, usage, field);
+    assert.equal(value.prompt_tokens, 12, field);
+    assert.equal(value.completion_tokens, 34, field);
+    assert.equal(value.total_tokens, 46, field);
+  }
+});
+
 test("JSON embedded in an ordinary error prefix cannot hide credential labels or encoded known keys", () => {
   const credential = "opaque-fixture-credential-401", gateway = new Gateway({ key: credential });
   const encoded = value => JSON.stringify(value).replace(credential, "\\u" + credential.charCodeAt(0).toString(16).padStart(4, "0") + credential.slice(1));

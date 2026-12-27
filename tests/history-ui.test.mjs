@@ -2,12 +2,37 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { uiHarness } from "./ui-harness.mjs";
 import { waitFor } from "./helpers.mjs";
+import { renderDailyHistory } from '../ui/history-preview.mjs';
 
 const model = id => ({ id, name: id, provider: "fixture", providerName: "Fixture", efforts: [] });
 const record = (id, batchId, kind, status, at, name = "one") => ({ id, batchId, kind, status, createdAt: at, model: `fixture/${name}`, modelName: name, provider: "fixture" });
 const at = "2026-11-17T09:00:00.000Z";
 const bootstrap = runs => ({ models: [model("fixture/one"), model("fixture/two")], runs, defaultPrompt: "prompt", candyAvailable: true, historyTimeZone: "UTC" });
 const childrenWith = (ui, id, name) => ui.descendants(ui.elements.get(id)).filter(element => element.className === name);
+
+test('daily refresh reads each target once and preserves surviving animation slots by account', async context => {
+  const ui = await uiHarness({ bootstrap: bootstrap([]) });
+  context.after(() => ui.closeStream());
+  await waitFor(() => ui.descendants(ui.elements.get('model-list'), 'input').length);
+  const node = (tag, className, value) => Object.assign(ui.document.createElement(tag), { className, textContent: value || '' });
+  const root = node('div');
+  let reads = 0, mounted;
+  const scheduled = (account, id) => ({ ...record(id, 'daily', 'pelican', 'completed', at), scheduledAt: at,
+    get accountTarget() { reads++; return { mode: 'pinned', id: account }; } });
+  const first = scheduled('one', 'initial'), second = scheduled('two', 'other');
+  const preview = renderDailyHistory({ kind: 'pelican', runs: [first, second] }, root, {
+    node, button: label => node('button', '', label), text: (element, value) => { element.textContent = value; },
+    title: entry => entry.modelName, timeZone: 'UTC', mount: (ids, targets) => { mounted = targets; }
+  });
+  context.after(() => preview.dispose());
+  const surviving = mounted.get('other');
+  const replacement = [second, scheduled('one', 'newer'), scheduled('one', 'retry')];
+  reads = 0;
+  preview.update({ runs: replacement });
+  assert.deepEqual([...mounted.keys()], ['newer', 'retry', 'other']);
+  assert.equal(mounted.get('other'), surviving);
+  assert.equal(reads, replacement.length);
+});
 
 test("daily animation endpoint buttons send every model lane directly to the oldest or newest end", async () => {
   const runs = ["one", "two"].flatMap(name => ["09", "12", "18"].map(hour => {
@@ -41,6 +66,120 @@ test("a history row closes its result when pressed again", async () => {
   await row.fire("click");
   assert.equal(ui.elements.get("history-detail").hidden, true);
   assert.equal(row.getAttribute("aria-pressed"), "false");
+});
+
+for (const source of ["manual", "automatic"]) test(`${source} history marks a fully cancelled batch without presenting an error`, async t => {
+  const runs = ["cancelled", "queued"].map((status, index) => ({
+    ...record(`run-${index}`, "batch", "candy", status, at, index ? "two" : "one"), source, scheduledAt: at
+  }));
+  const ui = await uiHarness({ bootstrap: bootstrap(runs), search: "?view=history" });
+  t.after(() => ui.closeStream());
+  const row = await waitFor(() => childrenWith(ui, "history-list", "history-row")[0]);
+  const badge = row.querySelector(".badge");
+  assert.match(badge.textContent, /排队中/);
+  ui.event("run", { run: { ...runs[1], status: "cancelled" } });
+  await waitFor(() => row.title.includes("two：已取消"));
+  assert.equal(badge.textContent, "已取消");
+  assert.equal(badge.className, "badge cancelled");
+  assert.match(row.getAttribute("aria-label"), /2 份结果，已取消$/);
+});
+
+test("one cancellation does not hide a real failure in the same history batch", async t => {
+  const runs = [record("one", "batch", "candy", "cancelled", at), record("two", "batch", "candy", "error", at, "two")];
+  const ui = await uiHarness({ bootstrap: bootstrap(runs), search: "?view=history" });
+  t.after(() => ui.closeStream());
+  const row = await waitFor(() => childrenWith(ui, "history-list", "history-row")[0]);
+  assert.equal(row.querySelector(".badge").className, "badge error");
+  assert.equal(row.querySelector(".badge").textContent, "0/2 完成");
+});
+
+for (const kind of ["candy", "pelican", "fingerprint"]) test(`${kind} history card reports a failed cancellation locally until successful retry`, async t => {
+  const run = record("one", "batch", kind, "running", at);
+  let attempts = 0;
+  const ui = await uiHarness({ bootstrap: bootstrap([run]), search: "?view=history", detail: () => {
+    if (++attempts < 3) throw new Error(`取消失败 ${attempts}`);
+    return { ...run, status: "cancelled" };
+  } });
+  t.after(() => ui.closeStream());
+  const row = await waitFor(() => childrenWith(ui, "history-list", "history-row")[0]);
+  await row.fire("click");
+  const card = ui.elements.get("history-results").querySelector(".result-card");
+  const cancel = card.querySelectorAll("button").find(control => control.getAttribute("aria-label")?.startsWith("取消"));
+  cancel.focus();
+  for (const attempt of [1, 2]) {
+    await cancel.fire("click");
+    assert.equal(card.querySelectorAll(".card-cancel-error").length, 1);
+    const local = card.querySelector(".card-cancel-error");
+    assert.equal(local.textContent, `取消失败 ${attempt}`);
+    assert.equal(cancel.getAttribute("aria-describedby"), local.id);
+    assert.equal(ui.elements.get("notice").textContent, local.textContent);
+    assert.ok(ui.document.activeElement === cancel);
+  }
+  await cancel.fire("click");
+  assert.equal(card.querySelector(".card-cancel-error"), null);
+  assert.equal(cancel.getAttribute("aria-describedby"), null);
+  assert.equal(ui.elements.get("notice").hidden, true);
+  assert.ok(ui.document.activeElement === card.querySelector(".detail-button"));
+});
+
+test("a terminal event clears only its own cancellation feedback and ignores a late failure", async t => {
+  const runs = [record("one", "batch", "candy", "running", at), record("two", "batch", "candy", "queued", at, "two")];
+  const pending = Promise.withResolvers();
+  const ui = await uiHarness({ bootstrap: bootstrap(runs), search: "?view=history", detail: id => {
+    if (id === "two") return pending.promise;
+    throw new Error("取消失败");
+  } });
+  t.after(() => ui.closeStream());
+  const row = await waitFor(() => childrenWith(ui, "history-list", "history-row")[0]);
+  await row.fire("click");
+  const cards = ui.elements.get("history-results").querySelectorAll(".result-card");
+  const [first, second] = ["one", "two"].map(id => cards.find(card => card.dataset.runId === id));
+  const cancel = card => card.querySelectorAll("button").find(control => control.getAttribute("aria-label") === "取消糖果测试");
+  await cancel(first).fire("click");
+  assert.match(first.textContent, /取消失败/);
+  assert.doesNotMatch(second.textContent, /取消失败/);
+  cancel(second).focus();
+  const waiting = cancel(second).fire("click");
+  const other = first.querySelector(".detail-button"); other.focus();
+  ui.event("queue-error", { error: "另一个队列提示" });
+  for (const run of runs) ui.event("run", { run: { ...run, status: "cancelled" } });
+  await waitFor(() => cards.every(card => card.dataset.state === "cancelled"));
+  pending.reject(new Error("迟到的取消失败"));
+  await waiting;
+  assert.ok(cards.every(card => !card.querySelector(".card-cancel-error")));
+  assert.equal(ui.elements.get("notice").textContent, "另一个队列提示");
+  assert.ok(ui.document.activeElement === other);
+});
+
+test("daily candy history identifies cancellations separately without changing the judged ratio", async t => {
+  const runs = ["completed", "completed", "error", "interrupted", "running"].map((status, index) => {
+    const time = `2026-11-17T1${index}:00:00.000Z`;
+    return { ...record(`run-${index}`, `batch-${index}`, "candy", status, time), source: "automatic", scheduledAt: time,
+      ...(status === "completed" ? { candy: { verdict: index === 0 ? "match" : "mismatch" } } : {}) };
+  });
+  const ui = await uiHarness({ bootstrap: bootstrap(runs), search: "?view=history" });
+  t.after(() => ui.closeStream());
+  const row = await waitFor(() => childrenWith(ui, "history-list", "history-row")[0]);
+  await row.fire("click");
+  const results = ui.elements.get("history-results");
+  const summary = () => results.querySelector(".exception-summary").textContent;
+  assert.equal(summary(), "请求失败 1 · 中断 1");
+  ui.event("run", { run: { ...runs.at(-1), status: "cancelled" } });
+  await waitFor(() => childrenWith(ui, "history-results", "candy-bar").some(control => control.getAttribute("aria-label").includes("14:00 · 已取消")));
+  assert.equal(summary(), "请求失败 1 · 中断 1 · 已取消 1");
+  assert.match(results.querySelector(".history-slot-legend").textContent, /取消/);
+  assert.equal(results.querySelector(".candy-ratio").textContent, "50%");
+  assert.match(results.querySelector(".candy-metric").textContent, /1 \/ 2 个可判定结果/);
+});
+
+test("daily animation history shows the cancelled state directly on its result card", async t => {
+  const run = { ...record("animation", "daily", "pelican", "cancelled", at), source: "automatic", scheduledAt: at };
+  const ui = await uiHarness({ bootstrap: bootstrap([run]), detail: () => run, search: "?view=history" });
+  t.after(() => ui.closeStream());
+  const row = await waitFor(() => childrenWith(ui, "history-list", "history-row")[0]);
+  await row.fire("click");
+  const lane = ui.elements.get("history-results").querySelector(".history-animation-lane");
+  assert.equal(lane.querySelector(".badge").textContent, "已取消");
 });
 
 test("a daily candy stripe selects only its own model and time", async () => {

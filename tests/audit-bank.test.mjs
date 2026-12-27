@@ -6,6 +6,27 @@ import { join } from "node:path";
 import { FingerprintBank } from "../lib/fingerprint-bank.mjs";
 import { temporary } from "./helpers.mjs";
 import { referenceFixture } from "./fingerprint-helpers.mjs";
+import * as scoring from "../vendor/lmfpd-sdk/index.js";
+
+test("the reference client only downloads public data and the scoring module has no network API", async t => {
+  const fixture = referenceFixture("offline-scoring", true), dir = await temporary(t), originalFetch = globalThis.fetch;
+  const requests = [], bank = new FingerprintBank({ dir });
+  t.after(async () => { await bank.close(); globalThis.fetch = originalFetch; });
+  globalThis.fetch = async (input, options) => {
+    const request = new Request(input, options);
+    requests.push([request.url, request.method, request.redirect, request.body, [...request.headers]]);
+    return new Response(request.url.endsWith("bundle.json") ? fixture.bundle : fixture.compressed);
+  };
+  const { detector } = await bank.load();
+  await bank.checkForUpdate({ force: true });
+  assert.deepEqual(requests, [
+    "https://lm.ikale.io/data/bundle.json", "https://lm.ikale.io/data/chunks/fixture.zst",
+    "https://lm.ikale.io/data/bundle.json", "https://cdn.jsdmirror.com/npm/lmfpd-data@latest/bundle.json"
+  ].map(url => [url, "GET", "error", null, []]));
+  assert.equal(typeof detector.analyze, "function");
+  assert.equal("detect" in detector, false);
+  assert.deepEqual(Object.keys(scoring).sort(), ["buildRequest", "createDetector", "decompress", "generateChallenges", "parseNumbers"]);
+});
 
 const LIMIT = 128 * 1024 * 1024;
 function frame(bytes, size = bytes.length, width = size < 256 ? 1 : 4) {

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile, readdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, unlink, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { enhancementSetup } from './enhancement-helpers.mjs';
 import { occurrence, Scheduler } from '../lib/scheduler.mjs';
@@ -19,6 +19,19 @@ function directAvailability(runner) {
   };
   return value => { available = value; };
 }
+
+test('merge is only a preset operation and cannot silently replace other local settings', async context => {
+  const { config, settings } = await setup(context);
+  await settings.save({ expectedRevision: 0, patch: { queue: { ...DEFAULT_QUEUE, providerConcurrency: 2 } } });
+  const document = config.export();
+  const before = settings.snapshot();
+  for (const key of ['retention', 'queue']) {
+    assert.ok(document.payload.settings[key]);
+    await assert.rejects(config.preview({ document, choices: { settings: { [key]: 'merge' } } }), error => error.status === 400);
+  }
+  assert.deepEqual(settings.snapshot(), before);
+  assert.equal(config.tokens.size, 0);
+});
 
 test('matching presets retain a local client on merge and restore each exported policy on overwrite', async context => {
   const { settings, config, seen } = await setup(context);
@@ -117,6 +130,23 @@ test('import distinguishes calendar edits from a label change or reordered weekd
     assert.equal(stored.end, end);
   }
   assert.equal(seen.length, 0);
+});
+
+test('overwriting a schedule prunes watermarks from its prior revision', async context => {
+  const { favorites, config } = await setup(context);
+  const favorite = await favorites.save({ modelId: 'fixture/one' });
+  const at = new Date(Math.floor(Date.now() / 60000) * 60000), time = at.toISOString().slice(11, 16);
+  const plan = await favorites.savePlan({ favoriteIds: [favorite.id], kinds: ['candy'], enabled: true, days: [at.getUTCDay()], timeZone: 'UTC', times: [time] });
+  const key = `${plan.id}:${plan.revision}:${at.toISOString().slice(0, 10)}:${time}`;
+  assert.equal((await favorites.claim([{ key, at: at.toISOString(), plan }], at.toISOString())).length, 1);
+  assert.equal(favorites.state.claimWatermarks.length, 1);
+  const document = config.export();
+  document.payload.plans[0].times = [time === '23:59' ? '00:00' : '23:59'];
+  document.digest = transfer.configDigest(document.payload);
+  const preview = await config.preview({ document, choices: { plans: { [document.payload.plans[0].sourceRef]: 'overwrite' } } });
+  await config.apply({ token: preview.token, confirm: true });
+  assert.equal(favorites.state.plans[0].revision, plan.revision + 1);
+  assert.deepEqual(favorites.state.claimWatermarks, []);
 });
 
 test('overwriting one kind of favorite parameters only pauses schedules that use them', async t => {
@@ -235,6 +265,40 @@ test('import keeps untouched local plans, pauses affected/new plans, keeps claim
   await assert.rejects(config.apply({token:preview.token,confirm:true}),/预览|token/);
 });
 
+test('a conflicting import does not skip an unrelated plan before the first tick of the minute', async context => {
+  const { config, settings, favorites } = await setup(context);
+  const favorite = await favorites.save({ modelId: 'fixture/one' });
+  const plan = await favorites.savePlan({ favoriteIds: [favorite.id], kinds: ['candy'], enabled: true, days: [1], times: ['10:00'], timeZone: 'UTC' });
+  let now = Date.parse('2026-12-28T09:59:59Z');
+  config.now = () => now;
+  config.scheduler = new Scheduler(favorites, () => new Date(now));
+  const claimed = [];
+  context.mock.method(favorites, 'claim', async due => { claimed.push(...due.map(item => item.plan.id)); return []; });
+  const preview = await config.preview({ document: config.export() });
+  await settings.save({ expectedRevision: settings.snapshot().revision, patch: { progressNotice: { enabled: false } } });
+  now += 2000;
+  await assert.rejects(config.apply({ token: preview.token, confirm: true }), error => error.status === 409);
+  await config.scheduler.tick();
+  await config.scheduler.tick();
+  assert.deepEqual(claimed, [plan.id]);
+});
+
+test('settings-only and all-skipped imports work offline without weakening target validation', async context => {
+  const { config, settings, runner, favorites } = await setup(context);
+  const document = config.export();
+  document.payload.settings.progressNotice.enabled = false;
+  document.digest = transfer.configDigest(document.payload);
+  await favorites.save({ modelId: 'fixture/one' });
+  const withTarget = config.export();
+  const lookup = context.mock.method(runner, 'models', async () => { throw new Error('offline catalog'); });
+  const preview = await config.preview({ document, choices: { settings: { progressNotice: 'overwrite' } } });
+  await config.apply({ token: preview.token, confirm: true });
+  assert.equal(settings.snapshot().progressNotice.enabled, false);
+  assert.ok((await config.preview({ document: withTarget, choices: { targets: { 'target-1': 'skip' } } })).token);
+  assert.equal(lookup.mock.callCount(), 0);
+  await assert.rejects(config.preview({ document: withTarget }), /offline catalog/);
+});
+
 test('stale local revisions and queued requests make configuration apply return conflict', async t => {
   const {runner,config,settings}=await setup(t),doc=config.export();
   const preview=await config.preview({document:doc});
@@ -328,6 +392,63 @@ for (const { name, preparation, save } of [
   } finally { release(); await saving; }
 });
 
+test('discarded import previews release only their own retention proofs', async context => {
+  const { config, runner } = await setup(context);
+  const direct = await runner.previewRetention({ days: 2 });
+  const document = config.export(), choices = { settings: { retention: 'overwrite' } };
+  document.payload.settings.retention.days = 1;
+  document.digest = transfer.configDigest(document.payload);
+  const first = await config.preview({ document, choices });
+  let latest;
+  for (let index = 0; index < 20; index++) latest = await config.preview({ document, choices });
+  await assert.rejects(config.apply({ token: first.token, confirm: true, confirmRetention: true }), error => error.status === 409);
+  assert.throws(() => runner.retentionPreviews.context(first.retentionImpact.previewToken), error => error.status === 409);
+  assert.equal(runner.retentionPreviews.context(latest.retentionImpact.previewToken).days, 1);
+  await config.close();
+  assert.equal(runner.retentionPreviews.tokens.size, 1);
+  assert.equal(runner.retentionPreviews.context(direct.previewToken).days, 2);
+});
+
+test('unresolved and concurrently invalidated imports leave no stray retention proofs', async context => {
+  const { config, runner, settings, favorites } = await setup(context);
+  await favorites.save({ modelId: 'fixture/one' });
+  const document = config.export(), choices = { settings: { retention: 'overwrite' } };
+  document.payload.settings.retention.days = 1;
+  document.digest = transfer.configDigest(document.payload);
+  context.mock.method(runner, 'models', async () => []);
+  const unresolved = await config.preview({ document, choices });
+  assert.equal(unresolved.token, null);
+  assert.equal(unresolved.unresolved[0].code, 'model_unavailable');
+  assert.equal(runner.retentionPreviews.tokens.size, 0);
+  const original = runner.previewRetention.bind(runner);
+  context.mock.method(runner, 'previewRetention', async input => {
+    const impact = await original(input);
+    await settings.save({ expectedRevision: settings.snapshot().revision, patch: { progressNotice: { enabled: false } } });
+    return impact;
+  });
+  choices.targets = { 'target-1': 'skip' };
+  await assert.rejects(config.preview({ document, choices }), error => error.status === 409);
+  assert.equal(runner.retentionPreviews.tokens.size, 0);
+});
+
+test('expired and stale import confirmations release their retention proofs without dropping retryable ones', async context => {
+  const { config, runner, settings } = await setup(context);
+  let now = Date.now();
+  config.now = () => now;
+  const document = config.export(), choices = { settings: { retention: 'overwrite' } };
+  document.payload.settings.retention.days = 1;
+  document.digest = transfer.configDigest(document.payload);
+  for (const cause of ['stale', 'expired']) {
+    const preview = await config.preview({ document, choices });
+    await assert.rejects(config.apply({ token: preview.token, confirm: true }), /保留|影响/);
+    assert.equal(runner.retentionPreviews.context(preview.retentionImpact.previewToken).days, 1);
+    if (cause === 'stale') await settings.save({ expectedRevision: settings.snapshot().revision, patch: { progressNotice: { enabled: false } } });
+    else now += 300000;
+    await assert.rejects(config.apply({ token: preview.token, confirm: true, confirmRetention: true }), error => error.status === 409);
+    assert.throws(() => runner.retentionPreviews.context(preview.retentionImpact.previewToken), error => error.status === 409);
+  }
+});
+
 test('shorter imported retention requires the same fixed impact confirmation', async t => {
   const {config}=await setup(t),doc=config.export();doc.payload.settings.retention={days:1};doc.digest=transfer.configDigest(doc.payload);
   const preview=await config.preview({document:doc,choices:{settings:{retention:'overwrite'}}});assert.ok(preview.retentionImpact);
@@ -345,6 +466,31 @@ test('all prepared/replace/committed interruption points recover a complete old 
     const disk=JSON.parse(await readFile(join(env.dir,'.settings','state.json'),'utf8'));
     assert.equal(disk.progressNotice.enabled,point==='committed'?false:true);
     const state=JSON.parse(await readFile(join(env.dir,'.favorites','state.json'),'utf8'));assert.equal(state.schema,3);
+  }
+});
+
+test('a retry cannot remove an active or interrupted transaction and cleanup failure does not undo recovery', async context => {
+  for (const point of ['replaced:settings', 'committed']) {
+    const { config, dir } = await setup(context), document = config.export(), imports = join(dir, '.imports');
+    document.payload.settings.progressNotice.enabled = false; document.digest = transfer.configDigest(document.payload);
+    const preview = await config.preview({ document, choices: { settings: { progressNotice: 'overwrite' } } });
+    config.io.step = async (stage, action) => {
+      await action();
+      if (stage !== point) return;
+      await assert.rejects(config.retryCleanup(), error => error.status === 409);
+      throw Object.assign(Error('interruption'), { crash: true });
+    };
+    await assert.rejects(config.apply({ token: preview.token, confirm: true }), /interruption/);
+    const interrupted = await readdir(imports); assert.ok(interrupted.includes('journal.json'));
+    await assert.rejects(config.retryCleanup(), error => error.status === 503);
+    assert.deepEqual(await readdir(imports), interrupted);
+    const recovery = await transfer.recoverConfigJournal(dir, { remove: async () => { throw Error('locked'); } });
+    assert.equal(recovery.recoveryError, ''); assert.ok(recovery.cleanupWarning);
+    assert.equal(recovery.recovered, point === 'committed' ? 'new' : 'old');
+    const saved = await readFile(join(dir, '.settings/state.json'));
+    assert.equal(JSON.parse(saved).progressNotice.enabled, point !== 'committed');
+    assert.equal((await transfer.recoverConfigJournal(dir)).cleanupWarning, '');
+    assert.deepEqual(await readdir(imports), []); assert.deepEqual(await readFile(join(dir, '.settings/state.json')), saved);
   }
 });
 
@@ -389,6 +535,91 @@ test('successful configuration imports do not accumulate completed recovery snap
     await config.apply({ token: preview.token, confirm: true });
   }
   assert.deepEqual(await readdir(join(dir, '.imports')), [], 'Completed snapshots and archived journals have no later recovery use');
+});
+
+test('journal recovery reclaims only stale exact-name import scratch files', async t => {
+  const { dir } = await setup(t), imports = join(dir, '.imports');
+  await mkdir(imports);
+  const stale = 'journal.json.' + randomUUID() + '.tmp', recent = 'journal.json.' + randomUUID() + '.tmp', oversized = 'journal.json.' + randomUUID() + '.tmp', unknown = 'notes.' + randomUUID() + '.tmp';
+  const abandoned = `${randomUUID()}-settings-new.json.${randomUUID()}.tmp`, pending = `${randomUUID()}-favorites-old.json.${randomUUID()}.tmp`;
+  for (const name of [stale, recent, unknown, abandoned, pending]) await writeFile(join(imports, name), '{}');
+  await writeFile(join(imports, oversized), Buffer.alloc(2 * 1024 * 1024 + 1));
+  const expired = new Date(Date.now() - 25 * 60 * 60 * 1000);
+  for (const name of [stale, oversized, abandoned, unknown]) await utimes(join(imports, name), expired, expired);
+  await transfer.recoverConfigJournal(dir);
+  const remaining = await readdir(imports);
+  assert.ok(!remaining.includes(stale));
+  assert.ok(!remaining.includes(abandoned));
+  assert.ok(remaining.includes(pending));
+  assert.ok(remaining.includes(recent));
+  assert.ok(remaining.includes(oversized));
+  assert.ok(remaining.includes(unknown));
+});
+
+test('one locked import snapshot does not block subsequent garbage collection', async context => {
+  const { config, dir } = await setup(context);
+  let locked;
+  config.io.removeImportArtifact = async path => {
+    locked ??= path;
+    if (path === locked) throw Error('locked');
+    await unlink(path);
+  };
+  for (let index = 0; index < 3; index++) {
+    const preview = await config.preview({ document: config.export() });
+    const result = await config.apply({ token: preview.token, confirm: true });
+    assert.equal(result.applied, true); assert.ok(result.cleanupWarning);
+    const remaining = await readdir(join(dir, '.imports'));
+    assert.deepEqual(remaining.map(name => join(dir, '.imports', name)), [locked]);
+  }
+});
+
+test('retry and import leave an unresolved journal and all recovery files untouched', async context => {
+  const { config, dir } = await setup(context), imports = join(dir, '.imports');
+  const preview = await config.preview({ document: config.export() });
+  await mkdir(imports);
+  const backup = join(imports, `${randomUUID()}-settings-old.json`), journal = join(imports, 'journal.json');
+  await writeFile(backup, 'retained'); await writeFile(journal, 'pending recovery');
+  await assert.rejects(config.retryCleanup(), error => error.status === 503);
+  await assert.rejects(config.apply({ token: preview.token, confirm: true }), error => error.status === 503);
+  assert.equal(await readFile(backup, 'utf8'), 'retained');
+  assert.equal(await readFile(journal, 'utf8'), 'pending recovery');
+});
+
+test('cleanup retries exclude imports and duplicates until shutdown drains the accepted cleanup', async context => {
+  const { config, dir } = await setup(context), imports = join(dir, '.imports');
+  const preview = await config.preview({ document: config.export() });
+  await mkdir(imports); await writeFile(join(imports, `${randomUUID()}-settings-old.json`), '{}');
+  let release, entered = false, closed = false;
+  const gate = new Promise(resolve => { release = resolve; });
+  config.io.removeImportArtifact = async path => { if (!entered) { entered = true; await gate; } await unlink(path); };
+  const retry = config.retryCleanup(); let closing;
+  try {
+    await waitFor(() => entered);
+    await assert.rejects(config.apply({ token: preview.token, confirm: true }), error => error.status === 409);
+    await assert.rejects(config.retryCleanup(), error => error.status === 409);
+    closing = config.close().then(() => { closed = true; });
+    await delay(20); assert.equal(closed, false);
+  } finally { release(); await retry; await closing; }
+  assert.equal(closed, true); assert.deepEqual(await readdir(imports), []);
+  await assert.rejects(config.retryCleanup(), error => error.status === 503);
+});
+
+test('import artifact cleanup failure is a safe warning and can be retried without failing the import', async t => {
+  const env = await setup(t), document = env.config.export();
+  document.payload.settings.progressNotice.enabled = false; document.digest = transfer.configDigest(document.payload);
+  const preview = await env.config.preview({ document, choices: { settings: { progressNotice: 'overwrite' } } });
+  env.config.io.removeImportArtifact = async () => { throw Error('private path and synthetic-key must not escape'); };
+  const applied = await env.config.apply({ token: preview.token, confirm: true });
+  assert.equal(applied.applied, true);
+  assert.match(applied.cleanupWarning, /^配置事务已恢复，但恢复文件清理未完成；文件已保留，可稍后重试。$/);
+  assert.equal(JSON.stringify(applied).includes('synthetic-key'), false);
+  assert.equal(env.settings.snapshot().progressNotice.enabled, false);
+  assert.ok((await readdir(join(env.dir, '.imports'))).length > 0);
+  const retried = await env.config.retryCleanup();
+  assert.equal(retried.cleanupWarning, applied.cleanupWarning);
+  env.config.io.removeImportArtifact = undefined;
+  assert.deepEqual(await env.config.retryCleanup(), { cleanupWarning: '' });
+  assert.deepEqual(await readdir(join(env.dir, '.imports')), []);
 });
 
 test('runner rejects new mutations while committing configuration maintenance', async t => {

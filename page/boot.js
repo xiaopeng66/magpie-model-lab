@@ -14,6 +14,10 @@
   const port = Number.isInteger(configured) && configured > 0 && configured < 65536 ? configured : 3489;
   const service = window.magpie.service;
   const target = service ? new URL(service, location.href) : new URL(`http://127.0.0.1:${port}/`);
+  if (service) {
+    target.searchParams.set("web", "1");
+    target.searchParams.set("_o", new URL(location.href).origin);
+  }
   let providerAction = null;
   window.magpie.onAction?.((action) => {
     if (action?.id !== "fingerprint") return;

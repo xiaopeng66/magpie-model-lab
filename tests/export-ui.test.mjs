@@ -16,10 +16,13 @@ test('JSON download waits for a confirmed save and blocks repeated clicks while 
   await waitFor(() => calls === 1); assert.equal(download.disabled, true); assert.equal(download.getAttribute('aria-busy'), 'true');
   const sharing = ui.descendants(ui.elements.get('drawer-content'), 'input').find(control => control.type === 'checkbox');
   assert.equal(sharing.disabled, true, 'The export mode cannot change while its snapshot is in the native save dialog');
+  const copy = button(ui, 'drawer-tools', '复制 JSON');
+  assert.equal(copy.disabled, true, 'Copy must not replace the pending save feedback');
   assert.match(ui.elements.get('drawer-status').textContent, /保存位置/); await download.fire('click'); assert.equal(calls, 1);
   release({ path: 'C:/selected/saved.json' }); await saving;
   assert.deepEqual(sent, { path: 'api/batches/batch/save', body: {} }); assert.equal(download.disabled, false); assert.equal(download.getAttribute('aria-busy'), null);
   assert.equal(sharing.disabled, false);
+  assert.equal(copy.disabled, false);
   assert.match(ui.elements.get('drawer-status').textContent, /已保存.*saved\.json/);
 });
 
@@ -54,6 +57,56 @@ test('sharing checkbox refreshes the copied JSON and applies the same mode to na
   await button(ui, 'drawer-tools', '复制 JSON').fire('click');
   assert.equal(JSON.parse(copied).runs[0].account, undefined);
   await download.fire('click'); assert.deepEqual(saved, { shareMode: true });
+});
+
+for (const denied of [false, true]) test(`an outstanding JSON copy keeps its export mode and restores the right focus on ${denied ? 'denial' : 'success'}`, async context => {
+  const pending = Promise.withResolvers(), writes = [];
+  context.after(pending.resolve);
+  const ui = await uiHarness({ bootstrap: boot([run]), exportBatch: (_id, options) => ({ format: options.shareMode ? 'shared' : 'full' }),
+    writeClipboard: value => { writes.push(JSON.parse(value).format); return pending.promise; } });
+  const download = await open(ui), copy = button(ui, 'drawer-tools', '复制 JSON');
+  const sharing = ui.descendants(ui.elements.get('drawer-content'), 'input').find(control => control.type === 'checkbox');
+  const source = ui.descendants(ui.elements.get('drawer-content'), 'textarea')[0];
+  copy.focus();
+  const copying = copy.fire('click');
+  assert.deepEqual(writes, ['full']);
+  assert.equal(sharing.disabled, true);
+  assert.equal(download.disabled, true);
+  assert.equal(button(ui, 'drawer-footer', '关闭 JSON').disabled, false);
+  assert.equal(ui.document.activeElement === ui.elements.get('drawer-title'), true);
+  await copy.fire('click'); await download.fire('click');
+  assert.deepEqual(writes, ['full']);
+  if (denied) pending.reject(new Error('copy denied')); else pending.resolve();
+  await copying;
+  assert.equal(sharing.disabled || copy.disabled || download.disabled, false);
+  assert.equal(ui.document.activeElement === (denied ? source : copy), true);
+  if (denied) {
+    assert.equal(source.selectionStart, 0); assert.equal(source.selectionEnd, source.value.length);
+    assert.match(ui.elements.get('drawer-status').textContent, /选中/);
+  } else assert.match(ui.elements.get('drawer-status').textContent, /已复制/);
+  sharing.checked = true; await sharing.fire('change');
+  assert.equal(ui.elements.get('drawer-status').hidden, true);
+  assert.equal(JSON.parse(source.value).format, 'shared');
+  await copy.fire('click');
+  assert.deepEqual(writes, ['full', 'shared']);
+});
+
+test('JSON copy restores lost focus without pulling it away from a chosen control', async () => {
+  const pending = [Promise.withResolvers(), Promise.withResolvers()];
+  let request = 0;
+  const ui = await uiHarness({ bootstrap: boot([run]), exportBatch: () => ({ runs: [run] }),
+    writeClipboard: () => pending[request++].promise });
+  await open(ui);
+  const copy = button(ui, 'drawer-tools', '复制 JSON'), close = button(ui, 'drawer-footer', '关闭 JSON');
+  ui.document.body ??= ui.document.createElement('body');
+  for (const [index, target] of [ui.document.body, close].entries()) {
+    copy.focus();
+    const copying = copy.fire('click');
+    target.focus();
+    pending[index].resolve();
+    await copying;
+    assert.ok(ui.document.activeElement === (target === close ? close : copy));
+  }
 });
 
 test('switching sharing mode during export waits for the previous read and shows the latest mode', async () => {

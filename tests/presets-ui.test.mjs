@@ -242,6 +242,69 @@ test("preset management uses the existing drawer and sends a parameter snapshot 
   assert.equal(saved.parameters.api, "gemini");
 });
 
+test('deleting a preset keeps the result keyboard-accessible when delete becomes unavailable', async context => {
+  const state = presetState();
+  const ui = await uiHarness({ bootstrap: { models: [], runs: [], defaultPrompt: 'animate', settings: state, settingsCapabilities: { memory: true, presets: true } },
+    settings: async (_path, options) => {
+      if (!options.body) return { settings: state };
+      assert.deepEqual(JSON.parse(options.body).patch, { presetDelete: { id: 'a' } });
+      return { revision: 1, changed: {} };
+    } });
+  context.after(() => ui.closeStream());
+  const opener = ui.elements.get('manage-presets');
+  await waitFor(() => !opener.hidden); await opener.fire('click');
+  const controls = ui.descendants(ui.elements.get('drawer-content'));
+  const pick = controls.find(control => control.getAttribute('aria-label') === '选择方案');
+  pick.value = 'a'; await pick.fire('change');
+  const remove = controls.find(control => control.tagName === 'BUTTON' && control.textContent === '删除方案');
+  remove.focus(); const pending = remove.fire('click');
+  await waitFor(() => ui.elements.get('confirm-dialog').open);
+  await ui.elements.get('confirm-accept').fire('click'); await pending;
+  assert.equal(remove.disabled, true);
+  assert.match(ui.document.activeElement.textContent, /方案已删除/);
+  assert.ok(ui.elements.get('drawer-content').contains(ui.document.activeElement));
+  await ui.elements.get('favorite-drawer').fire('keydown', { key: 'Escape' });
+  assert.ok(ui.document.activeElement === opener);
+});
+
+test('preset deletion rechecks the displayed version after confirmation instead of deleting a remote edit', async context => {
+  const state = presetState(); let writes = 0;
+  const ui = await uiHarness({ bootstrap: { models: [], runs: [], defaultPrompt: 'animate', settings: state, settingsCapabilities: { memory: true, presets: true } },
+    settings: async (_path, options) => {
+      if (!options.body) return { settings: state };
+      writes++; return { revision: ++state.revision, changed: {} };
+    } });
+  context.after(() => ui.closeStream());
+  const opener = ui.elements.get('manage-presets');
+  await waitFor(() => !opener.hidden); await opener.fire('click');
+  const content = ui.elements.get('drawer-content'), controls = ui.descendants(content);
+  const pick = controls.find(control => control.getAttribute('aria-label') === '选择方案');
+  pick.value = 'a'; await pick.fire('change');
+  const remove = controls.find(control => control.tagName === 'BUTTON' && control.textContent === '删除方案');
+  const pending = remove.fire('click'); await waitFor(() => ui.elements.get('confirm-dialog').open);
+  state.presets.find(preset => preset.id === 'a').name = '另一个窗口刚刚改名'; state.revision++;
+  await ui.elements.get('confirm-accept').fire('click'); await pending;
+  assert.equal(writes, 0); assert.match(content.textContent, /其他页面修改或删除/);
+  assert.equal(pick.value, 'a');
+});
+
+test('adding the last effort model and removing its row both leave a usable focus target', async context => {
+  const state = presetState();
+  const ui = await uiHarness({ bootstrap: { models: [{ id: 'fixture/one', name: 'One', provider: 'fixture', efforts: ['low'] }], runs: [], defaultPrompt: 'animate', settings: state,
+    settingsCapabilities: { memory: true, presets: true } }, settings: async () => ({ settings: state }) });
+  context.after(() => ui.closeStream());
+  await waitFor(() => !ui.elements.get('manage-presets').hidden); await ui.elements.get('manage-presets').fire('click');
+  const buttons = () => ui.descendants(ui.elements.get('drawer-content'), 'button');
+  const add = buttons().find(control => control.textContent === '添加模型思考档位');
+  add.focus(); await add.fire('click');
+  assert.equal(add.disabled, true);
+  assert.equal(ui.document.activeElement.getAttribute('aria-label'), '方案档位模型');
+  const remove = buttons().find(control => control.textContent === '移除此档位');
+  remove.focus(); await remove.fire('click');
+  assert.equal(add.disabled, false);
+  assert.ok(ui.document.activeElement === add);
+});
+
 for (const action of ['new', 'switch', 'delete']) for (const cancel of ['button', 'Escape'])
   test(`canceling preset ${action} with ${cancel} retains the draft and restores trigger focus`, async t => {
     const state = { revision: 0, manual: Object.fromEntries(['pelican', 'candy', 'fingerprint'].map(kind => [kind, parameterDefaults(kind, 'animate')])),

@@ -27,9 +27,11 @@ test('saving JSON waits for a native picker and returns the path only after writ
   const { launch, calls } = launcher({ code: 0, output: path });
   const result = await exports.saveJSON(data, filename, { platform: 'win32', launch });
   assert.deepEqual(result, { path }); assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), data);
-  assert.equal(calls.length, 1); assert.match(calls[0].command, /[/\\]vendor[/\\]json-save[/\\]SaveJson\.exe$/);
-  assert.equal(calls[0].options.shell, undefined); assert.equal(calls[0].options.windowsHide, false);
-  assert.deepEqual(calls[0].args, [filename, String(process.ppid)]);
+  assert.equal(calls.length, 1); assert.match(calls[0].command, /[/\\]WindowsPowerShell[/\\]v1\.0[/\\]powershell\.exe$/i);
+  assert.equal(calls[0].options.shell, undefined); assert.equal(calls[0].options.windowsHide, true);
+  const script = calls[0].args[5];
+  assert.match(script, /[/\\]vendor[/\\]json-save[/\\]SaveFile\.ps1$/);
+  assert.deepEqual(calls[0].args, ['-NoLogo', '-NoProfile', '-NonInteractive', '-STA', '-File', script, filename, String(process.ppid)]);
   assert.ok(!calls[0].args.some(argument => argument.includes(path) || argument.includes(data.runs[0].content)));
 });
 
@@ -71,7 +73,7 @@ test('Windows helpers must match the package checksums before launching', async 
   await cp(new URL('../vendor/', import.meta.url), vendor, { recursive: true });
   const { verifiedWindowsHelper } = await import(pathToFileURL(join(dir, 'lib/windows-helpers.mjs')).href);
   const { saveJSON } = await import(pathToFileURL(join(dir, 'lib/export.mjs')).href);
-  for (const helper of ['json-save/SaveJson.exe', 'gifenc/CopyGif.ps1']) {
+  for (const helper of ['json-save/SaveFile.ps1', 'gifenc/CopyGif.ps1']) {
     const path = await verifiedWindowsHelper(helper);
     assert.equal(path, join(vendor, helper));
     await writeFile(path, 'damaged fixture');

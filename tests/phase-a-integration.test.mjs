@@ -33,7 +33,7 @@ test("phase A authenticated flow freezes queued presets, protects cleanup, resto
   await waitFor(async () => (await call("api/runs")).runs.every(run => run.status === "completed"));
   assert.ok(upstream.seen.requests.every(payload => payload.messages[0].content === "captured animation" && payload.max_tokens === undefined));
   for (const run of submitted.runs) { const detail = await call(`api/runs/${run.id}`); assert.equal(detail.timeoutMs, 1800000); assert.equal(detail.concurrency, 1); assert.equal(detail.progress.phase, "ended"); assert.equal(detail.runtimeTiming, undefined); }
-  const protectedId = submitted.runs[0].id; await call("api/runs/annotations", { runId: protectedId, expectedRevision: 0, protected: true });
+  const protectedId = submitted.runs[0].id, annotationState = await call("api/bootstrap"); await call("api/runs/annotations", { runId: protectedId, expectedRevision: annotationState.annotations.revision, protected: true });
   revision = (await call("api/settings/save", { expectedRevision: revision, patch: { retention: { days: 30 } } })).revision;
   now += 8 * 86400000; const preview = await call("api/retention/preview", { days: 7 }); assert.equal(preview.candidateCount, 1); assert.equal(preview.skippedProtected, 1);
   revision = (await call("api/settings/save", { expectedRevision: revision, patch: { retention: { days: 7 } }, previewToken: preview.previewToken })).revision;

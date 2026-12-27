@@ -13,6 +13,27 @@ const boot = runs => ({ runs: runs.map(summary), models: ["one", "two"].map(name
 const descendantsWith = (ui, root, name) => ui.descendants(root).filter(element => element.className.split(/\s+/).includes(name));
 
 for (const [kind, view] of [["pelican", "current"], ["fingerprint", "fingerprint"], ["candy", "candy"]]) {
+  test(`${kind} batch jump returns to the start of a region taller than the viewport`, async context => {
+    const records = [record("current", kind), record("older", kind, { batchId: "older-batch", createdAt: "2026-11-20T01:00:00Z" })];
+    const ui = await uiHarness({ bootstrap: boot(records), detail: id => records.find(run => run.id === id), search: `?view=${view}`, viewport: { width: 320, height: 800 } });
+    context.after(() => ui.closeStream());
+    const get = id => ui.elements.get(id), recent = get(`${view}-recent`);
+    await waitFor(() => descendantsWith(ui, recent, "recent-batch-heading")[0]);
+    const scroll = get(view === "current" ? "preview-scroll" : `${view}-scroll`);
+    const forward = ui.descendants(get(`${view}-batch-actions`), "button").find(control => control.textContent === "历史批次");
+    const back = ui.descendants(get(`${view}-history-footer`), "button").find(control => control.textContent === "返回本批次");
+    const alignment = [];
+    recent.scrollIntoView = options => alignment.push(["recent", options.block]);
+    scroll.scrollIntoView = options => alignment.push(["current", options.block]);
+    await forward.fire("click");
+    assert.equal(ui.document.activeElement, recent);
+    scroll.scrollTop = 2300;
+    await back.fire("click");
+    assert.equal(scroll.scrollTop, 0);
+    assert.equal(ui.document.activeElement, scroll);
+    assert.deepEqual(alignment, [["recent", "start"], ["current", "start"]]);
+  });
+
   test(`${kind} history batches keep the retest entry in their title row and submit only that batch`, async () => {
     const current = record("current", kind), older = ["one", "two"].map(name => record(`older-${name}`, kind, { batchId: "older-batch",
       model: `fixture/${name}`, modelName: name, createdAt: "2026-11-20T01:00:00Z", effort: "high" }));

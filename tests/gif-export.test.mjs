@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
 import { EventEmitter } from "node:events";
-import { basename, join } from "node:path";
-import { access, mkdir, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
+import fs, { access, mkdir, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
 import { appendCaptureFrame, GIFExports } from "../lib/gif-export.mjs";
+import { stopEdgeProfile } from "../lib/edge-process.mjs";
 import { temporary } from "./helpers.mjs";
 
 const animation = `<!doctype html><html><head><style>@keyframes move { from { transform: translateX(0); } to { transform: translateX(70px); } } #dot { width:24px;height:24px;border-radius:50%;background:#e63;animation:move .7s linear infinite alternate; }</style></head><body><div id="dot"></div></body></html>`;
@@ -63,6 +64,35 @@ test("cancelling while the browser debug socket is connecting closes it immediat
   finally { globalThis.WebSocket = original; }
 });
 
+for (const scenario of [
+  { name: "timeout", failure: { killed: true, signal: "SIGTERM" }, calls: 2 },
+  { name: "interrupted check", failure: { code: 1 }, calls: 2 },
+  { name: "persistent failure", failure: { code: 1 }, calls: 2, persistent: true },
+  { name: "missing helper", failure: { code: "ENOENT" }, calls: 1, persistent: true },
+]) test(`Edge exit confirmation stays scoped and bounded on ${scenario.name}`, async context => {
+  const root = await temporary(context), profile = join(root, "profile with spaces"), executable = join(root, "msedge.exe");
+  const calls = [];
+  context.mock.method(childProcess, "execFile", (command, args, options, callback) => {
+    calls.push({ command, args, options });
+    const failed = scenario.persistent || calls.length === 1;
+    callback(failed ? Object.assign(new Error("private helper output"), scenario.failure) : null);
+  });
+  syncBuiltinESMExports();
+  context.after(() => { context.mock.restoreAll(); syncBuiltinESMExports(); });
+  const stopped = stopEdgeProfile(executable, profile);
+  if (scenario.persistent) await assert.rejects(stopped, { code: "EDGE_CLEANUP", message: /^无法确认 GIF 渲染浏览器已退出，已保留临时目录$/ });
+  else await stopped;
+  assert.equal(calls.length, scenario.calls);
+  for (const { command, args, options } of calls) {
+    assert.equal(command, calls[0].command);
+    assert.deepEqual(args, calls[0].args);
+    assert.equal(options.env.MAGPIE_MODEL_LAB_EDGE_PROFILE, profile);
+    assert.equal(options.env.MAGPIE_MODEL_LAB_EDGE_EXECUTABLE, executable);
+    assert.ok(options.timeout > 0);
+  }
+  assert.ok(calls.reduce((sum, call) => sum + call.options.timeout, 0) <= 10000);
+});
+
 test("one GIF task deadline cancels browser startup and releases its profile", { timeout: 15000 }, async t => {
   if (process.platform !== "win32") { t.skip("Windows Edge required"); return; }
   const dir = await temporary(t), gifs = new GIFExports({ root: join(dir, "gifs") }), original = globalThis.setTimeout;
@@ -72,6 +102,47 @@ test("one GIF task deadline cancels browser startup and releases its profile", {
     assert.equal(gifs.generating, false);
     assert.deepEqual((await readdir(gifs.session)).filter(name => name !== ".magpie-gif-session.json"), []);
   } finally { t.mock.restoreAll(); await gifs.close(); }
+});
+
+for (const persistent of [false, true]) test(persistent
+  ? "a missing Edge debug port stops after two isolated browsers and cleans both profiles"
+  : "a missing Edge debug port retries once in a fresh browser and captures real pixels", { timeout: 45000 }, async context => {
+  if (process.platform !== "win32") { context.skip("Windows Edge required"); return; }
+  const dir = await temporary(context), gifs = new GIFExports({ root: join(dir, "gifs") });
+  const originalSpawn = childProcess.spawn, originalTimeout = globalThis.setTimeout, starts = [], profiles = [];
+  let missingPort = false;
+  context.mock.method(childProcess, "spawn", (command, args, options) => {
+    const profile = args.find(arg => arg.startsWith("--user-data-dir="))?.slice("--user-data-dir=".length);
+    if (basename(command) !== "msedge.exe" || !profile?.startsWith(gifs.session)) return originalSpawn(command, args, options);
+    profiles.push({ profile, temp: options.env?.TEMP, tmp: options.env?.TMP, tmpdir: options.env?.TMPDIR });
+    missingPort = persistent || profiles.length === 1;
+    if (!missingPort) return originalSpawn(command, args, options);
+    const launcher = Object.assign(new EventEmitter(), { exitCode: 0, signalCode: null });
+    queueMicrotask(() => launcher.emit("close", 0));
+    return launcher;
+  });
+  context.mock.method(globalThis, "setTimeout", (callback, delay, ...args) => {
+    if (missingPort && delay === 100) return originalTimeout(callback, 0, ...args);
+    return originalTimeout(callback, delay, ...args);
+  });
+  try {
+    const rendering = gifs.generate('<body style="margin:0;background:blue"></body>', {
+      width: 180, height: 100, durationMs: 500, fps: 4,
+      onProgress: value => { if (value.stage === "browser-start") starts.push(value.attempt); },
+    });
+    if (persistent) await assert.rejects(rendering, { status: 502, message: /渲染连接未启动.*临时目录/ });
+    else {
+      const gif = await gifs.read((await rendering).id), frames = imageFrames(gif);
+      assert.equal(frames.length, 2);
+      const [red, green, blue] = pixelColor(gif, frames[0], 0);
+      assert.ok(red < 40 && green < 40 && blue > 200);
+    }
+    assert.deepEqual(starts, [1, 2]);
+    assert.equal(new Set(profiles.map(item => item.profile)).size, 2);
+    for (const { profile, temp, tmp, tmpdir } of profiles) assert.deepEqual([temp, tmp, tmpdir], [profile, profile, profile]);
+    assert.equal(gifs.generating, false);
+    assert.deepEqual((await readdir(gifs.session, { withFileTypes: true })).filter(entry => entry.isDirectory()), []);
+  } finally { context.mock.restoreAll(); await gifs.close(); }
 });
 
 test("a lost screenshot response recovers with real Edge viewport pixels and allows a later export", { timeout: 45000 }, async t => {
@@ -109,6 +180,38 @@ test("a wedged browser capture queue is rebuilt once and preserves real page pix
   } finally { globalThis.WebSocket = NativeWebSocket; await gifs.close(); }
 });
 
+function mockProfileRemoval(context, session, failureCode) {
+  const remove = fs.rm;
+  context.mock.method(fs, "rm", async (path, options) => {
+    const code = dirname(path) === session && basename(path).startsWith("b-") && failureCode(path);
+    if (code) throw Object.assign(new Error("fixture profile removal"), { code });
+    return remove(path, options);
+  });
+  syncBuiltinESMExports();
+}
+
+test("a busy browser profile cannot replace a completed export or a cancellation", { timeout: 45000 }, async context => {
+  if (process.platform !== "win32") { context.skip("Windows Edge required"); return; }
+  const dir = await temporary(context), gifs = new GIFExports({ root: join(dir, "gifs") });
+  const locked = new Set(), options = { width: 180, height: 100, durationMs: 500, fps: 4 };
+  mockProfileRemoval(context, gifs.session, path => { locked.add(path); return "EBUSY"; });
+  try {
+    const result = await gifs.generate('<body style="margin:0;background:blue"></body>', options);
+    const bytes = await gifs.read(result.id), frames = imageFrames(bytes);
+    assert.equal(frames.length, 2);
+    const [red, green, blue] = pixelColor(bytes, frames[0], 0);
+    assert.ok(red < 40 && green < 40 && blue > 200);
+    const abort = new AbortController();
+    await assert.rejects(gifs.generate(animation, { ...options, signal: abort.signal,
+      onProgress: value => { if (value.stage === "browser-connect") abort.abort(); },
+    }), { status: 409, message: /GIF 生成已取消/ });
+    assert.equal(gifs.generating, false);
+    assert.equal(locked.size, 2);
+    for (const path of locked) await access(path);
+    assert.deepEqual(await gifs.read(result.id), bytes);
+  } finally { context.mock.restoreAll(); syncBuiltinESMExports(); await gifs.close(); }
+});
+
 test("lost screenshot responses during paused animation fail cleanly and a later export still works", { timeout: 45000 }, async t => {
   if (process.platform !== "win32") { t.skip("Windows Edge required"); return; }
   const NativeWebSocket = globalThis.WebSocket; let captures = 0;
@@ -133,7 +236,9 @@ test("GIF save snapshots source bytes before a picker can trigger retention clea
   await writeFile(source, bytes); gifs.entries.set(id, { path: source, size: bytes.length, createdAt: Date.now() - 10000 });
   const originalSpawn = childProcess.spawn, dialog = Promise.withResolvers();
   childProcess.spawn = (command, args, options) => {
-    assert.equal(basename(command), "SaveJson.exe"); assert.equal(options.windowsHide, false);
+    assert.equal(basename(command), "powershell.exe"); assert.equal(options.windowsHide, true);
+    assert.equal(basename(args[5]), "SaveFile.ps1");
+    assert.deepEqual(args, ["-NoLogo", "-NoProfile", "-NonInteractive", "-STA", "-File", args[5], `magpie-animation-${id.slice(0, 8)}.gif`, String(process.ppid)]);
     const child = new EventEmitter(); child.stdout = new EventEmitter(); child.stdout.setEncoding = () => child.stdout; child.kill = () => true; dialog.resolve(child); return child;
   };
   syncBuiltinESMExports();
@@ -267,7 +372,7 @@ for (const cleanup of ["sweep", "prune"]) test("GIF generation can stop while " 
     ]);
     assert.equal(gifs.generating, false);
     assert.equal((await gifs.usage()).count, ids.length);
-    assert.equal((await readdir(gifs.session)).some(name => name.startsWith("browser-")), false);
+    assert.equal((await readdir(gifs.session, { withFileTypes: true })).some(entry => entry.isDirectory()), false);
   } finally {
     clearTimeout(watchdog);
     abort.abort();
@@ -492,8 +597,8 @@ test("cancelling a relaunched Edge profile leaves a concurrent GIF export alive 
     assert.equal(imageFrames(gif).length, 2);
     const [red, green, blue] = pixelColor(gif, imageFrames(gif)[0], 0);
     assert.ok(red < 40 && green < 40 && blue > 200);
-    assert.deepEqual((await readdir(first.session)).filter(name => name.startsWith('browser-')), []);
-    assert.deepEqual((await readdir(second.session)).filter(name => name.startsWith('browser-')), []);
+    assert.deepEqual((await readdir(first.session, { withFileTypes: true })).filter(entry => entry.isDirectory()), []);
+    assert.deepEqual((await readdir(second.session, { withFileTypes: true })).filter(entry => entry.isDirectory()), []);
   } finally { await first.close(); await second.close(); }
 });
 
@@ -540,6 +645,48 @@ test("GIF cleanup leaves old UUID directories alone unless this service owns the
   const gifs = new GIFExports({ root }); await gifs.init();
   assert.equal(await readFile(join(foreign, "keep.txt"), "utf8"), "not a GIF export");
   await gifs.close();
+});
+
+test("GIF cleanup reclaims expired compact and legacy browser profiles only in its own scope", async context => {
+  const dir = await temporary(context), root = join(dir, "gifs"), dataDir = join(dir, "first");
+  const previous = new GIFExports({ root, dataDir }), foreign = new GIFExports({ root, dataDir: join(dir, "second") });
+  await previous.init(); await foreign.init();
+  const compact = () => `b-${randomUUID().replaceAll("-", "")}`;
+  const expired = [join(previous.session, `browser-${randomUUID()}`), join(previous.session, compact())];
+  const recent = join(previous.session, compact());
+  const keep = [join(previous.session, "b-" + "0".repeat(32)), join(foreign.session, compact()), recent];
+  const old = new Date(Date.now() - 48 * 60 * 60 * 1000);
+  for (const profile of [...expired, ...keep]) {
+    await mkdir(profile); await writeFile(join(profile, "scratch"), "fixture");
+    if (profile !== recent) await utimes(profile, old, old);
+  }
+  await previous.close(); await foreign.close();
+  const restarted = new GIFExports({ root, dataDir });
+  try {
+    await restarted.init();
+    for (const profile of expired) await assert.rejects(() => access(profile), { code: "ENOENT" });
+    for (const profile of keep) assert.equal(await readFile(join(profile, "scratch"), "utf8"), "fixture");
+  } finally { await restarted.close(); }
+});
+
+test("an expired busy browser profile leaves other cleanup running and is reclaimed after release", async context => {
+  const dir = await temporary(context), gifs = new GIFExports({ root: join(dir, "gifs") });
+  await gifs.init();
+  const locked = join(gifs.session, `b-${randomUUID().replaceAll("-", "")}`), other = join(gifs.session, `browser-${randomUUID()}`);
+  const old = new Date(Date.now() - 48 * 60 * 60 * 1000);
+  for (const profile of [locked, other]) { await mkdir(profile); await utimes(profile, old, old); }
+  let errorCode = "EBUSY";
+  mockProfileRemoval(context, gifs.session, path => path === locked && errorCode);
+  try {
+    await gifs.sweep();
+    await access(locked);
+    await assert.rejects(access(other), { code: "ENOENT" });
+    errorCode = "EIO";
+    await assert.rejects(gifs.sweep(), { code: "EIO" });
+    errorCode = null;
+    await gifs.sweep();
+    await assert.rejects(access(locked), { code: "ENOENT" });
+  } finally { context.mock.restoreAll(); syncBuiltinESMExports(); await gifs.close(); }
 });
 
 test("different result directories never index, prune or expire another backend's temporary GIFs", async t => {
@@ -608,6 +755,41 @@ test("a restarted service can still read a recent retained GIF from its previous
   assert.deepEqual(await restored.read(id), bytes);
   assert.deepEqual(await restored.remove(id), { removed: true });
   await restored.close();
+});
+
+test("a retained GIF whose old session directory disappeared reads as expired and clears its index", async t => {
+  const dir = await temporary(t), root = join(dir, "gifs"), previous = new GIFExports({ root }); await previous.init();
+  const id = randomUUID(), path = join(previous.session, `${id}.gif`); await writeFile(path, "GIF89a retained"); await previous.close();
+  const current = new GIFExports({ root }); await current.init();
+  await rm(previous.session, { recursive: true, force: true });
+  await assert.rejects(() => current.read(id), error => error.status === 404 && /不存在或已过期/.test(error.message));
+  assert.equal(current.entries.has(id), false, "A vanished session must not remain cached after its first failed read");
+  await current.close();
+});
+
+test("GIF expiry sweep continues past a missing old session and preserves unknown ownership", async t => {
+  const dir = await temporary(t), root = join(dir, "gifs"), previous = new GIFExports({ root }); await previous.init();
+  const now = Date.now(), staleId = randomUUID(), stalePath = join(previous.session, `${staleId}.gif`), staleAt = now - 25 * 60 * 60 * 1000;
+  await writeFile(stalePath, "GIF89a stale"); await utimes(stalePath, staleAt / 1000, staleAt / 1000); await previous.close();
+  const current = new GIFExports({ root }); await current.init();
+  const ownId = randomUUID(), ownPath = join(current.session, `${ownId}.gif`);
+  await writeFile(ownPath, "GIF89a expired"); await utimes(ownPath, staleAt / 1000, staleAt / 1000);
+  current.entries.set(ownId, { path: ownPath, size: 14, createdAt: staleAt });
+  await rm(previous.session, { recursive: true, force: true });
+  current.entries.set(staleId, { path: stalePath, size: 13, createdAt: staleAt });
+  await current.sweep();
+  assert.equal(current.entries.has(staleId), false);
+  assert.equal(current.entries.has(ownId), false);
+  await assert.rejects(() => access(ownPath), { code: "ENOENT" });
+
+  const retainedId = randomUUID(), retainedPath = join(current.session, `${retainedId}.gif`);
+  await writeFile(retainedPath, "GIF89a retained");
+  current.entries.set(retainedId, { path: retainedPath, size: 14, createdAt: Date.now() });
+  await writeFile(join(current.session, ".magpie-gif-session.json"), "{\"schema\":\"foreign\"}");
+  await assert.rejects(() => current.remove(retainedId), /会话目录已改变/);
+  assert.equal(current.entries.has(retainedId), true, "Unknown ownership must preserve its index and fail closed");
+  assert.equal(await readFile(retainedPath, "utf8"), "GIF89a retained");
+  await current.close();
 });
 
 test("GIF service startup trims legacy sessions to the five newest files", async t => {

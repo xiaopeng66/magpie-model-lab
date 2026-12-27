@@ -83,18 +83,55 @@ test('manual selection for more than four models does not describe the remaining
   assert.match(help, /手动/);
 });
 
-test('historical malformed selection metadata does not break details or manual diagnostic copy fallback', async t => {
-  const record = { ...run, apiSelection: JSON.parse('{"source":"metadata","selectedApi":{"toString":null}}') };
-  const ui = await uiHarness({ bootstrap: { ...boot, runs: [record] }, detail: () => record,
-    writeClipboard: async () => { throw new Error('clipboard unavailable'); } }); t.after(() => ui.closeStream());
+async function openCopyTools(context, writeClipboard, record = run) {
+  const ui = await uiHarness({ bootstrap: { ...boot, runs: [record] }, detail: () => record, writeClipboard }); context.after(() => ui.closeStream());
   await ui.elements.get('candy-tab').fire('click');
   await waitFor(() => ui.descendants(ui.elements.get('candy-results'), 'button').some(button => button.textContent === '查看详情'));
   await ui.descendants(ui.elements.get('candy-results'), 'button').find(button => button.textContent === '查看详情').fire('click');
-  await waitFor(() => ui.descendants(ui.elements.get('drawer-tools'), 'button').some(button => button.textContent === '复制请求诊断' && !button.disabled));
-  await ui.descendants(ui.elements.get('drawer-tools'), 'button').find(button => button.textContent === '复制请求诊断').fire('click');
+  const control = label => ui.descendants(ui.elements.get('drawer-tools'), 'button').find(button => button.textContent === label);
+  await waitFor(() => control('复制请求诊断')?.disabled === false);
+  return { ui, diagnostic: control('复制请求诊断'), copy: control('复制回答'), body: ui.elements.get('drawer-content') };
+}
+
+test('historical malformed selection metadata does not break details or manual diagnostic copy fallback', async context => {
+  const record = { ...run, apiSelection: JSON.parse('{"source":"metadata","selectedApi":{"toString":null}}') };
+  const { ui, diagnostic } = await openCopyTools(context, async () => { throw new Error('clipboard unavailable'); }, record);
+  await diagnostic.fire('click');
   const fallback = ui.descendants(ui.elements.get('drawer-content'), 'textarea').find(field => field.value.includes('model-lab-request-diagnostic-v1'));
   assert.ok(fallback); assert.equal(fallback.hidden, false);
   const report = JSON.parse(fallback.value);
   assert.equal(report.selection, null); assert.equal(report.actualApi, 'chat_completions');
   assert.ok(!fallback.value.includes('private'));
+});
+
+test('copy retries keep only the latest feedback and never offer stale private output as a diagnostic', async context => {
+  let denied = false;
+  const { ui, diagnostic, copy, body } = await openCopyTools(context, async () => { if (denied) throw Error('clipboard unavailable'); });
+  await diagnostic.fire('click'); assert.equal(diagnostic.textContent, '诊断已复制');
+  denied = true; await diagnostic.fire('click');
+  assert.equal(diagnostic.textContent, '复制请求诊断');
+  const fallback = ui.descendants(body, 'textarea').find(field => !field.hidden && field.value.includes('model-lab-request-diagnostic-v1'));
+  assert.ok(fallback); assert.equal(fallback.selectionEnd, fallback.value.length);
+  const hint = ui.descendants(body, 'p').find(item => !item.hidden && /手动复制/.test(item.textContent));
+  assert.match(hint?.textContent, /请求诊断/);
+  await copy.fire('click'); assert.equal(fallback.value, run.content); assert.doesNotMatch(hint.textContent, /请求诊断/);
+  denied = false; await diagnostic.fire('click');
+  assert.equal(diagnostic.textContent, '诊断已复制');
+  assert.equal(fallback.hidden, true); assert.equal(fallback.value, ''); assert.equal(hint.hidden, true);
+  await copy.fire('click'); assert.equal(copy.textContent, '已复制'); assert.equal(diagnostic.textContent, '复制请求诊断');
+  denied = true; await copy.fire('click'); assert.equal(copy.textContent, '复制回答'); assert.equal(fallback.hidden, false);
+});
+
+test('a late clipboard result cannot replace a newer copy or reopen the fallback on another detail tab', async context => {
+  let rejectWrite;
+  const { ui, diagnostic, copy, body } = await openCopyTools(context, value => value === run.content ? Promise.resolve() : new Promise((resolve, reject) => { rejectWrite = reject; }));
+  const params = ui.descendants(body, 'button').find(button => button.textContent === '参数');
+  for (const action of [copy, params]) {
+    rejectWrite = null; diagnostic.focus(); const pending = diagnostic.fire('click'); await waitFor(() => rejectWrite);
+    action.focus(); await action.fire('click'); rejectWrite(Error('denied')); await pending;
+    assert.ok(ui.document.activeElement === action);
+    assert.equal(diagnostic.textContent, '复制请求诊断');
+    assert.equal(copy.textContent, action === copy ? '已复制' : '复制参数');
+    assert.ok(!ui.descendants(body, 'textarea').some(field => !field.hidden && field.value.includes('model-lab-request-diagnostic-v1')));
+  }
 });

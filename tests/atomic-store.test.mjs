@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
+import { spawn } from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
+import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { RunStore } from '../lib/store.mjs';
 import { StateFile } from '../lib/state-file.mjs';
@@ -12,6 +14,97 @@ test('malformed private state does not echo file contents in recovery feedback',
   await file.init(); await fs.writeFile(file.path, 'private-note-fragment'); await file.init();
   assert.match(file.recoveryError, /UTF-8 JSON/); assert.ok(!file.recoveryError.includes('private-note'));
   assert.equal(await fs.readFile(file.path, 'utf8'), 'private-note-fragment'); await file.close();
+});
+
+test('unreadable private state keeps expired candidates until a healthy primary is restored', async context => {
+  const root = await temporary(context), saved = { schema: 1, revision: 3 };
+  const openState = () => new StateFile(root, '.annotations', saved, value => assert.equal(value.schema, 1));
+  const initial = openState(), candidate = join(initial.dir, `state.${randomUUID()}.tmp`);
+  const pending = JSON.stringify({ schema: 1, revision: 4 });
+  await fs.mkdir(initial.dir);
+  await fs.writeFile(candidate, pending);
+  const old = new Date(Date.now() - 25 * 60 * 60 * 1000);
+  await fs.utimes(candidate, old, old);
+  for (const primary of [null, '{broken', '{"schema":2}']) {
+    if (primary !== null) await fs.writeFile(initial.path, primary);
+    const state = openState();
+    await state.init();
+    assert.ok(state.recoveryError);
+    assert.equal(await fs.readFile(candidate, 'utf8'), pending);
+    assert.deepEqual(state.snapshot(), saved);
+    await state.close();
+  }
+  await fs.writeFile(initial.path, JSON.stringify(saved));
+  const restored = openState();
+  await restored.init();
+  assert.equal(restored.recoveryError, '');
+  assert.deepEqual(restored.snapshot(), saved);
+  await assert.rejects(fs.lstat(candidate), { code: 'ENOENT' });
+  await restored.close();
+});
+
+test('private-state cleanup preserves linked and oversized temporary files', async context => {
+  const root = await temporary(context), state = new StateFile(root, '.settings', {}, () => {}, { maxBytes: 64 });
+  await state.init();
+  const target = join(root, 'existing-file'), scratch = () => join(state.dir, `state.${randomUUID()}.tmp`);
+  const hardLink = scratch(), symbolicLink = scratch(), oversized = scratch();
+  await fs.writeFile(target, 'keep');
+  await fs.link(target, hardLink);
+  await fs.symlink(target, symbolicLink, 'file');
+  await fs.writeFile(oversized, 'x'.repeat(65));
+  const old = new Date(Date.now() - 25 * 60 * 60 * 1000);
+  await fs.utimes(target, old, old);
+  await fs.lutimes(symbolicLink, old, old);
+  await fs.utimes(oversized, old, old);
+  await state.init();
+  assert.equal(state.recoveryError, '');
+  assert.equal((await fs.lstat(hardLink)).nlink, 2);
+  assert.equal((await fs.lstat(symbolicLink)).isSymbolicLink(), true);
+  assert.equal(await fs.readFile(target, 'utf8'), 'keep');
+  assert.equal(await fs.readFile(oversized, 'utf8'), 'x'.repeat(65));
+  await state.close();
+});
+
+test('private-state startup removes only expired exact temporary files', async t => {
+  const root = await temporary(t), initial = { schema: 1, revision: 0, value: 'old settings' };
+  const first = new StateFile(root, '.settings', initial, value => assert.equal(value.schema, 1));
+  await first.init(); await first.close();
+  const expired = join(first.dir, `state.${randomUUID()}.tmp`);
+  const recent = join(first.dir, `state.${randomUUID()}.tmp`);
+  const unknown = join(first.dir, 'state.not-a-uuid.tmp');
+  const directory = join(first.dir, `state.${randomUUID()}.tmp`);
+  await fs.writeFile(expired, 'stale from an interrupted write');
+  await fs.writeFile(recent, 'active writer scratch');
+  await fs.writeFile(unknown, 'unrecognized scratch');
+  await fs.mkdir(directory);
+  const old = new Date(Date.now() - 25 * 60 * 60 * 1000);
+  await fs.utimes(expired, old, old);
+  const second = new StateFile(root, '.settings', initial, value => assert.equal(value.schema, 1));
+  await second.init(); t.after(() => second.close());
+  await assert.rejects(fs.stat(expired), error => error.code === 'ENOENT');
+  assert.equal(await fs.readFile(recent, 'utf8'), 'active writer scratch');
+  assert.equal(await fs.readFile(unknown, 'utf8'), 'unrecognized scratch');
+  assert.equal((await fs.stat(directory)).isDirectory(), true);
+});
+
+test('three concurrent private-state startup processes safely sweep one expired temporary file', { timeout: 15000 }, async t => {
+  const root = await temporary(t), dataDir = join(root, 'data'), initial = { schema: 1, revision: 0, value: 'old settings' };
+  await fs.mkdir(dataDir);
+  const first = new StateFile(dataDir, '.settings', initial, value => assert.equal(value.schema, 1));
+  await first.init(); await first.close();
+  const stale = join(dataDir, '.settings', 'state.' + randomUUID() + '.tmp'), active = join(dataDir, '.settings', 'state.' + randomUUID() + '.tmp');
+  await fs.writeFile(stale, 'interrupted process scratch'); await fs.writeFile(active, 'recent process scratch');
+  const old = new Date(Date.now() - 25 * 60 * 60 * 1000); await fs.utimes(stale, old, old);
+  const moduleUrl = new URL('../lib/state-file.mjs', import.meta.url).href;
+  const source = 'import { StateFile } from ' + JSON.stringify(moduleUrl) + "; const state = new StateFile(process.argv[1], '.settings', { schema: 1, revision: 0, value: 'old settings' }, value => { if (value.schema !== 1) throw Error('invalid schema'); }); await state.init(); if (state.recoveryError) throw Error(state.recoveryError); await state.close();";
+  const start = () => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', source, dataDir], { windowsHide: true, timeout: 12000, stdio: ['ignore', 'ignore', 'pipe'] });
+    let stderr = ''; child.stderr.setEncoding('utf8'); child.stderr.on('data', chunk => { stderr += chunk; });
+    child.once('error', reject); child.once('exit', code => code === 0 ? resolve() : reject(new Error('startup child exited ' + code + ': ' + stderr)));
+  });
+  await Promise.all([start(), start(), start()]);
+  await assert.rejects(fs.stat(stale), error => error.code === 'ENOENT');
+  assert.equal(await fs.readFile(active, 'utf8'), 'recent process scratch');
 });
 
 // RYP: inject only the OS rename failure; retain the real writes, reads and cleanup.

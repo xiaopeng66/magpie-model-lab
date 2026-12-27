@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { confirmClick, uiHarness } from "./ui-harness.mjs";
 import { startTestServer as startServer, waitFor, fakeGateway, temporary, FIXTURE_HTML } from "./helpers.mjs";
+import { DEFAULT_QUEUE } from "../lib/queue-policy.mjs";
 
 const id = "70158f4b-7844-459d-85dc-3c1cdd0d0164";
 const run = { id, batchId: id, model: "fixture/one", modelName: "Fixture", prompt: "test", maxTokens: 1024, effort: "",
@@ -224,14 +225,22 @@ test("cleanup controls send all or a UTC cutoff and update history after the res
   await waitFor(() => ui.elements.get("history-count").textContent === "1 批");
   const all = ui.elements.get("clear-all"), before = ui.elements.get("clear-before"), time = ui.elements.get("cleanup-before");
   assert.ok(all && before && time, "History needs both cleanup actions");
-  await (await confirmClick(ui, all, false)).completion;
+  await ui.elements.get("manage-history").fire("click");
+  assert.match(ui.elements.get("cleanup-hint").textContent, /保留.*受保护记录/);
+  const cancelAll = all.fire("click");
+  await waitFor(() => ui.elements.get("confirm-dialog").open);
+  assert.match(ui.elements.get("confirm-message").textContent, /受保护记录.*保留/);
+  await ui.elements.get("confirm-cancel").fire("click"); await cancelAll;
   assert.equal(calls.length, 0);
   assert.equal(ui.elements.get("history-count").textContent, "1 批");
   await (await confirmClick(ui, all)).completion;
   assert.deepEqual(calls[0], { mode: "all" });
   assert.equal(ui.elements.get("history-count").textContent, "0 批");
   time.value = "2026-11-13T08:30";
-  await (await confirmClick(ui, before)).completion;
+  const cutoff = before.fire("click");
+  await waitFor(() => ui.elements.get("confirm-dialog").open);
+  assert.match(ui.elements.get("confirm-message").textContent, /受保护记录.*保留/);
+  await ui.elements.get("confirm-accept").fire("click"); await cutoff;
   assert.deepEqual(calls[1], { mode: "before", before: new Date("2026-11-13T08:30").toISOString() });
 });
 
@@ -246,7 +255,8 @@ for (const cancel of ["button", "Escape"]) test(`batch deletion confirmation des
   remove.focus();
   const deleting = remove.fire("click");
   await waitFor(() => dialog.open);
-  assert.match(description.textContent, /这个批次的 1 份结果及生成文件/);
+  assert.match(description.textContent, /批次共有 1 份结果/);
+  assert.match(description.textContent, /受保护记录.*保留/);
   assert.equal(ui.document.activeElement, ui.elements.get("confirm-cancel"));
   if (cancel === "button") await ui.elements.get("confirm-cancel").fire("click");
   else await dialog.fire("cancel");
@@ -254,6 +264,216 @@ for (const cancel of ["button", "Escape"]) test(`batch deletion confirmation des
   assert.equal(dialog.open, false);
   assert.equal(ui.document.activeElement, remove);
   assert.deepEqual(calls, []);
+});
+
+for (const action of ["delete", "clear-before", "clear-all"]) test(`history action ${action} keeps focus on an enabled control without overriding later navigation`, async context => {
+  let release;
+  const ui = await uiHarness({ bootstrap: boot([run]), detail: () => run, cleanup: () => new Promise(resolve => { release = resolve; }) });
+  context.after(() => ui.closeStream());
+  await waitFor(() => historyDeletes(ui).length === 1);
+  await ui.elements.get("history-tab").fire("click");
+  const manage = ui.elements.get("manage-history");
+  await manage.fire("click");
+  const opener = action === "delete" ? historyDeletes(ui)[0] : ui.elements.get(action);
+  opener.focus();
+  const { completion } = await confirmClick(ui, opener);
+  await waitFor(() => typeof release === "function");
+  assert.ok(opener.disabled);
+  assert.ok(ui.document.activeElement === (action === "delete" ? historyRows(ui)[0] : manage), "Disabling the trigger must not lose focus");
+  if (action === "clear-before") {
+    ui.elements.get("current-tab").focus();
+    await ui.elements.get("current-tab").fire("click");
+  }
+  release({ removed: [id], errors: [] });
+  await completion;
+  const expected = { delete: "history-scroll", "clear-before": "current-tab", "clear-all": "manage-history" };
+  assert.ok(ui.document.activeElement === ui.elements.get(expected[action]), "Only move focus if the focused row disappears");
+});
+
+for (const state of ["focused", "confirming", "canceling"]) test(`history action ${state} returns to the list when another page removes the batch`, async context => {
+  const calls = [];
+  const ui = await uiHarness({ bootstrap: boot([run]), detail: () => run, cleanup: body => { calls.push(body); return { removed: [], errors: [] }; } });
+  context.after(() => ui.closeStream());
+  await waitFor(() => historyDeletes(ui).length === 1);
+  await ui.elements.get("history-tab").fire("click");
+  await ui.elements.get("manage-history").fire("click");
+  const trigger = historyDeletes(ui)[0]; trigger.focus();
+  const pending = state === "focused" ? null : trigger.fire("click");
+  ui.event("removed", { ids: [id] });
+  await waitFor(() => historyRows(ui).length === 0);
+  if (pending) {
+    assert.ok(ui.document.activeElement === ui.elements.get("confirm-cancel"));
+    await ui.elements.get(state === "confirming" ? "confirm-accept" : "confirm-cancel").fire("click");
+    await pending;
+  }
+  assert.deepEqual(calls, []);
+  assert.ok(ui.document.activeElement === ui.elements.get("history-scroll"));
+});
+
+test("filtering for protected records explains the whole batch and confirms deletion beyond the matches", async context => {
+  const peer = { ...run, id: "0cb36afe-a3f1-43d8-a8e3-7198126172be" }, calls = [];
+  const annotations = { revision: 1, scopeRunIds: [id, peer.id], byRunId: { [id]: { protected: true, revision: 1 } } };
+  const ui = await uiHarness({ bootstrap: { ...boot([run, peer]), notesAvailable: true, annotationsAvailable: true, annotations }, detail: value => value === id ? run : peer,
+    cleanup: body => { calls.push(body); return { removed: [peer.id], skippedProtected: 1, errors: [] }; } });
+  context.after(() => ui.closeStream());
+  await waitFor(() => historyDeletes(ui).length === 1);
+  await ui.elements.get("history-tab").fire("click"); await ui.elements.get("history-tools").fire("click");
+  ui.descendants(ui.elements.get("drawer-content"), "select").find(control => control.getAttribute("aria-label") === "保护状态").value = "yes";
+  await drawerControl(ui, "应用筛选").fire("click");
+  const message = ui.descendants(ui.elements.get("drawer-content")).find(control => control.getAttribute("role") === "status");
+  assert.match(message.textContent, /1 条记录符合筛选.*整批/);
+  await ui.elements.get("drawer-close").fire("click"); await ui.elements.get("manage-history").fire("click");
+  const pending = historyDeletes(ui)[0].fire("click");
+  const description = ui.elements.get("confirm-message").textContent;
+  assert.match(description, /共有 2 份结果，1 份受保护/);
+  assert.match(description, /整批.*不限于筛选结果/);
+  await ui.elements.get("confirm-accept").fire("click"); await pending;
+  assert.deepEqual(calls, [{ mode: "batch", batchId: id, runIds: [id, peer.id], expectedProtectedIds: [id] }]);
+});
+
+for (const [mode, field, value] of [["before", "history-search", "not-present"], ["all", "history-source", "manual"], ["all", "history-filter", "pelican"]]) {
+  test(`history ${mode} warns that cleanup covers all history even with ${field} active`, async context => {
+    const calls = [], ui = await uiHarness({ bootstrap: { ...boot([run]), notesAvailable: true }, detail: () => run, cleanup: body => calls.push(body) });
+    context.after(() => ui.closeStream());
+    await waitFor(() => historyDeletes(ui).length === 1);
+    await ui.elements.get("history-tab").fire("click"); await ui.elements.get("manage-history").fire("click");
+    const control = ui.elements.get(field); control.value = value; await control.fire(field === "history-search" ? "input" : "change");
+    ui.elements.get("cleanup-before").value = "2026-11-13 08:30";
+    const trigger = ui.elements.get(`clear-${mode}`);
+    const pending = trigger.fire("click");
+    assert.match(ui.elements.get("confirm-message").textContent, /全部历史.*不限于筛选结果/);
+    await ui.elements.get("confirm-cancel").fire("click"); await pending;
+    control.value = ""; await control.fire(field === "history-search" ? "input" : "change");
+    const unfiltered = trigger.fire("click");
+    assert.doesNotMatch(ui.elements.get("confirm-message").textContent, /筛选结果/);
+    await ui.elements.get("confirm-cancel").fire("click"); await unfiltered;
+    assert.deepEqual(calls, []);
+  });
+}
+
+test("history delete snapshots protected members and requires new confirmation after protection is removed", async context => {
+  const peer = { ...run, id: "0cb36afe-a3f1-43d8-a8e3-7198126172be" }, calls = [];
+  const annotations = { revision: 1, scopeRunIds: [id, peer.id], byRunId: { [id]: { protected: true, revision: 1 } } };
+  const ui = await uiHarness({ bootstrap: { ...boot([run, peer]), annotationsAvailable: true, annotations }, detail: value => value === peer.id ? peer : run,
+    cleanup: body => { calls.push(body); return { removed: [], skippedProtected: 1, errors: [] }; } });
+  context.after(() => ui.closeStream());
+  const trigger = await waitFor(() => historyDeletes(ui)[0]);
+  await ui.elements.get("history-tab").fire("click");
+  await ui.elements.get("manage-history").fire("click");
+  const pending = trigger.fire("click");
+  ui.event("annotation", { runId: id, revision: 2, runRevision: 2, annotation: null });
+  await new Promise(resolve => setImmediate(resolve));
+  await ui.elements.get("confirm-accept").fire("click"); await pending;
+  assert.deepEqual(calls, []);
+  assert.match(ui.elements.get("history-status").textContent, /保护.*已变化/);
+  ui.event("annotation", { runId: id, revision: 3, runRevision: 3, annotation: { protected: true } });
+  await new Promise(resolve => setImmediate(resolve));
+  const retry = trigger.fire("click");
+  assert.match(ui.elements.get("confirm-message").textContent, /1 份受保护/);
+  await ui.elements.get("confirm-accept").fire("click"); await retry;
+  assert.deepEqual(calls, [{ mode: "batch", batchId: id, runIds: [id, peer.id], expectedProtectedIds: [id] }]);
+});
+
+for (const mode of ["all", "before"]) test(`history ${mode} cleanup snapshots protected records in range before confirmation`, async context => {
+  const peer = { ...run, id: "0cb36afe-a3f1-43d8-a8e3-7198126172be", finishedAt: "2026-11-15T00:00:00Z" }, calls = [];
+  const annotations = { revision: 1, scopeRunIds: [id, peer.id], byRunId: { [id]: { protected: true, revision: 1 }, [peer.id]: { protected: true, revision: 1 } } };
+  const ui = await uiHarness({ bootstrap: { ...boot([run, peer]), annotationsAvailable: true, annotations }, detail: value => value === peer.id ? peer : run,
+    cleanup: body => { calls.push(body); return { removed: [], skippedProtected: 2, errors: [] }; } });
+  context.after(() => ui.closeStream());
+  await waitFor(() => historyDeletes(ui).length === 1);
+  await ui.elements.get("history-tab").fire("click");
+  await ui.elements.get("manage-history").fire("click");
+  ui.elements.get("cleanup-before").value = "2026-11-13 08:30";
+  const trigger = ui.elements.get(`clear-${mode}`);
+  const pending = trigger.fire("click");
+  ui.event("annotation", { runId: id, revision: 2, runRevision: 2, annotation: null });
+  await new Promise(resolve => setImmediate(resolve));
+  await ui.elements.get("confirm-accept").fire("click"); await pending;
+  assert.deepEqual(calls, []);
+  assert.match(ui.elements.get("cleanup-status").textContent, /保护.*已变化/);
+  await (await confirmClick(ui, trigger)).completion;
+  assert.deepEqual(calls[0].expectedProtectedIds, mode === "before" ? [] : [peer.id]);
+});
+
+for (const inRange of [true, false]) test(`history before cleanup rechecks protection after a running record finishes ${inRange ? 'inside' : 'outside'} the cutoff`, async context => {
+  const peer = { ...run, id: "0cb36afe-a3f1-43d8-a8e3-7198126172be" }, calls = [];
+  const annotations = { revision: 1, scopeRunIds: [id, peer.id], byRunId: { [id]: { protected: true, revision: 1 } } };
+  const ui = await uiHarness({ bootstrap: { ...boot([{ ...run, status: "running", hasHTML: false }, peer]), annotationsAvailable: true, annotations },
+    detail: value => value === peer.id ? peer : run, cleanup: body => { calls.push(body); return { removed: [peer.id], errors: [] }; } });
+  context.after(() => ui.closeStream());
+  await waitFor(() => historyDeletes(ui).length === 1);
+  await ui.elements.get("history-tab").fire("click");
+  await ui.elements.get("manage-history").fire("click");
+  ui.elements.get("cleanup-before").value = "2026-11-13 08:30";
+  const pending = ui.elements.get("clear-before").fire("click");
+  ui.event("run", { run: { ...run, finishedAt: inRange ? "2026-11-12T01:00:00Z" : "2026-11-15T00:00:00Z" } });
+  ui.event("annotation", { runId: id, revision: 2, runRevision: 2, annotation: null });
+  await new Promise(resolve => setImmediate(resolve));
+  await ui.elements.get("confirm-accept").fire("click"); await pending;
+  if (inRange) {
+    assert.deepEqual(calls, []);
+    assert.match(ui.elements.get("cleanup-status").textContent, /保护.*已变化/);
+  } else {
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0].expectedProtectedIds, [id]);
+    assert.match(ui.elements.get("cleanup-status").textContent, /已清除 1 条/);
+  }
+});
+
+test("history action skips a changed batch and does not mix successful single and bulk cleanup messages", async context => {
+  const peer = { ...run, id: "0cb36afe-a3f1-43d8-a8e3-7198126172be" }, calls = [];
+  const ui = await uiHarness({ bootstrap: boot([run, peer]), detail: value => value === peer.id ? peer : run, cleanup: body => { calls.push(body); return { removed: [], skippedProtected: 1, errors: [] }; } });
+  context.after(() => ui.closeStream());
+  await waitFor(() => historyDeletes(ui).length === 1);
+  await ui.elements.get("history-tab").fire("click");
+  await ui.elements.get("manage-history").fire("click");
+  const trigger = historyDeletes(ui)[0]; trigger.focus();
+  const pending = trigger.fire("click");
+  assert.match(ui.elements.get("confirm-message").textContent, /共有 2 份/);
+  ui.event("removed", { ids: [peer.id] });
+  await waitFor(() => historyDeletes(ui)[0].getAttribute("aria-label").includes("1 份"));
+  await ui.elements.get("confirm-accept").fire("click"); await pending;
+  const single = ui.elements.get("history-status"), bulk = ui.elements.get("cleanup-status");
+  assert.deepEqual(calls, []);
+  assert.match(single.textContent, /已变化/);
+  await (await confirmClick(ui, trigger)).completion;
+  assert.match(single.textContent, /保留 1 份/);
+  await (await confirmClick(ui, ui.elements.get("clear-all"))).completion;
+  assert.ok(single.hidden); assert.match(bulk.textContent, /保留 1 条/);
+  await (await confirmClick(ui, trigger)).completion;
+  assert.equal(bulk.textContent, ""); assert.match(single.textContent, /保留 1 份/);
+});
+
+test("canceling a request rule deletion keeps the rule and restores focus inside settings", async () => {
+  const queue = { ...DEFAULT_QUEUE, providers: { fixture: { concurrency: 2, intervalMs: 0 } } };
+  const settings = { revision: 0, queue };
+  const writes = [];
+  const ui = await uiHarness({ request: async (path, options) => {
+    if (path === "api/bootstrap") return Response.json({ ...boot([]), queueAvailable: true, settings, settingsCapabilities: { memory: true, queue: true } });
+    if (path === "api/events") return new Response(new ReadableStream());
+    if (path === "api/queue/status") return Response.json({ queued: [], cooldowns: [] });
+    if (path === "api/settings") return Response.json({ settings });
+    if (path === "api/settings/save") { writes.push(JSON.parse(options.body)); return Response.json({ revision: 1, changed: {} }); }
+    throw Error(path);
+  } });
+  await waitFor(() => ui.elements.get("version").textContent === "test");
+  await ui.elements.get("local-settings").fire("click");
+  await drawerControl(ui, "请求控制").fire("click");
+  const remove = drawerControl(ui, "删除规则：供应商 · Fixture Provider"), dialog = ui.elements.get("confirm-dialog");
+  for (const method of ["button", "Escape"]) {
+    remove.focus();
+    const deletion = remove.fire("click");
+    await waitFor(() => dialog.open);
+    assert.equal(ui.document.activeElement, ui.elements.get("confirm-cancel"));
+    if (method === "button") await ui.elements.get("confirm-cancel").fire("click");
+    else await dialog.fire("cancel");
+    await deletion;
+    assert.equal(dialog.open, false);
+    assert.ok(ui.document.activeElement === remove, `Expected deletion trigger to regain focus after ${method}`);
+    assert.equal(ui.elements.get("favorite-drawer").hidden, false);
+    assert.equal(remove.disabled, false);
+  }
+  assert.deepEqual(writes, []);
 });
 
 test("automatic refresh keeps focus by model and control, respects the account drawer and handles removed models", async () => {
@@ -390,6 +610,48 @@ test("cleanup rejects nonexistent local calendar dates and prevents overlapping 
   assert.equal(before.disabled, true); assert.equal(all.disabled, true);
   await all.fire("click"); await before.fire("click"); assert.equal(calls, 1);
   release(); await clearing; assert.equal(all.disabled, false); assert.equal(before.disabled, false); assert.equal(input.attributes["aria-invalid"], undefined);
+});
+
+for (const correction of ["typing", "calendar", "submit"]) test(`cleanup clears stale cutoff validation after ${correction} even if confirmation is canceled`, async context => {
+  const calls = [];
+  const ui = await uiHarness({ bootstrap: boot([]), detail: () => run, cleanup: body => calls.push(body) });
+  context.after(() => ui.closeStream());
+  await waitFor(() => ui.elements.get("prompt").value === "test");
+  await ui.elements.get("manage-history").fire("click");
+  const input = ui.elements.get("cleanup-before"), before = ui.elements.get("clear-before"), status = ui.elements.get("cleanup-status");
+  input.value = "2026-02-30 08:30"; await before.fire("click");
+  assert.match(status.textContent, /有效/); assert.equal(input.getAttribute("aria-invalid"), "true");
+  if (correction === "calendar") {
+    await ui.elements.get("choose-date").fire("click"); await ui.elements.get("calendar-today").fire("click");
+  } else {
+    input.value = "2026-02-28 08:30";
+    if (correction === "typing") await input.fire("input");
+  }
+  if (correction !== "submit") assert.equal(status.textContent, "");
+  const pending = before.fire("click");
+  await waitFor(() => ui.elements.get("confirm-dialog").open);
+  assert.equal(status.textContent, ""); assert.notEqual(status.dataset.error, "true");
+  assert.notEqual(input.getAttribute("aria-invalid"), "true");
+  await ui.elements.get("confirm-cancel").fire("click"); await pending;
+  assert.equal(status.textContent, ""); assert.deepEqual(calls, []);
+});
+
+test("editing a cutoff does not hide the result or failure of a subsequent clear-all operation", async context => {
+  let errors = [];
+  const ui = await uiHarness({ bootstrap: boot([]), detail: () => run, cleanup: () => ({ removed: [], errors }) });
+  context.after(() => ui.closeStream());
+  await waitFor(() => ui.elements.get("prompt").value === "test");
+  const input = ui.elements.get("cleanup-before"), status = ui.elements.get("cleanup-status");
+  for (const failed of [false, true]) {
+    input.value = "2026-02-30 08:30"; await ui.elements.get("clear-before").fire("click");
+    errors = failed ? [{ error: "文件正被使用" }] : [];
+    await (await confirmClick(ui, ui.elements.get("clear-all"))).completion;
+    assert.notEqual(input.getAttribute("aria-invalid"), "true");
+    const message = status.textContent;
+    assert.match(message, failed ? /文件正被使用/ : /已清除/);
+    input.value = "2026-02-28 08:30"; await input.fire("input");
+    assert.equal(status.textContent, message); assert.equal(status.dataset.error, String(failed));
+  }
 });
 
 test("the page calendar aligns selected dates, changes months and retains the chosen local time", async () => {
@@ -649,7 +911,7 @@ test("each history batch can be deleted while the current preview and other batc
   const remove = historyDeletes(ui)[1];
   const { completion: deleting } = await confirmClick(ui, remove); await waitFor(() => calls.length === 1);
   await remove.fire("click"); assert.equal(calls.length, 1, "A pending deletion must not be submitted twice");
-  assert.deepEqual(calls[0], { mode: "batch", batchId: earlierId });
+  assert.deepEqual(calls[0], { mode: "batch", batchId: earlierId, runIds: [earlierId, secondId] });
   release(); await deleting;
   assert.equal(ui.elements.get("history-count").textContent, "1 批");
   assert.equal(historyDeletes(ui).length, 1);
@@ -667,6 +929,26 @@ test("active history batches keep a disabled delete button until all members fin
   assert.equal(historyDeletes(ui)[0].disabled, true);
   ui.event("run", { run });
   await waitFor(() => historyDeletes(ui)[0]?.disabled === false);
+});
+
+for (const entry of ['batch', 'clear-before', 'clear-all']) test(`${entry} explains uncertain file location only for per-record cleanup failures`, async context => {
+  let outcome = { removed: [], errors: [{ id, error: '文件正被使用' }], skippedProtected: 1 };
+  const ui = await uiHarness({ bootstrap: boot([run]), detail: () => run, cleanup: () => outcome, search: '?view=history' });
+  context.after(() => ui.closeStream());
+  await waitFor(() => historyDeletes(ui).length === 1);
+  await ui.elements.get('manage-history').fire('click'); ui.elements.get('cleanup-before').value = '2026-11-13T08:30';
+  const status = ui.elements.get(entry === 'batch' ? 'history-status' : 'cleanup-status');
+  const clean = async () => { await (await confirmClick(ui, entry === 'batch' ? historyDeletes(ui)[0] : ui.elements.get(entry))).completion; };
+  await clean();
+  assert.match(status.textContent, /已(删除|清除) 0/); assert.match(status.textContent, /1 (份删除|条清理)失败：文件正被使用/);
+  assert.match(status.textContent, /保留 1 [份条]受保护记录/);
+  assert.match(status.textContent, /可能已移入暂存区.*另存草稿.*重启插件.*可能继续删除/);
+  assert.equal(status.dataset.error, 'true'); assert.equal(historyDeletes(ui).length, 1);
+  outcome = { removed: [], errors: [], receiptErrors: [{}] }; await clean();
+  assert.match(status.textContent, /清理凭据/); assert.doesNotMatch(status.textContent, /暂存区|继续删除/);
+  outcome = { removed: [id], errors: [] }; await clean();
+  assert.equal(status.dataset.error, 'false'); assert.doesNotMatch(status.textContent, /暂存区|继续删除/);
+  assert.equal(historyDeletes(ui).length, 0);
 });
 
 test("failed batch deletion keeps its row and exposes a retryable error", async () => {
@@ -785,6 +1067,48 @@ test("legacy results restore on startup and remain in history when the current b
   assert.equal(card?.dataset.runId, earlierId, "The remaining legacy batch must stay accessible in history");
 });
 
+test('initial animation detail blocks replay and browser-open, and missing previews do not stay loading', async context => {
+  const pending = Promise.withResolvers();
+  let reads = 0, opens = 0;
+  const ui = await uiHarness({ bootstrap: boot([run]), intersection: true, detail: () => ++reads === 1 ? pending.promise : { ...run, html: FIXTURE_HTML, previewUrl: 'preview/ready' },
+    open: () => { opens++; return { opened: true }; } });
+  context.after(() => pending.resolve(run));
+  await waitFor(() => control(ui, '重播'));
+  const zone = ui.descendants(ui.elements.get('results')).find(item => item.className === 'preview-zone');
+  ui.intersect(zone, true);
+  await waitFor(() => reads === 1);
+  const replay = control(ui, '重播'), open = control(ui, '在浏览器打开');
+  assert.ok(replay.disabled && open.disabled);
+  await replay.fire('click'); await open.fire('click');
+  assert.equal(reads, 1); assert.equal(opens, 0);
+  pending.resolve({ ...run, hasHTML: false, html: '', previewUrl: '' });
+  await waitFor(() => !replay.disabled);
+  const placeholder = ui.descendants(ui.elements.get('results')).find(item => item.className === 'preview-placeholder');
+  assert.equal(placeholder.textContent, '暂无动画预览');
+  assert.ok(open.disabled);
+  await open.fire('click'); assert.equal(opens, 0);
+  await replay.fire('click');
+  assert.equal(open.disabled, false); assert.equal(reads, 2);
+  assert.equal(ui.descendants(ui.elements.get('results'), 'iframe').length, 1);
+});
+
+for (const label of ['重播', '在浏览器打开']) test(`${label} keeps focus in its card without overriding later navigation`, async () => {
+  const saved = { ...run, html: FIXTURE_HTML, previewUrl: 'preview/ready' };
+  let pending;
+  const ui = await uiHarness({ bootstrap: boot([run]), detail: () => pending?.promise || saved, open: () => pending.promise });
+  await waitFor(() => ui.descendants(ui.elements.get('results'), 'iframe').length === 1);
+  const action = control(ui, label), details = control(ui, '源码与详情');
+  for (const move of [false, true]) {
+    pending = Promise.withResolvers(); action.focus();
+    const waiting = action.fire('click');
+    const held = ui.document.activeElement;
+    if (move) details.focus();
+    pending.resolve(label === '重播' ? saved : { opened: true }); await waiting;
+    assert.ok(held !== action && ui.elements.get('results').contains(held));
+    assert.ok(ui.document.activeElement === (move ? details : action));
+  }
+});
+
 test("browser-open control sends only the saved result ID and keeps the preview running", async () => {
   const opened = [];
   const ui = await uiHarness({ bootstrap: boot([run]), detail: async () => ({ ...run, html: FIXTURE_HTML, previewUrl: `preview/${id}?key=test` }),
@@ -899,6 +1223,7 @@ test("failed replay shows a recoverable error and a later replay loads the saved
   assert.equal(attempts, 2, "A failed detail request must not trigger a render/request loop");
   await errorDetail.fire("click");
   assert.ok(ui.descendants(ui.elements.get("drawer-content")).some(element => element.textContent === "temporary preview failure"));
+  assert.ok(!ui.descendants(ui.elements.get('drawer-footer'), 'button').some(button => !button.hidden && button.getAttribute('aria-label') === '停止预览'));
   await ui.elements.get("drawer-close").fire("click");
   await replay.fire("click");
   assert.equal(ui.descendants(ui.elements.get("results"), "iframe").length, 1);
@@ -916,6 +1241,22 @@ test("opening saved animation details retries an earlier failed read", async () 
   await control(ui, "源码与详情").fire("click");
   await waitFor(() => ui.descendants(ui.elements.get("results"), "iframe").length === 1);
   assert.equal(reads, 2);
+});
+
+test('closing a recovered animation error returns focus to the same card', async () => {
+  let reads = 0;
+  const ui = await uiHarness({ bootstrap: boot([run]), detail: () => {
+    if (++reads === 1) throw new Error('Temporary read failure');
+    return { ...run, html: FIXTURE_HTML, previewUrl: 'preview/ready' };
+  } });
+  const error = await waitFor(() => control(ui, '查看错误详情')?.getClientRects().length && control(ui, '查看错误详情'));
+  await error.fire('click'); await ui.elements.get('drawer-close').fire('click');
+  assert.ok(ui.document.activeElement === error);
+  await error.fire('click'); await drawerControl(ui, '重试读取').fire('click');
+  await waitFor(() => ui.descendants(ui.elements.get('drawer-content'), 'iframe').length === 1);
+  assert.equal(error.getClientRects().length, 0);
+  await ui.elements.get('favorite-drawer').fire('keydown', { key: 'Escape' });
+  assert.ok(ui.document.activeElement === control(ui, '源码与详情'));
 });
 
 test("animation details use the shared right drawer with preview, source and original output", async () => {
@@ -1067,6 +1408,137 @@ test("reopening details during cancelled regeneration unlocks the retained clipb
   assert.equal(drawerControl(ui, "复制到剪贴板").disabled, false);
 });
 
+async function startGIFAction(context, action, { switchRun = false, shared = action === "saveGif" || action === "removeGif" } = {}) {
+  const pending = Promise.withResolvers(), removed = [], gifIds = ["ea4c00a9-bc67-4b1f-94a5-ef550621425b", "ea4c00a9-bc67-4b1f-94a5-ef550621425c"];
+  const records = switchRun ? [run, { ...run, id: "70158f4b-7844-459d-85dc-3c1cdd0d0165" }] : [run];
+  let started = false;
+  const ui = await uiHarness({ bootstrap: boot(records), detail: async value => ({ ...run, id: value, html: FIXTURE_HTML, previewUrl: `preview/${value}?key=test` }),
+    gifExport: async () => ({ id: gifIds.shift(), size: 5000, name: "animation.gif" }), gifFile: async () => new Uint8Array([71, 73, 70, 56, 57, 97]),
+    copyGif: async () => ({ copied: true }), removeGif: async path => { removed.push(path); return { removed: true }; },
+    [action]: () => { started = true; return pending.promise; } });
+  context.after(() => ui.closeStream());
+  await waitFor(() => ui.descendants(ui.elements.get("results"), "iframe").length === records.length);
+  const open = index => ui.descendants(ui.elements.get("results"), "button").filter(button => button.getAttribute("aria-label") === "源码与详情")[index].fire("click");
+  await open(0); await waitFor(() => !drawerControl(ui, "生成 GIF").disabled);
+  if (action !== "gifExport") await drawerControl(ui, "生成 GIF").fire("click");
+  if (shared) await drawerControl(ui, "复制到剪贴板").fire("click");
+  const label = { gifExport: "生成 GIF", copyGif: "复制到剪贴板", saveGif: "另存为 GIF", removeGif: "清理临时 GIF" }[action];
+  const trigger = drawerControl(ui, label); trigger.focus();
+  const completion = trigger.fire("click"); await waitFor(() => started);
+  return { ui, pending, completion, removed, trigger, open };
+}
+
+async function reopenDuringGIFAction(context, action, options = {}) {
+  const { ui, pending, completion, removed, open } = await startGIFAction(context, action, options);
+  await ui.elements.get("favorite-drawer").fire("keydown", { key: "Escape" });
+  await open(options.switchRun ? 1 : 0);
+  const panel = ui.elements.get("drawer-content").querySelector(".gif-panel");
+  return { ui, pending, completion, removed, panel, state: panel.querySelector(".gif-state"), feedback: panel.querySelector(".gif-copy-feedback") };
+}
+
+for (const [action, result] of [
+  ["gifExport", { id: "ea4c00a9-bc67-4b1f-94a5-ef550621425b", size: 5000, name: "animation.gif" }],
+  ["copyGif", { copied: true }], ["saveGif", { cancelled: true }], ["removeGif", { removed: true }],
+]) {
+  test(`GIF keyboard focus remains in details while ${action} is disabled and returns to a usable control`, async context => {
+    const { ui, pending, completion, trigger } = await startGIFAction(context, action);
+    assert.equal(trigger.disabled, true);
+    assert.ok(ui.document.activeElement !== trigger && ui.elements.get("favorite-drawer").contains(ui.document.activeElement), "Escape needs focus inside the drawer, not on a disabled button");
+    pending.resolve(result); await completion;
+    const expected = action === "removeGif" ? drawerControl(ui, "生成 GIF") : trigger;
+    assert.ok(ui.document.activeElement === expected && !expected.disabled && !expected.hidden);
+  });
+}
+
+test("GIF keyboard focus moves to generation when copying an expired file", async context => {
+  const { ui, pending, completion } = await startGIFAction(context, "copyGif");
+  pending.reject(Object.assign(new Error("已过期"), { status: 404 })); await completion;
+  assert.ok(ui.document.activeElement === drawerControl(ui, "生成 GIF"));
+});
+
+test("GIF keyboard focus chosen by the user survives a failed request", async context => {
+  const { ui, pending, completion } = await startGIFAction(context, "copyGif");
+  const close = ui.elements.get("drawer-close"); close.focus();
+  pending.reject(new Error("复制响应中断")); await completion;
+  assert.ok(ui.document.activeElement === close);
+});
+
+test("late GIF copy reports success in reopened details only after confirmation", async context => {
+  const { ui, pending, completion, state, feedback, removed } = await reopenDuringGIFAction(context, "copyGif");
+  assert.doesNotMatch(state.textContent, /已复制/);
+  assert.match(state.textContent, /正在复制/);
+  assert.equal(feedback.hidden, true);
+  assert.equal(drawerControl(ui, "复制到剪贴板").disabled, true);
+  pending.resolve({ copied: true }); await completion;
+  assert.ok(ui.document.activeElement === ui.elements.get("drawer-title"), "Completion must not redirect focus in a reopened drawer");
+  assert.match(state.textContent, /已复制到剪贴板/);
+  assert.equal(feedback.hidden, false);
+  assert.equal(feedback.getAttribute("data-tone"), "success");
+  assert.match(feedback.textContent, /复制成功/);
+  assert.equal(drawerControl(ui, "复制到剪贴板").disabled, false);
+  assert.deepEqual(removed, []);
+});
+
+for (const outcome of ["interrupted", "unconfirmed"]) {
+  test(`late GIF copy (${outcome}) offers retry without claiming success or deleting the file`, async context => {
+    const { ui, pending, completion, state, feedback, removed } = await reopenDuringGIFAction(context, "copyGif");
+    if (outcome === "interrupted") pending.reject(new Error("复制响应中断"));
+    else pending.resolve({ copied: false });
+    await completion;
+    assert.doesNotMatch(state.textContent, /已复制/);
+    assert.equal(feedback.hidden, false);
+    assert.equal(feedback.getAttribute("data-tone"), "error");
+    assert.equal(feedback.getAttribute("aria-live"), "assertive");
+    assert.match(feedback.textContent, /复制失败/);
+    assert.equal(drawerControl(ui, "复制到剪贴板").disabled, false);
+    await ui.elements.get("drawer-close").fire("click");
+    assert.deepEqual(removed, []);
+    assert.deepEqual(ui.revokedObjectUrls, []);
+  });
+}
+
+test("late GIF cleanup removes the reopened preview and stale clipboard status", async context => {
+  const { ui, pending, completion, panel, state, feedback } = await reopenDuringGIFAction(context, "removeGif");
+  pending.resolve({ removed: true }); await completion;
+  assert.equal(panel.hidden, true);
+  assert.equal(panel.querySelector("img").hidden, true);
+  assert.doesNotMatch(state.textContent, /已复制/);
+  assert.equal(feedback.hidden, true);
+  assert.deepEqual(ui.revokedObjectUrls, ui.createdObjectUrls);
+  assert.equal(drawerControl(ui, "生成 GIF").disabled, false);
+});
+
+test("late GIF save shows the destination in reopened details", async context => {
+  const { pending, completion, state } = await reopenDuringGIFAction(context, "saveGif");
+  pending.resolve({ path: "fixture-saved.gif" }); await completion;
+  assert.match(state.textContent, /fixture-saved\.gif/);
+});
+
+test("late GIF cleanup of an unshared file cannot discard the same run's newer copied preview", async context => {
+  const { ui, pending, completion } = await reopenDuringGIFAction(context, "removeGif", { shared: false });
+  await drawerControl(ui, "生成 GIF").fire("click");
+  await drawerControl(ui, "复制到剪贴板").fire("click");
+  pending.resolve({ removed: true }); await completion;
+  await ui.elements.get("drawer-close").fire("click");
+  await control(ui, "源码与详情").fire("click");
+  const panel = ui.elements.get("drawer-content").querySelector(".gif-panel");
+  assert.equal(panel.hidden, false);
+  assert.equal(panel.querySelector("img").src, ui.createdObjectUrls[1]);
+  assert.deepEqual(ui.revokedObjectUrls, [ui.createdObjectUrls[0]]);
+});
+
+test("late GIF copy cannot publish feedback in another run's details", async context => {
+  const { ui, pending, completion, panel, state, feedback } = await reopenDuringGIFAction(context, "copyGif", { switchRun: true });
+  pending.reject(new Error("复制响应中断")); await completion;
+  assert.equal(panel.hidden, true);
+  assert.equal(state.textContent, "");
+  assert.equal(feedback.hidden, true);
+  assert.equal(drawerControl(ui, "生成 GIF").disabled, false);
+  await ui.elements.get("drawer-close").fire("click");
+  await control(ui, "源码与详情").fire("click");
+  assert.match(ui.elements.get("drawer-content").querySelector(".gif-copy-feedback").textContent, /复制响应中断/);
+});
+
 test("GIF cleanup hides the temporary preview and its actions", async () => {
   const gifId = "ea4c00a9-bc67-4b1f-94a5-ef550621425b";
   const ui = await uiHarness({ bootstrap: boot([run]), detail: async () => ({ ...run, html: FIXTURE_HTML, previewUrl: `preview/${id}?key=test` }),
@@ -1101,6 +1573,41 @@ test("GIF clipboard copy shows a prominent success notice beside its button", as
   assert.equal(feedback.getAttribute("aria-live"), "polite");
   assert.match(feedback.textContent, /复制成功/);
   assert.match(ui.descendants(panel, "p")[0].textContent, /GIF 文件已复制到剪贴板/, "The existing explanatory text remains available");
+});
+
+test("an expired copied GIF draft releases its preview and temporary file", async () => {
+  const gifId = "ea4c00a9-bc67-4b1f-94a5-ef550621425b", removed = []; let now = Date.now();
+  const ui = await uiHarness({ now: () => now, bootstrap: boot([run]), detail: async () => ({ ...run, html: FIXTURE_HTML, previewUrl: `preview/${id}?key=test` }),
+    gifExport: async () => ({ id: gifId, expiresAt: new Date(now + 5000).toISOString(), size: 5000, name: "animation.gif" }),
+    gifFile: async () => new Uint8Array([71, 73, 70, 56, 57, 97]), copyGif: async () => ({ copied: true }),
+    removeGif: async path => { removed.push(path); return { removed: true }; } });
+  await waitFor(() => ui.descendants(ui.elements.get("results"), "iframe").length === 1);
+  await control(ui, "源码与详情").fire("click"); await waitFor(() => !drawerControl(ui, "生成 GIF").disabled);
+  await drawerControl(ui, "生成 GIF").fire("click"); await drawerControl(ui, "复制到剪贴板").fire("click");
+  now += 5001; ui.tickIntervals(); await waitFor(() => removed.length === 1);
+  assert.deepEqual(removed, [`api/gifs/${gifId}/delete`]);
+  assert.deepEqual(ui.revokedObjectUrls, ui.createdObjectUrls, "Expiry revokes the in-memory preview URL");
+  const panel = ui.descendants(ui.elements.get("drawer-content"), "section").find(element => element.className === "gif-panel");
+  assert.match(ui.descendants(panel, "p")[0].textContent, /已过期/);
+  assert.equal(drawerControl(ui, "复制到剪贴板").disabled, true);
+});
+
+test("expiry waits for an in-flight clipboard copy and reclaims the GIF afterward", async () => {
+  const gifId = "ea4c00a9-bc67-4b1f-94a5-ef550621425b", removed = [], pendingCopy = Promise.withResolvers(); let now = Date.now(), copyStarted = false;
+  const ui = await uiHarness({ now: () => now, bootstrap: boot([run]), detail: async () => ({ ...run, html: FIXTURE_HTML, previewUrl: `preview/${id}?key=test` }),
+    gifExport: async () => ({ id: gifId, expiresAt: new Date(now + 5000).toISOString(), size: 5000, name: "animation.gif" }),
+    gifFile: async () => new Uint8Array([71, 73, 70, 56, 57, 97]), copyGif: () => { copyStarted = true; return pendingCopy.promise; },
+    removeGif: async path => { removed.push(path); return { removed: true }; } });
+  await waitFor(() => ui.descendants(ui.elements.get("results"), "iframe").length === 1);
+  await control(ui, "源码与详情").fire("click"); await waitFor(() => !drawerControl(ui, "生成 GIF").disabled);
+  await drawerControl(ui, "生成 GIF").fire("click");
+  const copying = drawerControl(ui, "复制到剪贴板").fire("click"); await waitFor(() => copyStarted);
+  now += 5001; ui.tickIntervals();
+  assert.deepEqual(removed, [], "An active copy must retain its source until the helper completes");
+  assert.deepEqual(ui.revokedObjectUrls, [], "The preview stays valid while the copy is in flight");
+  pendingCopy.resolve({ copied: true }); await copying; await waitFor(() => removed.length === 1);
+  assert.deepEqual(removed, [`api/gifs/${gifId}/delete`]);
+  assert.deepEqual(ui.revokedObjectUrls, ui.createdObjectUrls);
 });
 
 test("deleting a run releases its copied GIF preview without deleting the clipboard file", async () => {

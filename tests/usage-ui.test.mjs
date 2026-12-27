@@ -130,16 +130,22 @@ test('a delayed detail snapshot and old deltas cannot undo a shorter corrected a
 const activeCandy = { ...runs[2], contentChars: 7, reasoningChars: 5 };
 const originalCandy = { ...activeCandy, content: '最终答案：20', reasoning: 'draft' };
 
-async function pendingCandyDetail(detail) {
-  const ui = await uiHarness({ bootstrap: { ...boot, runs: [activeCandy] }, detail });
-  await waitFor(() => row(ui, 'candy-results'));
-  await ui.elements.get('candy-results').querySelector('.detail-button').fire('click');
+async function openStreamDetail(run, detail, writeClipboard) {
+  const ui = await uiHarness({ bootstrap: { ...boot, runs: [run] }, detail, writeClipboard });
+  await waitFor(() => row(ui, area[run.kind]));
+  await ui.elements.get(area[run.kind]).querySelector('.detail-button').fire('click');
   const source = ui.elements.get('drawer-content').querySelector('pre');
-  const loaded = () => !ui.elements.get('drawer-tools').querySelectorAll('button').find(button => button.textContent === '复制请求诊断').disabled;
+  const diagnostic = ui.elements.get('drawer-tools').querySelectorAll('button').find(button => button.textContent === '复制请求诊断');
+  const loaded = () => !diagnostic.disabled;
   const emit = async value => {
-    ui.event('delta', { id: activeCandy.id, ...value });
+    ui.event('delta', { id: run.id, ...value });
     await waitFor(() => ui.pendingFrames()); ui.flushFrames();
   };
+  return { ui, emit, source, diagnostic, loaded };
+}
+
+async function pendingCandyDetail(detail) {
+  const { ui, emit, source, loaded } = await openStreamDetail(activeCandy, detail);
   const read = async () => {
     await waitFor(loaded);
     const output = source.textContent;
@@ -148,6 +154,146 @@ async function pendingCandyDetail(detail) {
   };
   return { ui, emit, read, loaded };
 }
+
+async function streamCopy(context, { run = activeCandy, detail = () => originalCandy, writeClipboard } = {}) {
+  const opened = await openStreamDetail(run, detail, writeClipboard), { ui } = opened;
+  context.after(() => ui.closeStream());
+  const body = ui.elements.get('drawer-content');
+  const action = label => body.querySelectorAll('button').find(button => button.textContent === label).fire('click');
+  const fallback = body.querySelectorAll('textarea').find(field => field.getAttribute('aria-label') === '请手动复制');
+  if (run.kind === 'pelican') await action('原始输出');
+  const copy = ui.elements.get('drawer-tools').querySelectorAll('button').find(button => ['复制回答', '复制输出'].includes(button.textContent));
+  return { ...opened, copy, fallback, action };
+}
+
+for (const kind of ['candy', 'pelican', 'fingerprint']) test(`detail groups ${kind} parameter units without changing copy text or retaining another tab`, async context => {
+  const run = { ...runs.find(item => item.kind === kind), maxTokens: 4096, timeoutMs: 600000, concurrency: 3, contentChars: 7 };
+  const prompt = 'line 1\nline 2 · 超时 1 秒', answer = '最终答案：20';
+  const { ui, source, loaded } = await openStreamDetail(run, () => ({ ...run, content: answer, prompt }));
+  context.after(() => ui.closeStream()); await waitFor(loaded);
+  const drawer = ui.elements.get('drawer-content');
+  const switchTo = label => drawer.querySelectorAll('button').find(control => control.textContent === label).fire('click');
+  if (kind === 'candy') await switchTo('参数');
+  const target = kind === 'candy' ? source : drawer.querySelector('.detail-evidence');
+  const groups = target.querySelectorAll('.detail-parameter-group').map(control => control.textContent);
+  const expected = ['fixture/one', ' · 默认档位', ' · 4096 Token', ' · 超时 600 秒', ' · 并行 3'];
+  assert.deepEqual(groups.slice(0, 5), expected);
+  if (kind !== 'candy') return;
+  assert.equal(source.textContent, `${expected.join('')}\n题目 —\n\n${prompt}`);
+  const copy = ui.elements.get('drawer-tools').querySelectorAll('button').find(control => control.textContent === '复制参数');
+  await copy.fire('click'); assert.equal(ui.copied[0], source.textContent);
+  await switchTo('完整回答'); assert.equal(source.textContent, answer);
+  assert.equal(source.querySelectorAll('.detail-parameter-group').length, 0);
+  await switchTo('参数'); assert.equal(source.textContent, ui.copied[0]);
+});
+
+for (const kind of ['candy', 'pelican']) test(`stream copy resets ${kind} success only when the displayed output changes`, async context => {
+  const run = { ...activeCandy, kind };
+  const { ui, copy, emit, loaded } = await streamCopy(context, { run, detail: () => ({ ...originalCandy, kind }) });
+  await waitFor(loaded);
+  await copy.fire('click'); assert.equal(copy.textContent, '已复制');
+  await emit({ reasoning: '!', reasoningChars: 6 }); assert.equal(copy.textContent, '已复制');
+  await emit({ content: '!', contentChars: 8 });
+  assert.equal(copy.textContent, kind === 'candy' ? '复制回答' : '复制输出');
+  assert.equal(copy.disabled, false); await copy.fire('click');
+  assert.deepEqual(ui.copied, ['最终答案：20', '最终答案：20!']);
+});
+
+test('stream copy clears a stale manual reasoning fallback without clearing an independent diagnostic', async context => {
+  const { ui, emit, loaded, action, copy, diagnostic, fallback } = await streamCopy(context, { writeClipboard: async () => { throw Error('denied'); } });
+  await waitFor(loaded); await action('思考');
+  copy.focus(); await copy.fire('click'); assert.equal(fallback.value, 'draft');
+  await emit({ replace: { reasoning: 'fixed' }, reasoningChars: 5, outputRevision: 1 });
+  assert.equal(fallback.hidden, true); assert.equal(fallback.value, '');
+  assert.ok(ui.document.activeElement === ui.elements.get('drawer-title'));
+  diagnostic.focus(); await diagnostic.fire('click');
+  await emit({ reasoning: '!', reasoningChars: 6, outputRevision: 1 });
+  assert.ok(ui.document.activeElement === fallback); assert.equal(fallback.hidden, false);
+  assert.equal(JSON.parse(fallback.value).schema, 'model-lab-request-diagnostic-v1');
+});
+
+for (const outcome of ['success', 'denial', 'newer copy']) test(`stream copy ignores a late clipboard result after a correction: ${outcome}`, async context => {
+  const pending = Promise.withResolvers();
+  const { ui, emit, loaded, copy, fallback } = await streamCopy(context, { writeClipboard: value => value === '最终答案：20' ? pending.promise : Promise.resolve() });
+  await waitFor(loaded); copy.focus(); const first = copy.fire('click');
+  await emit({ replace: { content: '最终答案：21' }, contentChars: 7, outputRevision: 1 });
+  if (outcome === 'newer copy') await copy.fire('click');
+  if (outcome === 'success') pending.resolve(); else pending.reject(Error('denied'));
+  await first;
+  assert.equal(copy.textContent, outcome === 'newer copy' ? '已复制' : '复制回答');
+  assert.equal(fallback.hidden, true); assert.equal(fallback.value, ''); assert.ok(ui.document.activeElement === copy);
+});
+
+function checkGapNotice(ui, visible) {
+  const message = ui.descendants(ui.elements.get('drawer-content')).find(field => field.getAttribute('role') === 'status' && /输出不完整/.test(field.textContent));
+  if (visible) {
+    assert.ok(message?.getClientRects().length, 'a partial stream needs a visible warning');
+    assert.match(message.textContent, /暂不可复制/);
+  } else assert.ok(!message?.getClientRects().length);
+}
+
+for (const kind of ['candy', 'pelican']) test(`stream copy labels an incomplete ${kind} output without modifying its text`, async context => {
+  const run = { ...activeCandy, kind };
+  const { ui, emit, loaded, copy, source } = await streamCopy(context, { run, detail: () => ({ ...originalCandy, kind }) });
+  await waitFor(loaded); checkGapNotice(ui, false);
+  await emit({ content: '!', contentChars: 12 });
+  assert.equal(source.textContent, '最终答案：20!'); assert.equal(copy.disabled, true); checkGapNotice(ui, true);
+  await emit({ replace: { content: 'done' }, outputRevision: 1, contentChars: 4 });
+  assert.equal(source.textContent, 'done'); assert.equal(copy.disabled, false); checkGapNotice(ui, false);
+});
+
+test('stream copy waits for the missing prefix on read failure and retry but keeps parameters available', async context => {
+  const pending = Promise.withResolvers(); let reads = 0;
+  const { ui, emit, loaded, copy, action, diagnostic, source } = await streamCopy(context, { detail: () => ++reads === 1 ? pending.promise : originalCandy });
+  await emit({ content: '!', contentChars: 8 }); assert.equal(source.textContent, '!');
+  assert.equal(copy.disabled, true); checkGapNotice(ui, true); await copy.fire('click');
+  pending.reject(Error('detail unavailable'));
+  await waitFor(() => ui.elements.get('drawer-content').textContent.includes('detail unavailable'));
+  assert.equal(copy.disabled, true); assert.equal(diagnostic.disabled, true);
+  await copy.fire('click'); assert.deepEqual(ui.copied, []);
+  await action('参数'); checkGapNotice(ui, false); await copy.fire('click'); assert.match(ui.copied[0], /fixture\/one/);
+  await action('完整回答'); assert.equal(copy.disabled, true); checkGapNotice(ui, true);
+  await action('重试读取'); await waitFor(loaded); await copy.fire('click');
+  assert.equal(ui.copied[1], '最终答案：20!'); checkGapNotice(ui, false);
+});
+
+test('stream copy waits for a fresh snapshot after reconnect even when the output length is unchanged', async context => {
+  const pending = Promise.withResolvers(); let reads = 0;
+  const { ui, loaded, copy } = await streamCopy(context, { detail: () => ++reads === 1 ? originalCandy : pending.promise });
+  await waitFor(loaded); copy.focus(); await copy.fire('click');
+  ui.event('hello', { runs: [activeCandy] }); await waitFor(() => reads === 2);
+  assert.equal(copy.disabled, true); assert.equal(copy.textContent, '复制回答');
+  assert.ok(ui.document.activeElement === ui.elements.get('drawer-title'));
+  pending.resolve({ ...originalCandy, content: '最终答案：21' }); await waitFor(loaded);
+  await copy.fire('click'); assert.deepEqual(ui.copied, ['最终答案：20', '最终答案：21']);
+});
+
+test('stream copy accepts complete live output, blocks a gap only on that channel and recovers on replacement', async context => {
+  const pending = Promise.withResolvers();
+  const { ui, emit, loaded, copy, action } = await streamCopy(context, { detail: () => pending.promise });
+  await emit({ replace: { content: '21' }, contentChars: 2, outputRevision: 1 });
+  await copy.fire('click'); assert.deepEqual(ui.copied, ['21']);
+  pending.resolve(originalCandy); await waitFor(loaded);
+  await emit({ content: '!', contentChars: 6, outputRevision: 1 });
+  assert.equal(copy.disabled, true); assert.equal(copy.textContent, '复制回答');
+  checkGapNotice(ui, true); await action('思考'); checkGapNotice(ui, false); await copy.fire('click'); assert.equal(ui.copied[1], 'draft');
+  await emit({ reasoning: '!', reasoningChars: 9, outputRevision: 1 }); checkGapNotice(ui, true);
+  await action('完整回答'); await emit({ replace: { content: 'new' }, contentChars: 3, outputRevision: 2 });
+  checkGapNotice(ui, false); await copy.fire('click'); assert.equal(ui.copied[2], 'new');
+});
+
+test('stream copy isolates the old connection prefix while a fresh channel and a gapped suffix arrive', async context => {
+  const pending = Promise.withResolvers(); let reads = 0;
+  const { ui, emit, loaded, copy, source, action } = await streamCopy(context, { detail: () => ++reads === 1 ? originalCandy : pending.promise });
+  await waitFor(loaded); ui.event('hello', { runs: [activeCandy] }); await waitFor(() => reads === 2);
+  await emit({ replace: { reasoning: 'new' }, reasoningChars: 3, outputRevision: 1 });
+  await action('思考'); await copy.fire('click'); assert.deepEqual(ui.copied, ['new']);
+  await action('完整回答'); await emit({ content: '!', contentChars: 9, outputRevision: 1 });
+  assert.doesNotMatch(source.textContent, /最终答案：20/); assert.match(source.textContent, /更新|同步/); checkGapNotice(ui, false);
+  pending.resolve({ ...originalCandy, content: '最终答案：21' }); await waitFor(loaded);
+  assert.equal(source.textContent, '最终答案：21!'); assert.equal(copy.disabled, true); checkGapNotice(ui, true);
+  await copy.fire('click'); assert.deepEqual(ui.copied, ['new']);
+});
 
 for (const field of ['reasoning', 'content']) for (const suffix of ['', '!']) test(`a ${field}-only correction preserves the other channel's delayed prefix ${suffix ? 'with' : 'without'} a streamed suffix`, async () => {
   const pending = Promise.withResolvers();

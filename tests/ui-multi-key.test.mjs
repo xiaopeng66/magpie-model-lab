@@ -73,6 +73,71 @@ test('failed refresh keeps the fixed selection pending until a successful retry'
   assert.deepEqual(env.applied(), selection);
 });
 
+test('account refresh announces loading once and distinguishes an unreadable directory from an empty one', async context => {
+  let pending;
+  const env = await picker(context, () => pending?.promise ?? { accounts: accounts() }, [{ mode: 'pinned', id: keyID(primaryKey) }]);
+  const statuses = () => env.ui.descendants(env.body).filter(element => element.getAttribute('role') === 'status' && !element.hidden && element.textContent).map(element => element.textContent);
+  const refresh = env.find('刷新账号');
+  pending = Promise.withResolvers();
+  const reading = refresh.fire('click');
+  assert.deepEqual(statuses(), ['已选 1 / 可选 1 个固定账号', '正在读取账号…']);
+  pending.reject(new Error('目录离线'));
+  await reading;
+  assert.equal(statuses().length, 1);
+  assert.match(statuses()[0], /目录离线/);
+  assert.equal(env.apply.disabled, true);
+  pending = Promise.withResolvers();
+  const retry = refresh.fire('click');
+  assert.deepEqual(statuses(), ['正在读取账号…']);
+  pending.resolve({ accounts: [] });
+  await retry;
+  assert.ok(statuses().includes('已选 0 / 可选 0 个固定账号'));
+  assert.equal(env.all.disabled, true);
+  assert.equal(env.apply.disabled, true);
+  pending = undefined;
+  await refresh.fire('click');
+  assert.equal(env.input(keyID(primaryKey)).checked, false);
+  assert.equal(env.apply.disabled, true);
+});
+
+test('keyboard account refresh keeps focus on a live status until failure or retry finishes', async t => {
+  let pending;
+  const env = await picker(t, () => pending?.promise ?? { accounts: accounts() });
+  const refresh = env.find('刷新账号'), { document } = env.ui;
+  refresh.focus();
+  for (const fail of [true, false]) {
+    pending = Promise.withResolvers();
+    const loading = refresh.fire('click');
+    assert.equal(refresh.disabled, true);
+    assert.equal(env.apply.disabled, true);
+    assert.ok(env.body.contains(document.activeElement));
+    assert.equal(document.activeElement.getAttribute('role'), 'status');
+    assert.match(document.activeElement.textContent, /正在读取账号/);
+    if (fail) pending.reject(Object.assign(new Error('目录离线'), { status: 503 }));
+    else pending.resolve({ accounts: accounts() });
+    await loading;
+    assert.equal(refresh.disabled, false);
+    assert.equal(env.apply.disabled, fail);
+    assert.ok(document.activeElement === refresh);
+  }
+});
+
+test('account refresh does not reclaim focus after the user moves to close', async t => {
+  let pending;
+  const env = await picker(t, () => pending?.promise ?? { accounts: accounts() });
+  const refresh = env.find('刷新账号'), close = env.ui.elements.get('drawer-close');
+  for (const fail of [true, false]) {
+    pending = Promise.withResolvers();
+    refresh.focus();
+    const loading = refresh.fire('click');
+    close.focus();
+    if (fail) pending.reject(new Error('目录离线'));
+    else pending.resolve({ accounts: accounts() });
+    await loading;
+    assert.ok(env.ui.document.activeElement === close);
+  }
+});
+
 test('same-name Keys remain distinguishable to assistive technology and long names keep a full text tooltip', async t => {
   const name = '不同上游的账号'.repeat(30);
   const env = await picker(t, { capabilities: { pinned: true }, accounts: accounts().map(account => ({ ...account, name, primary: false, available: null })) });
@@ -81,6 +146,49 @@ test('same-name Keys remain distinguishable to assistive technology and long nam
   assert.match(first.getAttribute('aria-label'), /syntheti…/); assert.match(second.getAttribute('aria-label'), /syntheti…/);
   const titles = env.ui.descendants(env.body).filter(node => node.className === 'phase-account-name');
   assert.ok(titles.some(node => node.textContent === name && node.title === name));
+});
+
+test('selected model separates the fixed Key fingerprint from a clipped name and clears it when switching targets', async context => {
+  const name = '跨区联合测试目录'.repeat(20);
+  const fixed = accounts().map(account => ({ ...account, primary: false, available: true, name }));
+  const model = { id: 'fixture/two', provider: 'fixture', name: '当前模型', efforts: [] };
+  const ui = await uiHarness({ bootstrap: { models: [model], runs: [], defaultPrompt: 'test', accountsAvailable: true }, accounts: async () => fixed });
+  context.after(() => ui.closeStream());
+  const catalog = ui.elements.get('model-list'), selected = ui.elements.get('selected-models'), drawer = ui.elements.get('drawer-content');
+  const pick = await waitFor(() => catalog.querySelector('input'));
+  pick.checked = true; await pick.fire('change');
+  const opener = () => selected.querySelector('.account-target-button');
+  const change = async id => {
+    await opener().fire('click');
+    const input = await waitFor(() => ui.descendants(drawer, 'input').find(control => control.dataset.accountId === id));
+    input.checked = true; await input.fire('change');
+    await ui.descendants(ui.elements.get('drawer-footer'), 'button').find(control => control.textContent === '确认账号选择').fire('click');
+    assert.equal(ui.document.activeElement, opener());
+  };
+  await change(fixed[1].id);
+  const fingerprint = fixed[1].id.slice(4, 14);
+  assert.equal(selected.querySelector('.account-target-label').textContent, `账号 · ${fingerprint}`);
+  assert.equal(selected.querySelector('.account-target-value').textContent, name);
+  assert.equal(opener().title, `${name} · ${fingerprint}`);
+  assert.ok(opener().getAttribute('aria-label').endsWith(opener().title));
+  await change(fixed[0].id);
+  assert.equal(selected.querySelector('.account-target-label').textContent, '账号');
+  assert.equal(opener().title, '2 个固定账号');
+  pick.checked = false; await pick.fire('change');
+  pick.checked = true; await pick.fire('change');
+  assert.equal(selected.querySelector('.account-target-label').textContent, '账号');
+  assert.equal(opener().title, '自动分配');
+});
+
+test('different long Key names with identical displayed prefixes still expose distinct fingerprints in the picker', async context => {
+  const prefix = '跨区联合测试目录'.repeat(20);
+  const fixed = accounts().map(account => ({ ...account, primary: false, available: true, name: prefix + account.name }));
+  const env = await picker(context, { accounts: fixed });
+  for (const account of fixed) {
+    const label = env.input(account.id).parentElement;
+    assert.ok(label.querySelector('.phase-account-key-meta').textContent.endsWith('指纹 ' + account.id.slice(4, 14)));
+    assert.ok(env.input(account.id).getAttribute('aria-label').includes(account.name));
+  }
 });
 
 test('request control and daily usage distinguish same-name Keys and shorten missing-history identities', async t => {

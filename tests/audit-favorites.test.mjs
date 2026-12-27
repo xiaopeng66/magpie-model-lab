@@ -86,6 +86,52 @@ async function managerUI(t, fixture, handler) {
 }
 const controls = ui => ["drawer-content", "drawer-footer"].flatMap(id => ui.descendants(ui.elements.get(id), "button"));
 
+for (const operation of ["create", "edit", "delete", "pause", "manage"]) test(`lost receipt: ${operation} is checked against the saved configuration instead of resubmitted`, async context => {
+  const fixture = await setup(context), { favorites, plan, one, two } = fixture;
+  if (operation === "pause") await favorites.savePlan({ id: plan.id, enabled: true });
+  const revision = favorites.state.revision, posts = [];
+  const ui = await managerUI(context, fixture, async (path, body) => {
+    if (path === "api/favorites") return favorites.snapshot();
+    posts.push(path);
+    if (path === "api/schedules/save") await favorites.savePlan(body);
+    else if (path === "api/schedules/remove") await favorites.removePlan(body);
+    else if (path === "api/favorites/manage") await favorites.manage(body);
+    else throw new Error(`Unexpected fixture request ${path}`);
+    throw new TypeError("response lost after commit");
+  });
+  const get = id => ui.elements.get(id), cards = get("favorite-candy-grid");
+  if (operation === "manage") {
+    await get("favorite-manage").fire("click");
+    const limit = get("drawer-content").querySelector("input"); limit.value = "7"; await limit.fire("input");
+    await get("drawer-footer").querySelector(".primary").fire("click");
+    assert.equal(favorites.state.concurrency, 7);
+  } else if (operation === "pause") {
+    const toggle = cards.querySelector(".switch"); await toggle.fire("click");
+    assert.equal(favorites.state.plans[0].enabled, false);
+    assert.equal(toggle.getAttribute("aria-pressed"), "false");
+  } else {
+    const gears = ui.descendants(cards, "button").filter(item => item.getAttribute("aria-label")?.endsWith("的糖果计划") && item.getAttribute("aria-label").startsWith("设置 "));
+    await gears[operation === "create" ? 1 : 0].fire("click");
+    if (operation === "delete") {
+      await (await confirmClick(ui, get("drawer-footer").querySelector(".plan-delete"))).completion;
+      assert.equal(favorites.state.plans.length, 0);
+    } else {
+      const tokens = get("drawer-content").querySelector(".plan-parameters").querySelector("input");
+      tokens.value = "1200"; await tokens.fire("input");
+      await get("drawer-footer").querySelector(".primary").fire("click");
+      const target = operation === "create" ? two : one;
+      assert.equal(favorites.state.favorites.find(item => item.id === target.id).maxTokens, 1200);
+      assert.equal(favorites.state.plans.filter(item => item.favoriteIds.includes(target.id)).length, 1);
+    }
+  }
+  assert.equal(posts.length, 1);
+  assert.equal(favorites.state.revision, revision + 1);
+  assert.equal(get("favorite-drawer").hidden, true, get("drawer-status").textContent);
+  assert.match(get("favorite-status").textContent, /已核对/);
+  assert.equal(get("favorite-status").dataset.tone, "note");
+  assert.equal(fixture.upstream.seen.requests.length, 0);
+});
+
 test("007: manager UI retains all favorites on failed save and retries the same complete draft", async t => {
   const fixture = await setup(t), { favorites, one, two } = fixture, originalReplace = favorites.file.replace;
   let failurePending = true, failingWrite = false;

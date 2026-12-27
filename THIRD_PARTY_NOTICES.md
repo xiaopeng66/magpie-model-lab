@@ -10,13 +10,17 @@ decoder; no separate browser-automation or image-decoding package is installed.
 
 ## lmfpd-sdk 0.2.0
 
-`vendor/lmfpd-sdk/` is pinned from the npm SDK distribution committed in
+`vendor/lmfpd-sdk/` is a reduced, locally modified subset of the npm SDK committed in
 [KaranocaVe/magpie-fingerprint](https://github.com/KaranocaVe/magpie-fingerprint/tree/48a510c39b9f695a896123f1017673d87abbfb80/vendor/lmfpd-sdk),
 revision `48a510c39b9f695a896123f1017673d87abbfb80`. Its source is
 [Ikaleio/lm-detector](https://github.com/Ikaleio/lm-detector), published from
 `1e58ed83c1cde17f88cba89560ad4d083042ae92`.
 
-The runtime has local changes: `decompress` is exported for bounded reference
+The plugin retains challenge generation, request templates, parsing, decompression
+and local scoring. It removes the SDK's HTTP clients, sampling, throughput
+estimation, downloader and filesystem cache. `createDetector` takes validated
+reference data in memory; only the plugin manages downloads and snapshots.
+`decompress` is exported for bounded reference
 downloads and consistency checks; number parsing preserves complete signed,
 decimal and exponent tokens, and accepts only integer values in the challenge's
 1–355 range. Streaming token boundaries and raw numeric diagnostics use the

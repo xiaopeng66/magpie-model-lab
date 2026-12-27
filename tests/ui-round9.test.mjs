@@ -82,6 +82,17 @@ test('closing while confirming a rule deletion prevents changing detached settin
   assert.equal(env.writes(), 0); assert.equal(env.settings.snapshot().queue.providers.fixture.concurrency, 2);
 });
 
+for (const edited of ['fixture', 'other']) test(`rule deletion checks edits to ${edited} made while confirmation is open`, async t => {
+  const choice = deferred(); let prompted = false;
+  const env = await panel(t, { queue: { providers: { fixture: { concurrency: 2, intervalMs: 0 } } }, confirmAction: () => { prompted = true; return choice.promise; } });
+  const pending = env.find('删除规则').fire('click'); await waitFor(() => prompted);
+  const state = env.settings.snapshot(), update = { concurrency: 5, intervalMs: 1000 };
+  await env.settings.save({ expectedRevision: state.revision, patch: { queue: { ...state.queue, providers: { ...state.queue.providers, [edited]: update } } } });
+  choice.resolve(true); await pending;
+  assert.equal(env.writes(), edited === 'fixture' ? 0 : 1);
+  assert.deepEqual(env.settings.snapshot().queue.providers, { [edited]: update });
+});
+
 test('account rows flag only unavailable accounts and do not overstate health or verification', async t => {
   const ui = await uiHarness({ bootstrap: { models: [], runs: [], defaultPrompt: 'test' } }); t.after(() => ui.closeStream()); await waitFor(() => !ui.elements.get('generate').disabled);
   const body = ui.elements.get('drawer-content'), picker = createAccountTargets({ document: ui.document, api: async () => ({ capabilities: { pinned: true }, accounts: [{ id: 'a', enabled: null }, { id: 'off', enabled: false }] }), openDrawer: () => body, closeDrawer() {}, footer: () => ui.elements.get('drawer-footer') });

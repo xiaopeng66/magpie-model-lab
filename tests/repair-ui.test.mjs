@@ -11,11 +11,19 @@ const controls = (ui, tag) => ["drawer-content", "drawer-footer"].flatMap(id => 
 
 for (const kind of ["manager", "plan"]) for (const success of [true, false]) test(`A100-005: ${kind} save locks its form until ${success ? "success" : "failure"} and retains the draft on failure`, async t => {
   let release, entered, savedBody;
-  const started = new Promise(resolve => { entered = resolve; }), pending = new Promise((resolve, reject) => { release = () => success ? resolve({}) : reject(new Error("fixture save failed")); });
+  const stored = structuredClone(state);
+  const started = new Promise(resolve => { entered = resolve; }), pending = new Promise(resolve => { release = resolve; });
   t.after(() => release?.());
   const ui = await uiHarness({ bootstrap: boot, favorites: async (path, body) => {
-    if (path === "api/favorites") return state;
-    savedBody = body; entered(); return pending;
+    if (path === "api/favorites") return stored;
+    savedBody = body; entered(); await pending;
+    if (!success) throw new Error("fixture save failed");
+    if (kind === "manager") {
+      stored.concurrency = body.concurrency;
+      return { edited: [], removed: [], concurrency: stored.concurrency };
+    }
+    stored.plans[0] = { ...stored.plans[0], ...body, revision: 2 };
+    return { plan: stored.plans[0] };
   } });
   t.after(() => ui.closeStream()); await waitFor(() => ui.descendants(ui.elements.get("model-list"), "input").length);
   await ui.elements.get("favorites-tab").fire("click");

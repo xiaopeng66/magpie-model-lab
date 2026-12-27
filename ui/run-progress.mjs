@@ -77,7 +77,10 @@ export function createRunProgressView(document, { readState, timers = { setTimeo
     const items = shown.samples.length ? shown.samples : [shown];
     items.forEach((item, index) => {
       const row = rows[index] || makeRow(); row.section.hidden = false;
-      text(row.timing, `${shown.samples.length ? `采样 ${index + 1} · ` : ''}${item.label} · ${item.elapsedMs === null ? "" : `已用 ${format(item.elapsedMs)} · `}${item.limitLabel}`);
+      const parts = [shown.samples.length ? `采样 ${index + 1}` : '', item.label];
+      if (item.elapsedMs !== null) parts.push(`已用 ${format(item.elapsedMs)}`);
+      if (item.limitLabel !== item.label) parts.push(item.limitLabel);
+      text(row.timing, parts.filter(Boolean).join(' · '));
       row.notice.hidden = !item.stalled;
       text(row.notice, item.stalled ? "已连续 120 秒未收到有效模型数据。请求仍在运行，总生成超时按原设置执行。" : "");
     });
