@@ -1,5 +1,5 @@
 import { failureInfo } from "../lib/diagnostics.mjs";
-import { recentTrend, conditionAlerts } from "../lib/comparison.mjs";
+import { conditionInsights } from "../lib/comparison.mjs";
 import { experimentStats } from '../lib/experiments.mjs';
 
 const duration = value => value === null ? "—" : `${(value / 1000).toFixed(1)} s`;
@@ -59,7 +59,7 @@ export function createResultInsights(document, { onSource, timeZone } = {}) {
   return { root, update(run, records, context = {}) {
     const cause = failureInfo(run, context); diagnosis.hidden = !cause;
     if (cause) { diagnosis.dataset.cause = cause.code; diagnosis.dataset.tone = cause.tone; text(label, cause.label); text(advice, cause.advice); }
-    const values = recentTrend(run, records), warnings = conditionAlerts(run, records), stats = run.experimentId ? experimentStats(run, records) : null;
+    const { trend: values, alerts: warnings } = conditionInsights(run, records), stats = run.experimentId ? experimentStats(run, records) : null;
     const plan = stats && run.experiment ? batchPlan(run.experiment) : '', next = JSON.stringify([values, warnings, stats, plan]);
     if (next === signature) return; signature = next;
     const sourceFocus = sources.contains(document.activeElement) && document.activeElement.dataset.runId;

@@ -146,6 +146,34 @@ test("candy success rate excludes in-flight work and opens the matching slot rec
   await slots[1].fire("click"); assert.equal(opened.at(-1), "r1"); assert.ok(find(ui, drawer(ui), "最终答案：29"));
 });
 
+test('only a confirmed account mismatch is excluded from automatic and daily candy results, without losing the answer', async context => {
+  const records = ['mismatch', 'unavailable', 'verified'].map((verification, index) => ({ ...run, id: `answer-${index}`,
+    plans: [{ id: plan.id, triggerKey: plan.today.slots[index].key }], routing: { verification },
+    status: 'completed', scheduledAt: plan.today.slots[index].at, grade: { answer: index === 2 ? 29 : 21, verdict: index === 2 ? 'mismatch' : 'match' } }));
+  const ui = await uiHarness({ bootstrap: { ...boot, runs: records, historyTimeZone: 'UTC', batchExport: true },
+    detail: identifier => ({ ...records.find(record => record.id === identifier), content: '最终答案：21' }), exportBatch: () => ({ runs: records }) });
+  context.after(() => ui.closeStream()); await open(ui);
+  const check = grid => {
+    assert.equal(grid.querySelector('.candy-ratio').textContent, '50%');
+    assert.match(grid.querySelector('.exception-summary').textContent, /账号不符 1/);
+    const slots = grid.querySelectorAll('.candy-bar');
+    assert.deepEqual(slots.map(slot => slot.dataset.verdict), ['review', 'match', 'mismatch']);
+    assert.match(slots[0].getAttribute('aria-label'), /账号不符.*不计入/);
+    return slots[0];
+  };
+  await check(ui.elements.get('favorite-candy-grid')).fire('click');
+  await waitFor(() => drawer(ui).textContent.includes('最终答案：21'));
+  assert.match(drawer(ui).textContent, /账号不符.*不计入/);
+  await ui.elements.get('drawer-close').fire('click'); await ui.elements.get('history-tab').fire('click');
+  await ui.elements.get('history-list').querySelector('.history-row').fire('click');
+  const results = ui.elements.get('history-results');
+  await check(results).fire('click');
+  assert.equal(results.querySelector('.candy-zone').dataset.verdict, 'review');
+  assert.equal(results.querySelector('.candy-answer').textContent, '21');
+  await ui.elements.get('history-list').querySelector('.history-actions').querySelector('button').fire('click');
+  assert.match(drawer(ui).textContent, /账号不符.*不计入/);
+});
+
 for (const scenario of ['before-run', 'with-run', 'only-before-run']) test(`candy plan summaries count an admission failure once (${scenario})`, async () => {
   const slots = structuredClone(plan.today.slots.slice(0, scenario === 'only-before-run' ? 1 : 2));
   slots[0].state = 'error'; slots[0].reason = '所选接口没有可用通道';
@@ -299,7 +327,9 @@ test("automatic concurrency is directly visible and saves zero without a disclos
   limit.value = "0";
   await limit.fire("input");
   await buttons(ui, footer(ui)).find(control => control.textContent === "保存设置").fire("click");
-  assert.deepEqual(calls.find(([path]) => path === "api/favorites/manage")?.[1], { edits: [], removeIds: [], concurrency: 0 });
+  const request = calls.find(([path]) => path === "api/favorites/manage")?.[1];
+  assert.deepEqual({ edits: request.edits, removeIds: request.removeIds, concurrency: request.concurrency }, { edits: [], removeIds: [], concurrency: 0 });
+  assert.deepEqual(request.expected, { concurrency: boot.favorites.concurrency, favorites: [] });
 });
 
 test("animation timeline starts at the latest result and follows new work without resetting ordinary manual scrolling", async () => {

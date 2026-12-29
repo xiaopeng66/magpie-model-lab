@@ -1,5 +1,11 @@
 import { generationTimeoutFromSeconds, nonnegativeInteger } from '../lib/test-parameters.mjs';
-import { accountLabel } from '../lib/targets.mjs';
+import { accountLabel, configTargetLimitError } from '../lib/targets.mjs';
+
+export function savedPath(result) {
+  if (result?.cancelled === true) return null;
+  if (typeof result?.path !== 'string' || !result.path.trim()) throw Error('保存结果未确认，请先核对目标文件');
+  return result.path;
+}
 
 export function createLabTools({ document, $, api, settingsUI, openDrawer, closeDrawer, confirmAction, models, records, filteredIds, readFilters, setFilters, hasNotes, onUpdated }) {
   let capabilities = {}, generation = 0;
@@ -363,12 +369,12 @@ export function createLabTools({ document, $, api, settingsUI, openDrawer, close
       if (save.disabled) return;
       feedback.textContent = '正在保存配置…';
       const restoreFocus = holdFocus(save, feedback);
-      save.disabled = true;
+      save.disabled = share.disabled = true;
       try {
-        const result = await post('api/config/save', { shareMode: share.checked });
-        feedback.textContent = result.cancelled ? '已取消保存' : `配置已保存 · ${result.path}`;
+        const path = savedPath(await post('api/config/save', { shareMode: share.checked }));
+        feedback.textContent = path ? `配置已保存 · ${path}` : '已取消保存';
       } catch (error) { feedback.textContent = error.message; }
-      finally { save.disabled = false; restoreFocus?.(); }
+      finally { save.disabled = share.disabled = false; restoreFocus?.(); }
     });
     const actions = node('div', undefined, 'phase-settings-actions'); actions.append(save, button('从本地 JSON 导入', () => openConfigImport())); body.append(actions);
     appendCleanup(body);
@@ -388,7 +394,8 @@ export function createLabTools({ document, $, api, settingsUI, openDrawer, close
       if (value?.schema !== 'model-lab-config-v1' || !object(payload) || !object(payload.settings) || !Array.isArray(payload.favorites) || !Array.isArray(payload.plans)) {
         throw Error('不是支持的模型实验室配置文件');
       }
-      if (payload.favorites.length > 500 || payload.plans.length > 1000) throw Error('配置超过 500 个目标或 1000 个计划');
+      const limitError = configTargetLimitError(payload.favorites, payload.plans);
+      if (limitError) throw Error(limitError);
       if (Object.keys(payload.settings).some(key => key !== 'budget' && !Object.hasOwn(settingLabels, key))) throw Error('配置包含未知的本地设置');
       const targetRefs = new Set(), planRefs = new Set();
       for (const item of payload.favorites) {
@@ -398,7 +405,7 @@ export function createLabTools({ document, $, api, settingsUI, openDrawer, close
       }
       for (const plan of payload.plans) {
         if (typeof plan?.sourceRef !== 'string' || !/^plan-\d+$/.test(plan.sourceRef) || planRefs.has(plan.sourceRef) ||
-            !targetRefs.has(plan.favoriteRef) || !Object.hasOwn(planLabels, plan.kind)) throw Error('配置计划标识或关联目标无效');
+            !targetRefs.has(plan.favoriteRef) || typeof plan.kind !== 'string' || !Object.hasOwn(planLabels, plan.kind)) throw Error('配置计划标识或关联目标无效');
         planRefs.add(plan.sourceRef);
       }
       return payload;

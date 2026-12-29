@@ -5,6 +5,18 @@ import { clientText } from '../lib/request-plan.mjs';
 import { actualRunApi, API_LABELS } from '../lib/api-protocol.mjs';
 import { MESSAGES_ZERO_MAX_TOKENS } from '../lib/test-parameters.mjs';
 import { operationId } from './request-controls.mjs';
+import { batchKey } from '../lib/history-groups.mjs';
+
+function confirmedRetest(result, picks, operation) {
+  if (typeof result?.batchId !== 'string' || !result.batchId.trim() || !Array.isArray(result.runs) || result.runs.length !== picks.length) return false;
+  const ids = new Set(), sources = new Set(picks.map(item => item.id));
+  for (const run of result.runs) {
+    if (typeof run?.id !== 'string' || !run.id.trim() || ids.has(run.id) || batchKey(run) !== result.batchId || run.kind !== picks[0].kind) return false;
+    if (run.retest && (!sources.delete(run.retest.sourceRunId) || run.retest.operationId && run.retest.operationId !== operation)) return false;
+    ids.add(run.id);
+  }
+  return sources.size === 0 || sources.size === picks.length;
+}
 
 export async function openRetestDrawer({ document, openDrawer, closeDrawer, api, runIds, origin, names, kindLabel, onCreated, onSubmitting, onError }) {
   const node = (tag, className = "", value) => { const element = document.createElement(tag); element.className = className; if (value !== undefined) element.textContent = value; return element; };
@@ -51,6 +63,7 @@ export async function openRetestDrawer({ document, openDrawer, closeDrawer, api,
     submitting = true; clearFailure(); update(); onSubmitting(true);
     try {
       const result = await post("api/retests", { runIds: picks.map(item => item.id), operationId: operation.id });
+      if (!confirmedRetest(result, picks, operation.id)) throw Error('复测结果未确认，请先核对历史记录');
       const wasOpen = alive; if (wasOpen) closeDrawer(); onCreated(result, wasOpen);
     } catch (error) { if (alive) fail(error.message); else onError(error.message); }
     finally {
@@ -86,6 +99,7 @@ export async function openRetestDrawer({ document, openDrawer, closeDrawer, api,
       if (item.run.status === "completed" && item.kind === "candy") text(result, ({ match: `命中 · ${grade?.expected ?? 21}`, mismatch: `答错 · ${grade?.answer ?? "—"}`, review: "待复核" })[grade?.verdict] || "待复核");
       const diagnostic = failureInfo(item.run);
       if (diagnostic && item.run.status !== "completed") text(result, diagnostic.label);
+      if (item.kind === 'candy' && item.run.status === 'completed' && item.run.routing?.verification === 'mismatch') text(result, `账号不符，不计入命中率 · 答案 ${grade?.answer ?? '—'}`);
       result.dataset.tone = diagnostic?.tone || (["error", "invalid"].includes(item.run.status) ? "error" : item.abnormal ? "warning" : item.run.status === "completed" && grade?.verdict === "mismatch" ? "error" :
         item.run.status === "completed" && grade?.verdict === "match" ? "success" : "muted");
       heading.append(result); root.append(heading);

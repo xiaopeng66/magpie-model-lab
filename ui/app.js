@@ -7,6 +7,7 @@ import { failureInfo, requestDiagnosticReport } from '../lib/diagnostics.mjs';
 import { API_LABELS, resolveApi, apiSelectionText, actualRunApi } from '../lib/api-protocol.mjs';
 import { createResultInsights } from './result-insights.mjs';
 import { createSettingsUI } from './settings.mjs';
+import { checkRequestBody } from '../lib/request-limits.mjs';
 import { mergeProgress, createRuntimeClock, createRunProgressView } from './run-progress.mjs';
 import { createAccountTargets } from './account-targets.mjs';
 import { createRequestControls } from './request-controls.mjs';
@@ -16,7 +17,7 @@ import { createRunNotes } from './run-notes.mjs';
 import { targetLabel, normalizeTarget } from '../lib/targets.mjs';
 import { readGrade, suiteCatalog } from '../lib/suites.mjs';
 import { historyMatches } from '../lib/history-index.mjs';
-import { createLabTools } from './lab-tools.mjs';
+import { createLabTools, savedPath } from './lab-tools.mjs';
 import { createPresetManager } from './presets.mjs';
 import { canRememberEffort, generationTimeoutFromSeconds, nonnegativeInteger, MESSAGES_ZERO_MAX_TOKENS } from '../lib/test-parameters.mjs';
 import { createChangelog } from './changelog.mjs';
@@ -50,9 +51,11 @@ import { hostedPreview } from '../lib/preview.mjs';
       for (const [runId, draft] of gifDrafts) if (draft === gif) gifDrafts.delete(runId);
       api(`api/gifs/${id}/delete`, { method: "POST", body: "{}" }).catch(() => {});
       if (resultDetail?.gif === gif) {
+        const lostFocus = resultDetail.gifActions.contains(document.activeElement);
         resultDetail.gifImage.removeAttribute("src"); resultDetail.gifImage.hidden = true;
         resultDetail.gifPanel.hidden = false; text(resultDetail.gifState, "临时 GIF 已过期，请重新生成。");
         resultDetail.gifButtonUpdate();
+        if (lostFocus) (resultDetail.gifButton.disabled ? $("drawer-title") : resultDetail.gifButton).focus({ preventScroll: true });
       }
     }
   }
@@ -86,8 +89,9 @@ import { hostedPreview } from '../lib/preview.mjs';
   const questionCatalog = suiteCatalog();
   const questionName = task => questionCatalog.find(suite => suite.id === task.suiteId && suite.version === task.suiteVersion)?.questions.find(question => question.id === task.questionId)?.name || (task.suiteId === 'reasoning-basics' ? { arithmetic: '括号与乘法（旧记录）', inventory: '库存变化（旧记录）', deduction: '条件推理（旧记录）' }[task.questionId] : '') || task.questionId;
   const runCaption = run => [run.task && (run.task.suiteId !== 'shape-choice' || run.experiment?.repeatCount > 1) ? questionName(run.task) : '', run.experiment?.repeatCount > 1 && Number.isInteger(run.repetitionIndex) ? `第 ${run.repetitionIndex + 1}/${run.experiment.repeatCount} 轮` : ''].filter(Boolean).join(' · ');
-  const candyVerdict = run => run.status === "completed" ? readGrade(run)?.verdict || "review" : "incomplete";
-  const candyVerdictLabel = run => ({ match: "答案匹配", mismatch: "答案不符", review: "待复核", incomplete: ({ error: "请求失败", cancelled: "已取消", interrupted: "已中断", truncated: "已截断" })[run.status] || "未完成" })[candyVerdict(run)];
+  const accountMismatch = run => run.kind === 'candy' && run.status === 'completed' && run.routing?.verification === 'mismatch';
+  const candyVerdict = run => run.status !== 'completed' ? 'incomplete' : accountMismatch(run) ? 'review' : readGrade(run)?.verdict || 'review';
+  const candyVerdictLabel = run => accountMismatch(run) ? '账号不符，不计入命中率' : ({ match: "答案匹配", mismatch: "答案不符", review: "待复核", incomplete: ({ error: "请求失败", cancelled: "已取消", interrupted: "已中断", truncated: "已截断" })[run.status] || "未完成" })[candyVerdict(run)];
   let favoritesAvailable = false, candyAvailable = false;
   let initialized = false, bootstrapping = false;
   let exportedBatch = "", confirmPending = null;
@@ -180,7 +184,9 @@ import { hostedPreview } from '../lib/preview.mjs';
     return stats;
   }
   function renderStats(card, run) {
-    text(card.metrics[0], seconds(active(run) && run.startedAt ? Date.now() - Date.parse(run.startedAt) : run.elapsedMs));
+    const elapsed = run.status === 'running' && run.startedAt
+      ? runtimeClock.elapsed(run) ?? Math.max(0, Date.now() - Date.parse(run.startedAt)) : run.elapsedMs;
+    text(card.metrics[0], seconds(elapsed));
     text(card.metrics[1], seconds(run.firstContentMs));
     const total = run.tokens?.total ?? run.usage?.total_tokens;
     text(card.metrics[2], total == null ? "—" : `${run.tokens?.partial?.includes("total") ? "≥" : ""}${Number(total).toLocaleString()}`);
@@ -210,6 +216,7 @@ import { hostedPreview } from '../lib/preview.mjs';
   }
 
   async function api(path, options = {}) {
+    checkRequestBody(path, options.body);
     const response = await request(path, { ...options, headers: { "content-type": "application/json", ...options.headers } });
     if (!response.ok) {
       const body = await response.json().catch(() => null);
@@ -239,6 +246,9 @@ import { hostedPreview } from '../lib/preview.mjs';
       ...(kind === "pelican" ? { prompt: $("prompt").value, api: $("generation-api").value || "auto" } : kind === "fingerprint" ? { api: $("fp-api").value || "auto", strict: $("fp-strict").checked, serviceTier: $("fp-tier").value || "default" } : { api: $("generation-api").value || "auto" }),
       ...(Object.keys(efforts).length ? { effortByModel: { ...efforts } } : {}) };
   }, writeFields(value, kind, { preserveSelection = false } = {}) {
+    const apiControl = $(kind === 'fingerprint' ? 'fp-api' : 'generation-api');
+    const planChanged = apiControl.value !== (value.api || 'auto') || $('max-tokens').value !== String(value.maxTokens) ||
+      $('concurrency').value !== String(value.concurrency) || (kind === 'fingerprint' && $('fp-tier').value !== value.serviceTier);
     requestControls.setMode(kind, value.clientMode);
     for (const [id, key] of [["max-tokens", "maxTokens"], ["generation-timeout", "timeoutMs"], ["concurrency", "concurrency"]]) {
       const field = value[key];
@@ -248,14 +258,16 @@ import { hostedPreview } from '../lib/preview.mjs';
     if (kind === "pelican") { $("prompt").value = value.prompt; promptSummary(); }
     if (kind === "pelican" || kind === "candy") $("generation-api").value = value.api || "auto";
     if (kind === "fingerprint") { $("fp-api").value = value.api; $("fp-tier").value = value.serviceTier; $("fp-strict").checked = value.strict; }
-    const previous = rememberedEfforts[kind];
+    const previous = rememberedEfforts[kind]; let selectionChanged = false;
     rememberedEfforts[kind] = { ...value.effortByModel };
     for (const [id, level] of selected) {
       const stored = rememberedEfforts[kind][id];
       if (preserveSelection && level && level !== previous[id] && stored === previous[id]) continue;
+      if (level !== (stored || '') || stored !== previous[id]) selectionChanged = true;
       selected.set(id, stored || "");
     }
-    renderSelected();
+    if (!preserveSelection || selectionChanged) renderSelected();
+    else if (planChanged) updateApiHelp();
   }, setSaveStatus(value) {
     const status = $("settings-save-status");
     text(status, value.message); status.dataset.error = String(["failed", "conflict"].includes(value.state));
@@ -300,7 +312,6 @@ import { hostedPreview } from '../lib/preview.mjs';
   function applyAnnotationProjection(value) {
     if (!value || !Array.isArray(value.scopeRunIds)) return;
     for (const runId of value.scopeRunIds) applyAnnotation({ revision: value.revision, runId, runRevision: value.runRevisions?.[runId] ?? value.byRunId?.[runId]?.revision ?? 0, annotation: value.byRunId?.[runId] || null }, false);
-    renderHistory();
   }
 
   function openLocalSettings() {
@@ -482,7 +493,7 @@ import { hostedPreview } from '../lib/preview.mjs';
     $("model-search").disabled = !models.size;
     const needle = $("model-search").value.toLowerCase().trim();
     const matches = [...models.values()].filter((m) => (!provider || m.provider === provider) && (m.id + " " + m.name + " " + m.providerName).toLowerCase().includes(needle));
-    const container = $("model-list"); container.replaceChildren();
+    const container = $("model-list"); requestControls.resetCatalog(); container.replaceChildren();
     container.dataset.all = String(!provider);
     for (const model of matches) {
       const label = node("label", "model-option");
@@ -505,7 +516,6 @@ import { hostedPreview } from '../lib/preview.mjs';
 
   function renderSelected() {
     if (selected.size) clearFieldError("model-list");
-    updateApiHelp();
     $("selection-count").textContent = `已选 ${selected.size}`;
     $('setup-count').textContent = $('selection-count').textContent;
     $("clear-selection").disabled = !selected.size;
@@ -572,7 +582,7 @@ import { hostedPreview } from '../lib/preview.mjs';
     }
     experimentControls.update();
     refreshNumberError("repeat-count");
-    requestControls.update();
+    updateApiHelp();
   }
 
   function renderAccountOptions(datalist) {
@@ -965,8 +975,8 @@ import { hostedPreview } from '../lib/preview.mjs';
     if (name === "favorites") return;
     const view = views[name];
     $(view.empty).hidden = view.ids.length > 0;
-    $(view.note).textContent = view.ids.length ? `${new Set(view.ids.map(id => runs.get(id)?.model)).size} 个模型 · ${view.ids.length} 份结果` : "";
-    if (view.recentIds && view.ids.length) $(view.note).textContent = `${batchWhen(runs.get(view.ids[0]).createdAt)} · ${$(view.note).textContent}`;
+    const whenCreated = view.recentIds && view.ids.length ? `${batchWhen(runs.get(view.ids[0]).createdAt)} · ` : '';
+    text($(view.note), view.ids.length ? `${whenCreated}${new Set(view.ids.map(id => runs.get(id)?.model)).size} 个模型 · ${view.ids.length} 份结果` : '');
     refreshBatchCancel(view);
     if (name === "history") {
       $("history-detail").hidden = !view.ids.length;
@@ -996,7 +1006,7 @@ import { hostedPreview } from '../lib/preview.mjs';
   }
 
   function makeBatchRetest() {
-    const retest = createBatchRetest(document, { onRetest: openRetest, onSource: openSourceRecord });
+    const retest = createBatchRetest(document, { onRetest: openRetest, onSource: openSourceRecord, hasSource: id => runs.has(id) });
     retest.setBusy(creating); return retest;
   }
 
@@ -1004,15 +1014,15 @@ import { hostedPreview } from '../lib/preview.mjs';
     const view = views[name], actions = $(`${name}-batch-actions`), sourceHost = $(`${name}-batch-source`); if (!actions) return;
     const members = view.ids.map(id => runs.get(id)).filter(Boolean), automatic = name === "history" && members.some(run => run.source === "automatic");
     if (!view.retest) { view.retest = makeBatchRetest(); actions.prepend(view.retest.button); sourceHost.append(view.retest.source); }
-    const source = members.find(run => run.retest)?.retest;
-    view.retest.update(automatic ? [] : members, { canRetest: retestAvailable, sourceAvailable: runs.has(source?.sourceRunId) });
+    view.retest.update(automatic ? [] : members, { canRetest: retestAvailable });
     sourceHost.hidden = view.retest.source.hidden;
   }
 
   function openRetest(runIds, origin) {
     if (!retestAvailable || creating || !runIds.length) return;
     return openRetestDrawer({ document, openDrawer: favoritesUI.openDrawer, closeDrawer: favoritesUI.closeDrawer, api, runIds, origin,
-      names: resultNames, kindLabel, onSubmitting: value => { creating = value; updateSettings(); }, onError: message => notice(`复测未创建：${message}`),
+      names: resultNames, kindLabel, onSubmitting: value => { creating = value; updateSettings(); },
+      onError: message => notice(message.startsWith('复测结果未确认') ? message : `复测结果未确认，请核对历史记录：${message}`),
       onCreated: (result, wasOpen) => {
         for (const run of result.runs) updateRun(run, false);
         renderHistory();
@@ -1068,8 +1078,7 @@ import { hostedPreview } from '../lib/preview.mjs';
       }
       text(entry.title, `历史批次 ${index + 1}`);
       text(entry.meta, `${batchWhen(group.createdAt)} · ${group.modelIds.length} 个模型 · ${group.runs.length} 份结果`);
-      const source = group.runs.find(run => run.retest)?.retest;
-      entry.retest.update(group.runs, { canRetest: retestAvailable, sourceAvailable: runs.has(source?.sourceRunId) });
+      entry.retest.update(group.runs, { canRetest: retestAvailable });
       entry.root.setAttribute('aria-label', `${entry.title.textContent}，${entry.meta.textContent}`);
       mountResultBatch(group.runs, name, entry.grid);
       if (container.children[index] !== entry.root) container.insertBefore(entry.root, container.children[index] || null);
@@ -1163,7 +1172,7 @@ import { hostedPreview } from '../lib/preview.mjs';
       !(incoming.progress.revision > (prior.progress?.revision ?? 0));
     return incoming.progress?.revision < prior.progress?.revision;
   }
-  function updateRun(value, updateHistory = true) {
+  function mergeRun(value) {
     if (removed.has(value.id)) return;
     const prior = runs.get(value.id) || {};
     if (staleQueueTransition(prior, value)) return;
@@ -1186,6 +1195,12 @@ import { hostedPreview } from '../lib/preview.mjs';
       }
     }
     indexRun(prior);
+    return { prior, changed, historyChanged };
+  }
+  function updateRun(value, updateHistory = true) {
+    const result = mergeRun(value);
+    if (!result) return;
+    const { prior, changed, historyChanged } = result;
     const addedToViews = [];
     for (const [name, view] of Object.entries(views)) {
       if ((name === 'history' ? historyKeys.get(prior.id) : batchKey(prior)) === view.batchId && (name === "history" || name === "favorites" || (prior.kind || "pelican") === (name === "current" ? "pelican" : name)) && !view.ids.includes(value.id)) {
@@ -1228,8 +1243,14 @@ import { hostedPreview } from '../lib/preview.mjs';
       const gif = gifDrafts.get(id); gifDrafts.delete(id);
       if (gif?.objectUrl) { URL.revokeObjectURL(gif.objectUrl); gif.objectUrl = ""; }
     }
+    for (const name of Object.keys(views)) for (const id of ids) removeCard(id, name);
+    if (affectsExport && exportedBatch) favoritesUI.closeDrawer();
+    if (protectLateUpdates || ids.length) refreshRunViews();
+    if (ids.length) favoritesUI.refresh();
+  }
+
+  function refreshRunViews() {
     for (const [name, view] of Object.entries(views)) {
-      for (const id of ids) removeCard(id, name);
       view.ids = view.ids.filter(id => runs.has(id));
       if (name === 'history' && !view.ids.length) { clearHistorySelection(false); continue; }
       if (!view.ids.length) view.batchId = "";
@@ -1239,8 +1260,6 @@ import { hostedPreview } from '../lib/preview.mjs';
       refreshView(name);
     }
     renderHistory(); favoritesUI.render();
-    if (affectsExport && exportedBatch) favoritesUI.closeDrawer();
-    if (ids.length) favoritesUI.refresh();
   }
 
   function clearHistorySelection(updateList = true) {
@@ -1360,7 +1379,7 @@ import { hostedPreview } from '../lib/preview.mjs';
       results.dataset.layout = daily ? `daily-${group.kind}` : 'runs';
       if (reset) {
         dailyPreview?.dispose?.();
-        dailyPreview = daily ? renderDailyHistory(group, results, { node, text, button, title: historyRunTitle, active, timeZone: historyTimeZone, mount: mountTargetRuns.bind(null, 'history') }) : null;
+        dailyPreview = daily ? renderDailyHistory(group, results, { node, text, button, title: historyRunTitle, active, timeZone: historyTimeZone, mount: mountTargetRuns.bind(null, 'history'), accountMismatch, candyVerdict, candyVerdictLabel }) : null;
       }
       if (!daily) mountResultBatch(members, name, results);
       if (updateList) renderHistory();
@@ -1806,7 +1825,8 @@ import { hostedPreview } from '../lib/preview.mjs';
           gif.copyFeedback = { tone: "success", message: "复制成功" };
           if (current) text(current.gifState, "GIF 文件已复制到剪贴板，可在支持文件粘贴的应用中粘贴。使用完毕后可清理临时 GIF；清理后将无法继续粘贴该临时文件。");
         } else if (current) {
-          text(current.gifState, response.cancelled ? "已取消保存；临时 GIF 仍保留。" : `GIF 已另存到：${response.path}`);
+          const path = savedPath(response);
+          text(current.gifState, path ? `GIF 已另存到：${path}` : "已取消保存；临时 GIF 仍保留。");
         }
       } catch (err) {
         if (gif.id !== id) return;
@@ -2151,12 +2171,35 @@ import { hostedPreview } from '../lib/preview.mjs';
     else { card.placeholder.append(node("strong", "", states[run.status])); }
   }
 
-  async function events() {
+  function syncRuns(value, knownIds) {
+    const liveIds = new Set(value.runs.map(run => run.id));
+    for (const id of removed) if (!liveIds.has(id)) removed.delete(id);
+    for (const run of value.runs) {
+      const prior = runs.get(run.id);
+      if (prior && active(prior) && active(run) && run.kind !== 'fingerprint') {
+        prior.loaded = false; prior.loading = false;
+        if (prior.content || prior.reasoning) prior.stalePrefix = { content: prior.content?.length || 0, reasoning: prior.reasoning?.length || 0 };
+      }
+      mergeRun(run);
+    }
+    for (const name of ['current', 'fingerprint', 'candy']) {
+      const view = views[name]; if (!view.batchId) continue;
+      view.ids = [...runs.values()].filter(run => batchKey(run) === view.batchId && (run.kind || 'pelican') === settingsKind(name))
+        .sort((left, right) => left.createdAt.localeCompare(right.createdAt)).map(run => run.id);
+    }
+    views.history.mountedIds = null;
+    applyAnnotationProjection(value.annotations);
+    const missing = [...knownIds].filter(id => !liveIds.has(id));
+    if (missing.length) removeRuns(missing, false);
+    else refreshRunViews();
+  }
+
+  async function events(historySnapshot) {
     if (streaming) return; streaming = true;
     let buffer = "", eventName = "message", data = [], reader;
     const knownIds = new Set(runs.keys());
     try {
-      const response = await request("api/events");
+      const response = await request('api/events', historySnapshot ? { headers: { 'X-History-Snapshot': historySnapshot } } : {});
       if (!response.ok) throw new Error("实时连接失效，请重新打开页面");
       clearNotice("connection");
       $("connection").setAttribute("aria-label", "已连接 Magpie"); $("connection").title = "已连接 Magpie"; $("connection").classList.add("online");
@@ -2166,19 +2209,7 @@ import { hostedPreview } from '../lib/preview.mjs';
         const value = JSON.parse(data.join("\n"));
         if (eventName === "hello") {
           progressConnected = true;
-          const liveIds = new Set(value.runs.map(run => run.id));
-          for (const id of removed) if (!liveIds.has(id)) removed.delete(id);
-          removeRuns([...knownIds].filter(id => !liveIds.has(id)), false);
-          for (const run of value.runs) {
-            const prior = runs.get(run.id);
-            if (prior && active(prior) && active(run) && run.kind !== 'fingerprint') {
-              prior.loaded = false; prior.loading = false;
-              if (prior.content || prior.reasoning) prior.stalePrefix = { content: prior.content?.length || 0, reasoning: prior.reasoning?.length || 0 };
-            }
-            updateRun(run, false);
-          }
-          renderHistory();
-          applyAnnotationProjection(value.annotations);
+          if (value.unchanged !== true) syncRuns(value, knownIds);
           if (settingsUI.snapshot().capabilities.memory) settingsUI.invalidate();
           refreshActiveDetail();
           favoritesUI.refresh();
@@ -2187,7 +2218,7 @@ import { hostedPreview } from '../lib/preview.mjs';
         if (eventName === "removed") removeRuns(value.ids, true);
         if (eventName === "favorites") favoritesUI.refresh();
         if (eventName === "annotation") applyAnnotation(value);
-        if (eventName === "settings_changed" && settingsUI.snapshot().capabilities.memory) settingsUI.invalidate();
+        if (eventName === "settings_changed" && settingsUI.snapshot().capabilities.memory) settingsUI.invalidate(value.revision);
         if (eventName === "schedule-error") notice(value.error);
         if (eventName === "gif-progress" && resultDetail?.id === value.runId && resultDetail.gif.busy && resultDetail.gif.controller) {
           const stages = { prepare: "正在检查临时 GIF", "browser-start": "正在启动渲染浏览器", "browser-connect": "正在连接渲染浏览器", "page-load": "正在加载动画", "first-paint": "正在准备首帧", capture: `正在渲染 GIF 帧 ${value.frame}/${value.frames}`, palette: "正在计算 GIF 调色板", encode: "正在编码 GIF", retention: "正在存放临时 GIF", complete: "GIF 已生成，正在加载预览" };
@@ -2242,6 +2273,7 @@ import { hostedPreview } from '../lib/preview.mjs';
 
   const mountFavoriteRuns = mountTargetRuns.bind(null, 'favorites');
   const favoritesUI = createFavoritesUI({ $, node, text, button, iconButton, api, models, runs, modelLabel, active, makeUsage, renderUsage, mount: mountFavoriteRuns, openResultDetail, confirmAction, isVisible: () => activeView === "favorites", initialKind: query.get("automatic"), rememberView, accountLabel: targetLabel, parseTimeoutSeconds: generationTimeoutFromSeconds, nonnegativeInteger, API_LABELS, resolveApi, apiSelectionText,
+    accountMismatch, candyVerdict, candyVerdictLabel, readGrade, savedPath,
     CLIENT_LABELS, ROUTE_LABELS, chooseClient, clientText, planRequests, normalizeTarget,
     onAccountTarget: (favorite, origin) => {
       const model = models.get(favorite.modelId);
@@ -2261,7 +2293,7 @@ import { hostedPreview } from '../lib/preview.mjs';
     targets: () => accountTargets.targets(selected), experiments: experimentControls, crypto, onChange: () => { settingsUI.cancelPreset(); updateApiHelp(); } });
   $('check-history').addEventListener('click', () => setView('history'));
   $('new-operation').addEventListener('click', () => { requestControls.setUncertain(false); error(''); updateSettings(); $('generate').focus(); });
-  const notesUI = createRunNotes({ document, api, confirmAction, read: id => ({ annotation: annotationByRun.get(id), runRevision: annotationLocalRevisions.get(id) || 0 }), apply: applyAnnotation });
+  const notesUI = createRunNotes({ document, api, confirmAction, read: id => ({ annotation: annotationByRun.get(id), revision: annotationRevisions.get(id), runRevision: annotationLocalRevisions.get(id) || 0 }), apply: applyAnnotation });
   const labTools = createLabTools({ document, $, api, settingsUI, openDrawer: (...args) => favoritesUI.openDrawer(...args), closeDrawer: () => favoritesUI.closeDrawer(), confirmAction,
     models: () => [...models.values()], records: () => [...runs.values()], readFilters: () => historyFilters,
     hasNotes: () => [...annotationByRun.values()].some(item => item.note),
@@ -2493,10 +2525,12 @@ import { hostedPreview } from '../lib/preview.mjs';
   $("cleanup-before").addEventListener("input", clearCutoffValidation);
   for (const id of ["max-tokens", "generation-timeout", "concurrency", "repeat-count"]) $(id).addEventListener("input", () => refreshNumberError(id));
   $("repeat-count").addEventListener("input", refreshSelectionError);
-  for (const id of ["max-tokens", "generation-timeout", "concurrency", "prompt"]) $(id).addEventListener("input", () => { settingsUI.changed(); updateApiHelp(); });
+  for (const id of ['prompt', 'generation-timeout']) $(id).addEventListener('input', () => settingsUI.changed());
+  for (const id of ["max-tokens", "concurrency"]) $(id).addEventListener("input", () => { settingsUI.changed(); updateApiHelp(); });
   for (const id of ["fp-api", "fp-tier", "fp-strict", "generation-api"]) $(id).addEventListener("change", () => { settingsUI.changed(); updateApiHelp(); });
   addEventListener("pagehide", event => {
     const completion = settingsUI.pagehide({ persisted: event.persisted, saveCheckpoint(checkpoint) {
+      if (!settingsCheckpointRestored) return;
       try {
         if (checkpoint.drafts.length) sessionStorage.setItem(settingsDraftKey, JSON.stringify(checkpoint));
         else sessionStorage.removeItem(settingsDraftKey);
@@ -2558,11 +2592,12 @@ import { hostedPreview } from '../lib/preview.mjs';
   let nextCatalogRefresh = Infinity, nextBankStatus = Infinity, bankStatusLoading = false;
   function refreshCatalogIfDue() {
     if (!initialized || bootstrapping || reconnecting || document.visibilityState === 'hidden') return;
-    if (fingerprintAvailable && !bankStatusLoading && Date.now() >= nextBankStatus) {
-      nextBankStatus = Date.now() + catalogInterval; bankStatusLoading = true;
+    const now = performance.now();
+    if (fingerprintAvailable && !bankStatusLoading && now >= nextBankStatus) {
+      nextBankStatus = now + catalogInterval; bankStatusLoading = true;
       api("api/fingerprint/bank").then(renderBank).catch(() => {}).finally(() => { bankStatusLoading = false; });
     }
-    if (Date.now() >= nextCatalogRefresh) refreshCatalog(false);
+    if (now >= nextCatalogRefresh) refreshCatalog(false);
   }
   function setCatalogStatus(message) {
     if (!requestControls.enabled) return;
@@ -2592,7 +2627,7 @@ import { hostedPreview } from '../lib/preview.mjs';
       setCatalogStatus('目录刷新失败，请重新刷新模型和账号。' + err.message);
       if (manual) notice(err.message);
     }
-    finally { nextCatalogRefresh = Date.now() + catalogInterval; control.disabled = false; focusTarget?.focus({ preventScroll: true }); }
+    finally { nextCatalogRefresh = performance.now() + catalogInterval; control.disabled = false; focusTarget?.focus({ preventScroll: true }); }
   }
   $("refresh-models").addEventListener("click", () => refreshCatalog(true));
   function refreshNumberError(id) {
@@ -2732,23 +2767,23 @@ import { hostedPreview } from '../lib/preview.mjs';
     cleanupPaused = boot.cleanupPaused === true; annotationsAvailable = boot.annotationsAvailable === true; annotationsError = boot.annotationsError || "";
     defaults = boot.defaultPrompt; if (!boot.settingsCapabilities?.memory) $("prompt").value = defaults;
     settingsUI.load(boot.settings, boot.settingsCapabilities, boot.settingsError || "");
-    try {
-      const checkpoint = JSON.parse(sessionStorage.getItem(settingsDraftKey) || "null");
-      if (checkpoint) {
-        settingsCheckpointRestored = true;
-        const restored = settingsUI.restoreCheckpoint(checkpoint);
-        if (restored && !settingsUI.snapshot().dirty.length) sessionStorage.removeItem(settingsDraftKey);
-      } else settingsCheckpointRestored = true;
-    } catch {
-      try { sessionStorage.removeItem(settingsDraftKey); } catch {}
-      settingsCheckpointRestored = true;
+    if (boot.settingsCapabilities?.memory) {
+      let checkpoint;
+      try { checkpoint = JSON.parse(sessionStorage.getItem(settingsDraftKey) || "null"); } catch {}
+      settingsCheckpointRestored = !checkpoint || settingsUI.restoreCheckpoint(checkpoint);
+      if (settingsCheckpointRestored && !settingsUI.snapshot().dirty.length) {
+        try { sessionStorage.removeItem(settingsDraftKey); } catch {}
+      }
     }
     $("data-dir").textContent = boot.dataDir; $("version").textContent = boot.version; changelog.setVersion(boot.version);
     text($("plugin-dir"), boot.pluginDir || ""); $("plugin-location").hidden = !boot.pluginDir;
     promptSummary();
     retentionNote(boot.retentionDays);
-    if (cleanupPaused) historyNotice(boot.settingsError || boot.annotationsError || "本地配置恢复失败，清理已暂停", true);
-    else if (boot.recovery?.deletionCleanupWarning) historyNotice("部分清理凭据已保留。请备份并核对保存目录，勿手动删除不明文件。", true);
+    const startupCleanupFailures = (boot.recovery?.cleanupErrors?.length || 0) + Number(Boolean(boot.recovery?.bankCleanupError));
+    const startupCleanupNotices = [cleanupPaused ? boot.settingsError || boot.annotationsError || "本地配置恢复失败，清理已暂停" : "",
+      boot.recovery?.deletionCleanupWarning ? "部分清理凭据已保留。请备份并核对保存目录，勿手动删除不明文件。" : "",
+      startupCleanupFailures ? `启动清理有 ${startupCleanupFailures} 项未完成。请检查保存目录权限与剩余空间，备份后重启插件核对。` : ""].filter(Boolean);
+    if (startupCleanupNotices.length) historyNotice(startupCleanupNotices.join(" "), true);
     const now = new Date(); $("cleanup-before").value = `${localDate(now)} ${localTime(now)}`; clearCutoffValidation();
     $("cleanup-panel").hidden = true;
     text($("manage-history"), "批量清理"); closeCalendar(); cleanupControls();
@@ -2757,13 +2792,13 @@ import { hostedPreview } from '../lib/preview.mjs';
     text($("candy-prompt"), boot.candyPrompt || "重新开启插件后加载题面"); text($("candy-version"), `可选形状版 · ${boot.candyVersion || "v1"}`);
     experimentControls.load(boot);
     fingerprintAvailable = boot.fingerprintAvailable === true; batchCancel = boot.batchCancel === true; batchExport = boot.batchExport === true; retestAvailable = boot.retestAvailable === true;
-    renderBank(boot.bankStatus); nextBankStatus = Date.now() + 30000; updateSettings();
+    renderBank(boot.bankStatus); nextBankStatus = performance.now() + 30000; updateSettings();
     openDataDir = boot.openDataDir === true; $("open-data-dir").disabled = !openDataDir;
     $("open-data-dir").title = openDataDir ? `打开保存文件夹：${boot.dataDir}` : "重新开启插件后可打开保存文件夹";
     $("toggle-data-dir").title = boot.dataDir; $("data-dir").hidden = true;
-    if (!batchCleanup) historyNotice("单批删除需要重新开启插件；当前仍可查看历史和使用批量清理。");
+    if (!batchCleanup && !startupCleanupNotices.length) historyNotice("单批删除需要重新开启插件；当前仍可查看历史和使用批量清理。");
     historyTimeZone = boot.historyTimeZone;
-    updateModels(boot.models); nextCatalogRefresh = Date.now() + catalogInterval; for (const run of boot.runs) { indexRun(run); runtimeClock.observe(run); }
+    updateModels(boot.models); nextCatalogRefresh = performance.now() + catalogInterval; for (const run of boot.runs) { indexRun(run); runtimeClock.observe(run); }
     applyAnnotationProjection(boot.annotations); renderHistory(); favoritesUI.init(boot);
     const startupErrors = [boot.error, boot.favoritesError ? `${boot.favoritesError}。自动测试已停用，原配置已保留；历史和手动测试仍可使用。恢复配置后请重新开启插件。` : "",
       boot.recovery?.unreadable ? `${boot.recovery.unreadable} 份历史无法读取，已跳过，原文件保留。请检查保存目录中的运行记录。` : "",
@@ -2777,7 +2812,7 @@ import { hostedPreview } from '../lib/preview.mjs';
     if (tabViews.includes(query.get("view"))) setView(query.get("view"));
     const historyRun = query.get("history"), historyId = historyKeys.get(historyRun);
     if (historyId) { showBatch(historyId, "history"); dailyPreview?.revealRun?.(historyRun); }
-    events();
+    events(boot.historySnapshot);
     } catch (err) {
       const webFailure = !initialized && query.get('web') === '1' && (err.invalidResponse || [401, 403].includes(err.status) || ['TypeError', 'SyntaxError'].includes(err.name));
       const status = err.status ? `（HTTP ${err.status}）` : '';

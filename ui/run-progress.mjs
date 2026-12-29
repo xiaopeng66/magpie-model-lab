@@ -30,6 +30,10 @@ export function describeProgress(run, { timings, noticesEnabled = true, connecte
 export function createRuntimeClock({ now = () => performance.now() } = {}) {
   const entries = new Map();
   const key = (run, index) => `${run.id}:${index ?? "run"}`;
+  const elapsed = run => {
+    const item = entries.get(key(run, null));
+    return item ? item.value.elapsedMs + Math.max(0, now() - item.at) : null;
+  };
   const readOne = (run, index) => {
     const item = entries.get(key(run, index)); if (!item) return null;
     const delta = Math.max(0, now() - item.at), elapsedMs = item.value.elapsedMs + delta;
@@ -49,9 +53,16 @@ export function createRuntimeClock({ now = () => performance.now() } = {}) {
         entries.set(name, { at: now(), timeoutMs: run.timeoutMs ?? 600000, lastDataAt: progress.lastDataAt,
           value: { ...incoming, elapsedMs: Math.max(advanced?.elapsedMs || 0, incoming.elapsedMs), silenceMs: sameData ? Math.max(advanced.silenceMs, incoming.silenceMs) : incoming.silenceMs } });
       };
-      if (run.kind === "fingerprint") samplesOf(run).forEach((sample, index) => accept(sample.progress, timings?.[index], index));
-      else accept(run.progress, timings, null);
+      if (run.kind === "fingerprint") {
+        if (run.status === 'queued') entries.delete(key(run, null));
+        else if (number(run.runtimeElapsedMs)) {
+          const elapsedMs = Math.max(elapsed(run) ?? 0, run.runtimeElapsedMs);
+          entries.set(key(run, null), { at: now(), value: { elapsedMs } });
+        }
+        samplesOf(run).forEach((sample, index) => accept(sample.progress, timings?.[index], index));
+      } else accept(run.progress, timings, null);
     },
+    elapsed,
     read(run) { if (!active(run)) return run.kind === "fingerprint" ? samplesOf(run).map(() => null) : null; return run.kind === "fingerprint" ? samplesOf(run).map((_, index) => readOne(run, index)) : readOne(run, null); },
     forget,
   };

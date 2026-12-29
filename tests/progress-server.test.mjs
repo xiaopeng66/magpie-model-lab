@@ -57,7 +57,13 @@ test("fingerprint samples start and time independently, summaries omit text and 
   const [created] = await runner.submit({ kind: "fingerprint", models: [{ id: "fixture/chat" }], concurrency: 1, timeoutMs: 600000 }); await waitFor(() => holds.length === 1);
   mono = 1500; let run = runner.list()[0]; assert.equal(run.runtimeTiming[0].elapsedMs, 1400); assert.equal(run.runtimeTiming[1], null); assert.equal(run.fingerprint.samples[1].startedAt, null); assert.equal(run.fingerprint.samples[0].progress.phase, "waiting_response");
   holds[0].complete(); await waitFor(() => holds.length === 2); mono = 2000; run = runner.list()[0]; assert.equal(run.runtimeTiming[0], null); assert.equal(run.runtimeTiming[1].elapsedMs, 500); assert.equal(run.fingerprint.samples[0].progress.phase, "ended"); assert.equal(run.fingerprint.samples[0].text, undefined);
+  assert.equal(run.runtimeElapsedMs, 1900);
+  assert.equal(runner.detailRun(runner.get(created.id)).runtimeElapsedMs, 1900);
   await runner.cancel(created.id); assert.ok(runner.get(created.id).samples.every(s => s.progress.phase === "ended"));
+  const saved = await store.get(created.id);
+  assert.equal(saved.runtimeElapsedMs, undefined);
+  assert.equal(runner.list()[0].runtimeElapsedMs, undefined);
+  assert.deepEqual([saved.firstContentMs, saved.elapsedMs, saved.samples[0].first_byte_ms], [1400, 1900, 1400]);
 });
 test("optional corrupt progress degrades history alone while new invalid progress is rejected", async t => {
   const dir = await temporary(t), store = new RunStore(dir); await store.init(); const id = randomUUID();

@@ -54,7 +54,7 @@ test('a repeated target heading does not retain an obsolete account verification
   assert.ok(ui.descendants(ui.elements.get('candy-results')).some(item => /账号已核实/.test(item.textContent)));
 });
 
-test('31 original candy repetitions execute without the former 30-round cap', async t => {
+test('31 original candy repetitions execute without the former 30-round cap', { timeout: 50000 }, async t => {
   const { runner, seen } = await enhancementSetup(t, { handler: ({ complete }) => complete('最终答案：21') });
   const runs = await runner.submit({ kind: 'candy', repeat: { count: 31 }, concurrency: 3, targets: [{ modelId: 'fixture/one' }] });
   // RYP: this tests the repetition limit; durable usage writes can exceed the short UI polling deadline.

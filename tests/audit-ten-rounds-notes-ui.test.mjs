@@ -6,9 +6,9 @@ import { waitFor } from './helpers.mjs';
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
 const record = { id: 'notes-ten-rounds', batchId: 'notes-ten-rounds-batch', kind: 'candy', status: 'completed', model: 'fixture/one', createdAt: '2026-12-08T01:00:00Z', content: '21', candy: { verdict: 'match', answer: 21, expected: 21 } };
 const annotation = (note = '', revision = 0) => ({ runId: record.id, revision, runRevision: revision, annotation: revision ? { protected: false, note, revision } : null });
-async function editor(t, { save = async () => annotation(), detail = async () => annotation() } = {}) {
+async function editor(t, { save = async () => annotation(), detail = async () => annotation(), detailId = () => record.id } = {}) {
   const ui = await uiHarness({ bootstrap: { models: [], runs: [record], defaultPrompt: 'synthetic', candyAvailable: true, notesAvailable: true, annotationsAvailable: true },
-    detail: async () => ({ ...record, annotation: await detail() }), annotations: save, search: '?view=candy' });
+    detail: async () => ({ ...record, annotation: await detail(), id: detailId() }), annotations: save, search: '?view=candy' });
   t.after(() => ui.closeStream());
   const buttons = id => ui.descendants(ui.elements.get(id), 'button');
   const open = () => buttons('candy-results').find(item => item.textContent === '查看详情').fire('click');
@@ -19,6 +19,55 @@ async function editor(t, { save = async () => annotation(), detail = async () =>
   await waitFor(() => buttons('candy-results').some(item => item.textContent === '查看详情')); await open();
   return { ui, note, action, edit, reopen };
 }
+
+for (const [scenario, reply] of [
+  ['missing record', {}], ['wrong id', { ...annotation('draft', 2), runId: 'another' }],
+  ['wrong text', annotation('different', 2)], ['wrong revision', annotation('draft', 3)],
+  ['invalid global revision', { ...annotation('draft', 2), revision: '2' }],
+  ['inconsistent revision', { ...annotation('draft', 3), runRevision: 2, revision: 9 }],
+  ['outdated global revision', annotation('draft', 2)],
+  ['missing clear', { runId: record.id, revision: 8, runRevision: 2 }],
+]) test(`unconfirmed note reply: ${scenario} cannot erase a draft or trigger a second write`, async context => {
+  let reads = 0, writes = 0;
+  const env = await editor(context, { detail: () => { reads++; return { ...annotation('previous', 1), revision: scenario === 'outdated global revision' ? 6 : 1 }; }, save: () => { writes++; return reply; } });
+  await waitFor(() => env.note().value === 'previous');
+  const draft = scenario === 'missing clear' ? '' : 'draft';
+  await env.edit(draft); await env.action('保存备注').fire('click');
+  assert.equal(env.action('放弃草稿').hidden, false);
+  assert.equal(env.action('读取当前备注并保留草稿').hidden, false);
+  assert.equal(reads, 2); assert.equal(writes, 1);
+  await env.reopen(); assert.equal(env.note().value, draft); assert.equal(env.action('放弃草稿').hidden, false);
+});
+
+for (const outer of [false, true]) for (const explicit of [false, true]) test(`wrong record during ${explicit ? 'explicit refresh' : 'automatic note reconciliation'} in ${outer ? 'detail' : 'annotation'} cannot confirm a write or unlock a conflict`, async context => {
+  let reads = 0;
+  const env = await editor(context, { detail: () => ++reads === 1 ? annotation() : { ...annotation('draft', 1), runId: outer ? record.id : 'another' },
+    detailId: () => outer && reads > 1 ? 'another' : record.id,
+    save: () => { throw Object.assign(new Error('unconfirmed'), { status: explicit ? 409 : 503 }); } });
+  await env.edit('draft'); await env.action('保存备注').fire('click');
+  if (explicit) await env.action('读取当前备注并保留草稿').fire('click');
+  assert.equal(env.action('保存备注').disabled, explicit); assert.equal(reads, 2);
+  assert.equal(env.action('放弃草稿').hidden, false); assert.equal(env.note().value, 'draft');
+  assert.doesNotMatch(env.ui.elements.get('drawer-content').textContent, /确认备注保存成功|当前备注：draft/);
+});
+
+for (const reconcile of [false, true]) test(`note confirmation tracks the per-record revision with a newer global revision (${reconcile ? 'read back' : 'save'})`, async context => {
+  let reads = 0, writes = 0;
+  const saved = { ...annotation('draft', 1), revision: 9 };
+  const env = await editor(context, { detail: () => ++reads === 1 ? annotation() : saved, save: () => { writes++; return reconcile ? {} : saved; } });
+  await env.edit('draft'); await env.action('保存备注').fire('click');
+  assert.equal(reads, reconcile ? 2 : 1); assert.equal(writes, 1); assert.equal(env.action('放弃草稿').hidden, true);
+  await env.reopen(); assert.equal(env.note().value, 'draft');
+});
+
+test('explicit note refresh accepts a legacy protection without a note', async context => {
+  let reads = 0;
+  const env = await editor(context, { detail: () => ++reads === 1 ? annotation() : { ...annotation(), revision: 9, annotation: { protected: true } },
+    save: () => { throw Object.assign(new Error('changed'), { status: 409 }); } });
+  await env.edit('draft'); await env.action('保存备注').fire('click'); await env.action('读取当前备注并保留草稿').fire('click');
+  assert.equal(env.action('保存备注').disabled, false); assert.equal(env.note().value, 'draft');
+  assert.match(env.ui.elements.get('drawer-content').textContent, /当前备注：无/);
+});
 
 for (const original of ['', 'saved note']) test(`discarding a local ${original ? 'clear' : 'addition'} restores the last known note without a request`, async context => {
   let reads = 0, writes = 0;
@@ -80,6 +129,7 @@ for (const path of ['save', 'refresh', 'reconcile']) test(`discard stays disable
   const env = await editor(context, { detail: () => ++reads === 1 ? annotation('old', 1) : gate.promise,
     save: () => { writes++; if (path === 'save') return gate.promise; throw Object.assign(new Error('pending'), { status: path === 'refresh' ? 409 : 503 }); } });
   const { ui, action, note } = env;
+  await waitFor(() => note().value === 'old');
   await env.edit('sent'); let request = action('保存备注').fire('click');
   if (path === 'refresh') { await request; request = action('读取当前备注并保留草稿').fire('click'); }
   await waitFor(() => path === 'save' ? writes === 1 : reads === 2);
@@ -273,6 +323,7 @@ for (const status of [400, 409, 503]) test(`a late ${status} note-save failure c
   await env.edit('submitted version A'); const pending = env.action('保存备注').fire('click'); await waitFor(() => requests === 1);
   await env.reopen(); await env.edit('newer unsaved version B');
   gate.reject(Object.assign(new Error('synthetic rejection'), { status })); await pending;
+  if (status === 409) assert.equal(env.action('保存备注').disabled, true);
   assert.equal(env.note().value, 'newer unsaved version B'); await env.reopen();
   assert.equal(env.note().value, 'newer unsaved version B', 'The shared draft must remain the newer editor version');
 });
@@ -288,11 +339,17 @@ test('a late current-note refresh cannot replace the newer reopened editor draft
 });
 
 test('a late success from a closed note editor keeps the newer reopened draft', async t => {
-  const gate = deferred(); let requests = 0;
-  const env = await editor(t, { save: () => { requests++; return gate.promise; } });
+  const gate = deferred(); let requests = 0, next;
+  const env = await editor(t, { save: input => {
+    if (++requests === 1) return gate.promise;
+    next = input; return annotation(input.note, 2);
+  } });
   await env.edit('submitted version A'); const pending = env.action('保存备注').fire('click'); await waitFor(() => requests === 1);
   await env.reopen(); await env.edit('newer unsaved version B'); gate.resolve(annotation('submitted version A', 1)); await pending;
+  assert.equal(env.action('保存备注').disabled, false);
   assert.equal(env.note().value, 'newer unsaved version B'); await env.reopen(); assert.equal(env.note().value, 'newer unsaved version B');
+  await env.action('保存备注').fire('click');
+  assert.equal(next.expectedRunRevision, 1); assert.equal(next.note, 'newer unsaved version B');
 });
 
 test('a late success cannot clear a newer draft that reuses its text after another server revision', async t => {
@@ -313,6 +370,9 @@ test('a current note editor retains edits made while its save is awaiting a reje
   await env.edit('submitted version A'); const pending = env.action('保存备注').fire('click'); await waitFor(() => requests === 1);
   await env.edit('continued version B'); gate.reject(Object.assign(new Error('synthetic conflict'), { status: 409 })); await pending;
   await env.reopen(); assert.equal(env.note().value, 'continued version B');
+  assert.equal(env.action('保存备注').disabled, true);
+  assert.equal(env.action('读取当前备注并保留草稿').hidden, false);
+  await env.action('保存备注').fire('click'); assert.equal(requests, 1);
 });
 
 test('a current note refresh retains edits made during its read and advances the explicit-save revision', async t => {

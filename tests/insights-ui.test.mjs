@@ -20,6 +20,20 @@ const openCard = async (ui, id, host = "candy-results") => {
   return card;
 };
 
+test('trend and alerts scan unrelated history once per update without sharing stale matches', async context => {
+  const ui = await uiHarness({ bootstrap: boot([]) }); context.after(() => ui.closeStream());
+  await waitFor(() => ui.descendants(ui.elements.get('model-list'), 'input').length);
+  const insights = createResultInsights(ui.document), anchor = record('anchor');
+  let reads = 0;
+  const records = [anchor, ...Array.from({ length: 500 }, () => ({ get model() { reads++; return 'fixture/other'; } }))];
+  insights.update(anchor, records);
+  assert.equal(reads, 500);
+  records.push(record('other', { candy: { ...anchor.candy, verdict: 'mismatch' } }));
+  insights.update(anchor, records);
+  assert.equal(reads, 1000);
+  assert.match(elementsWith(ui, insights.root, 'trend-rate')[0].textContent, /^50/);
+});
+
 test('same-condition alerts expose the three source records only in result details', async () => {
   const sources = [1, 2, 3].map(i => record('auth-' + i, { createdAt: `2026-11-22T0${i}:00:00Z`, startedAt: `2026-11-22T0${i}:00:00Z`, status: 'error', failureKind: 'auth', upstreamStatus: 401, physicalRequests: [{ state: 'started' }] }));
   const ui = await uiHarness({ bootstrap: boot(sources), detail: id => ({ ...sources.find(run => run.id === id), ...summary(sources.find(run => run.id === id)) }), search: '?view=candy' });

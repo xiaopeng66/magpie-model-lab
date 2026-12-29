@@ -641,7 +641,7 @@ test("an incomplete checkpoint group cannot replace missing fields with defaults
   assert.equal(writes.length, 0); assert.deepEqual(session.fields, base); session.ui.dispose();
 });
 
-test("a manual group over the UTF-8 body limit does not block another mode or lose saved efforts", async () => {
+test("a manual group above the keepalive budget saves normally without losing efforts or blocking another mode", async () => {
   const writes = [], session = setup(async (path, options) => {
     const { patch } = JSON.parse(options.body); writes.push(patch);
     return { revision: writes.length, changed: patch };
@@ -650,12 +650,78 @@ test("a manual group over the UTF-8 body limit does not block another mode or lo
   session.fields.effortByModel = efforts; session.fields.prompt = "舟".repeat(6000); session.ui.changed();
   assert.ok(Buffer.byteLength(JSON.stringify(session.fields)) > 65536);
   session.ui.switchKind("candy"); session.fields.concurrency = 7; session.ui.changed(); await session.timers.advance(600);
-  assert.deepEqual(writes.map(patch => Object.keys(patch.manual)), [["candy"]]);
-  assert.match(session.status.message, /动画.*64 KiB/); assert.equal(session.ui.snapshot().needsCorrection, true);
+  assert.deepEqual(writes.map(patch => Object.keys(patch.manual)), [["pelican"], ["candy"]]);
+  assert.equal(session.status.state, 'saved'); assert.equal(session.ui.snapshot().needsCorrection, false);
   session.ui.switchKind("pelican"); assert.deepEqual(session.fields.effortByModel, efforts);
-  session.fields.prompt = "boat"; session.ui.changed(); await session.timers.advance(600);
-  assert.equal(writes.length, 2); assert.deepEqual(writes[1].manual.pelican.effortByModel, efforts); session.ui.dispose();
+  assert.equal(writes.length, 2); assert.deepEqual(writes[0].manual.pelican.effortByModel, efforts); session.ui.dispose();
 });
+
+for (const pending of [true, false]) test(`a second pagehide before draft recovery preserves the previous large checkpoint (bootstrap pending=${pending})`, async context => {
+  const key = 'magpie-model-lab:settings-draft:v1', base = initial().manual.pelican;
+  const effortByModel = Object.fromEntries(Array.from({ length: 250 }, (_, index) => [`fixture/${index}/${'舟'.repeat(90)}`, 'high']));
+  const value = { ...base, prompt: '大草稿', effortByModel };
+  const checkpoint = JSON.stringify({ version: 1, drafts: [{ kind: 'pelican', base, value }] });
+  assert.ok(Buffer.byteLength(checkpoint) > 65536);
+  const entries = new Map([[key, checkpoint]]), calls = [];
+  const sessionStorage = { getItem: name => entries.get(name) ?? null, setItem: (name, text) => entries.set(name, text), removeItem: name => entries.delete(name) };
+  const bootstrap = { models: [], runs: [], defaultPrompt: 'animate', settings: initial(), settingsCapabilities: { memory: false } };
+  const interim = await uiHarness({ sessionStorage, bootstrap, request: pending ? path => { calls.push(path); return new Promise(() => {}); } : undefined });
+  if (pending) await waitFor(() => calls.includes('api/bootstrap'));
+  else {
+    await waitFor(() => interim.elements.get('startup-status').hidden);
+    context.after(() => interim.closeStream());
+  }
+  interim.dispatch('pagehide', { persisted: false });
+  assert.equal(entries.get(key) === checkpoint, true);
+  const writes = [];
+  const recovered = await uiHarness({ sessionStorage, bootstrap: { ...bootstrap, settingsCapabilities: { memory: true } }, settings(path, options) {
+    const { patch } = JSON.parse(options.body);
+    writes.push({ patch, keepalive: options.keepalive });
+    return { revision: 1, changed: patch };
+  } });
+  context.after(() => recovered.closeStream());
+  await waitFor(() => !entries.has(key) && recovered.elements.get('startup-status').hidden);
+  assert.deepEqual(writes, [{ patch: { manual: { pelican: value } }, keepalive: undefined }]);
+});
+
+for (const persisted of [true, false]) for (const size of [65535, 65536, 65537]) {
+  test(`pagehide respects ${size} UTF-8 bytes and restores unsent edits (persisted=${persisted})`, async () => {
+    const writes = [];
+    const save = async (path, options) => {
+      writes.push(options);
+      return { revision: 1, changed: JSON.parse(options.body).patch };
+    };
+    const session = setup(save);
+    session.fields.effortByModel = Object.fromEntries(Array.from({ length: 220 }, (_, index) => [`fixture/${index}/${'舟'.repeat(80)}`, 'high']));
+    session.fields.prompt = '汉';
+    const request = { expectedRevision: 0, patch: { manual: { pelican: session.fields } } };
+    session.fields.prompt += 'a'.repeat(size - Buffer.byteLength(JSON.stringify(request)));
+    session.ui.changed();
+    let checkpoint;
+    await session.ui.pagehide({ persisted, saveCheckpoint: value => { checkpoint = value; } });
+    await session.timers.advance(0);
+    if (size <= 65536) {
+      assert.equal(writes.length, 1);
+      assert.equal(writes[0].keepalive, true);
+      assert.equal(session.status.state, 'saved');
+    } else {
+      assert.equal(writes.length, 0);
+      assert.equal(session.status.state, 'pending');
+      assert.deepEqual(session.ui.snapshot().dirty, ['pelican']);
+      const restored = persisted ? session : setup(save);
+      if (persisted) restored.ui.pageshow({ persisted });
+      else restored.ui.restoreCheckpoint(checkpoint);
+      await restored.timers.advance(0);
+      assert.equal(restored.status.state, 'saved');
+      assert.equal(writes.length, 1);
+      assert.equal(writes[0].keepalive, undefined);
+      restored.ui.dispose();
+    }
+    assert.equal(Buffer.byteLength(writes[0].body), size);
+    assert.deepEqual(JSON.parse(writes[0].body), request);
+    session.ui.dispose();
+  });
+}
 
 test("an unfinished draft recovered over a newer revision still requires a conflict choice", async () => {
   const remote = initial(), base = structuredClone(remote.manual.pelican);
@@ -668,12 +734,136 @@ test("an unfinished draft recovered over a newer revision still requires a confl
   assert.equal(session.status.state, "saved"); assert.deepEqual(session.fields, remote.manual.pelican); session.ui.dispose();
 });
 
+for (const rejected of [true, false]) test(`an idle notification overtaken by correction is rechecked (rejected=${rejected})`, async () => {
+  const pending = Promise.withResolvers(), remote = initial(); let reads = 0;
+  remote.revision = 1; remote.manual.pelican.maxTokens = 3333;
+  const session = setup(() => ++reads === 1 ? pending.promise : { settings: remote });
+  const original = session.fields.maxTokens, seen = session.ui.invalidate(1);
+  session.fields.maxTokens = ''; session.ui.changed(); await session.timers.advance(600);
+  if (rejected) pending.reject(Error('offline')); else pending.resolve({ settings: remote });
+  await seen;
+  assert.equal(session.ui.snapshot().needsCorrection, true); assert.equal(session.ui.snapshot().revision, 0);
+  session.fields.maxTokens = original; session.ui.changed(); await session.timers.advance(600);
+  assert.equal(reads, 2); assert.equal(session.fields.maxTokens, 3333);
+  assert.equal(session.status.state, 'saved'); session.ui.dispose();
+});
+
+for (const preview of ['retentionPreview', 'configPreview']) test(`${preview} shares a pending idle settings read`, async () => {
+  const pending = Promise.withResolvers(); let reads = 0;
+  const session = setup(() => {
+    if (++reads > 1) throw Error('duplicate');
+    return pending.promise;
+  });
+  const seen = session.ui.invalidate(1), result = session.ui.flush({ [preview]: true });
+  pending.resolve({ settings: { ...initial(), revision: 1 } }); await seen;
+  assert.equal((await result).state, 'saved'); assert.equal(reads, 1);
+  assert.equal(session.ui.snapshot().revision, 1); session.ui.dispose();
+});
+
+test('a failed shared preview read does not strand a newer settings revision', async () => {
+  const pending = Promise.withResolvers(), calls = [];
+  const session = setup(path => {
+    calls.push(path);
+    return calls.length === 1 ? pending.promise : { settings: { ...initial(), revision: 2 } };
+  });
+  const first = session.ui.invalidate(1), preview = session.ui.flush({ retentionPreview: true });
+  await session.ui.invalidate(2);
+  pending.reject(Error('stale'));
+  await first; await session.timers.advance(0); await preview;
+  assert.deepEqual(calls, ['api/settings', 'api/settings']);
+  assert.equal(session.ui.snapshot().revision, 2);
+  assert.equal(session.status.state, 'saved'); session.ui.dispose();
+});
+
+test('an obsolete failed notification cannot replace a newer sync or render after dispose', async () => {
+  const pending = Promise.withResolvers(), closing = Promise.withResolvers(); let reads = 0;
+  const session = setup(() => [pending.promise, { settings: { ...initial(), revision: 2 } }, closing.promise][reads++]);
+  const first = session.ui.invalidate(1); await session.ui.invalidate(2);
+  pending.reject(Error('stale')); await first;
+  assert.equal(session.ui.snapshot().state, 'saved');
+  const last = session.ui.invalidate(3); session.ui.dispose();
+  closing.resolve({ settings: { ...initial(), revision: 3 } }); await last;
+  assert.equal(session.ui.snapshot().revision, 2);
+});
+
 test("a settings notification does not mask a draft that needs correction", async () => {
   const session = setup(() => assert.fail("invalid draft must stay local"));
   session.fields.timeoutMs = "-1"; session.ui.changed(); await session.timers.advance(600);
   await session.ui.invalidate();
   assert.equal(session.ui.snapshot().needsCorrection, true); assert.equal(session.status.state, "failed");
   assert.match(session.status.message, /动画.*超时/); assert.equal(session.fields.timeoutMs, "-1"); session.ui.dispose();
+});
+
+for (const changedKind of ['pelican', 'candy']) test(`a reverted correction rechecks a deferred ${changedKind} change before claiming equality`, async () => {
+  const remote = initial(), pending = Promise.withResolvers(), calls = [];
+  const session = setup(async path => { calls.push(path); return pending.promise; });
+  const original = session.fields.maxTokens;
+  session.fields.maxTokens = ''; session.ui.changed(); await session.timers.advance(600);
+  remote.revision++; remote.manual[changedKind].maxTokens = 3333;
+  await session.ui.invalidate(remote.revision);
+  assert.equal(session.ui.snapshot().needsCorrection, true);
+  session.fields.maxTokens = original; session.ui.changed(); await session.timers.advance(600);
+  assert.deepEqual(calls, ['api/settings']); assert.equal(session.status.state, 'pending');
+  pending.resolve({ settings: remote }); await session.timers.advance(0);
+  assert.equal(session.ui.snapshot().revision, remote.revision);
+  assert.equal(session.fields.maxTokens, remote.manual.pelican.maxTokens);
+  session.ui.switchKind('candy'); assert.equal(session.fields.maxTokens, remote.manual.candy.maxTokens);
+  assert.equal(session.status.state, 'saved'); session.ui.dispose();
+});
+
+test('a deferred notification rechecks a later revision and never rebases a stale retention preview', async () => {
+  const pending = Promise.withResolvers(), calls = [], remote = initial();
+  const session = setup(async path => {
+    calls.push(path);
+    if (path === 'api/settings/save') return { revision: 3, changed: { retention: { days: 14 } } };
+    if (calls.length === 1) return pending.promise;
+    return { settings: { ...remote, revision: 2 } };
+  });
+  const original = session.fields.maxTokens;
+  session.fields.maxTokens = ''; session.ui.changed(); await session.timers.advance(600);
+  await session.ui.invalidate(1);
+  session.fields.maxTokens = original; session.ui.changed(); await session.timers.advance(600);
+  const submitted = session.ui.savePatch({ retention: { days: 14 } }, { previewRevision: 0 });
+  await session.ui.invalidate(2);
+  pending.resolve({ settings: { ...remote, revision: 1 } }); await session.timers.advance(0);
+  const result = await submitted;
+  assert.equal(result.state, 'failed'); assert.match(result.message, /重新预览/);
+  assert.deepEqual(calls, ['api/settings', 'api/settings']);
+  assert.equal(session.ui.snapshot().revision, 2); assert.equal(session.ui.snapshot().retention.days, 7);
+  assert.equal(session.status.state, 'saved'); session.ui.dispose();
+});
+
+test('a deferred notification read fails visibly, and retry cannot discard a newer same-mode draft', async () => {
+  const remote = initial(), calls = [];
+  const session = setup(async path => {
+    calls.push(path);
+    if (calls.length === 1) throw Error('offline');
+    return { settings: remote };
+  });
+  const original = session.fields.maxTokens;
+  session.fields.maxTokens = ''; session.ui.changed(); await session.timers.advance(600);
+  remote.revision++; remote.manual.pelican.maxTokens = 3333;
+  await session.ui.invalidate(remote.revision);
+  session.fields.maxTokens = original; session.ui.changed(); await session.timers.advance(600);
+  assert.equal(session.status.state, 'failed'); assert.match(session.status.message, /offline/);
+  session.fields.maxTokens = 5678; session.ui.changed(); await session.ui.retry();
+  assert.equal(session.status.state, 'conflict'); assert.equal(session.fields.maxTokens, 5678);
+  assert.deepEqual(calls, ['api/settings', 'api/settings']); session.ui.dispose();
+});
+
+for (const moved of [false, true]) test(`effort autosave preserves the live control and the user's chosen focus (moved=${moved})`, async context => {
+  const model = { id: 'fixture/one', name: 'One', provider: 'fixture', efforts: ['low', 'high'] };
+  const ui = await uiHarness({ bootstrap: { models: [model], runs: [], defaultPrompt: 'animate', settings: initial(), settingsCapabilities: { memory: true } },
+    settings: (path, options) => ({ revision: 1, changed: JSON.parse(options.body).patch }) });
+  context.after(() => ui.closeStream());
+  const input = await waitFor(() => ui.elements.get('model-list').querySelector('input'));
+  input.checked = true; await input.fire('change');
+  const effort = ui.elements.get('selected-models').querySelector('select');
+  effort.focus(); effort.value = 'low'; await effort.fire('change');
+  if (moved) input.focus();
+  for (const timer of [...ui.timers.keys()]) ui.runTimer(timer);
+  await waitFor(() => ui.elements.get('settings-save-status').textContent === '参数已保存到本地');
+  assert.ok(effort.isConnected); assert.ok(ui.document.activeElement === (moved ? input : effort));
 });
 
 test("failed notification reads without local edits still offer retry", async () => {

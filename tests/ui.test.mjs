@@ -57,6 +57,52 @@ test("history detail still mounts preview when the SSE ready snapshot arrives du
   assert.equal(ui.descendants(ui.elements.get("results"), "iframe").length, 1, "The current run object must receive the loaded detail");
 });
 
+test('manual animation history includes older records without a kind', async context => {
+  const ui = await uiHarness({ bootstrap: boot([run]), detail: () => run });
+  context.after(() => ui.closeStream());
+  await waitFor(() => historyRows(ui).length === 1);
+  await ui.elements.get('current-history-link').fire('click');
+  assert.equal(ui.elements.get('history-filter').value, 'pelican');
+  assert.equal(historyRows(ui).length, 1);
+});
+
+test('bootstrap history token is sent only on first stream and unchanged hello preserves local rows', async () => {
+  const headers = [], streams = [], body = { ...boot([{ ...run, kind: 'candy' }]), historySnapshot: 'snapshot-1' };
+  const ui = await uiHarness({ request: async (path, options) => {
+    if (path === 'api/bootstrap') return Response.json(body);
+    if (path !== 'api/events') throw Error(path);
+    headers.push(new Headers(options.headers).get('x-history-snapshot'));
+    return new Response(new ReadableStream({ start(controller) { streams.push(controller); } }));
+  } });
+  const send = value => streams.at(-1).enqueue(new TextEncoder().encode(`event: hello\ndata: ${JSON.stringify(value)}\n\n`));
+  await waitFor(() => streams.length === 1);
+  assert.deepEqual(headers, ['snapshot-1']);
+  const original = historyRows(ui)[0], note = ui.elements.get('candy-note'), writes = note.textWrites;
+  send({ unchanged: true }); await new Promise(resolve => setTimeout(resolve, 10));
+  assert.ok(historyRows(ui)[0] === original); assert.equal(note.textWrites, writes);
+  assert.equal(ui.elements.get('connection').title, '已连接 Magpie');
+  streams[0].close(); await waitFor(() => ui.elements.get('connection').title === '连接中断');
+  for (const timer of [...ui.timers.keys()]) ui.runTimer(timer);
+  await waitFor(() => streams.length === 2); assert.deepEqual(headers, ['snapshot-1', null]);
+  send({ runs: [] }); await waitFor(() => !historyRows(ui).length);
+  streams[1].close();
+});
+
+test('a full hello refreshes summaries once and preserves live, new and removed records', async context => {
+  const records = Array.from({ length: 80 }, (_, index) => ({ ...run, kind: 'candy', id: `row-${index}`, batchId: `group-${index}`, status: 'running' }));
+  const ui = await uiHarness({ bootstrap: boot(records), search: '?view=candy' });
+  context.after(() => ui.closeStream()); await waitFor(() => historyRows(ui).length === records.length);
+  const note = ui.elements.get('candy-note'), writes = note.textWrites;
+  const finished = { ...records[0], status: 'completed', grade: { answer: 21, verdict: 'match' } };
+  const member = { ...records[0], id: 'new-member' };
+  ui.event('hello', { runs: [finished, member, ...records.slice(2)], annotations: { revision: 1, scopeRunIds: [finished.id], byRunId: {} } });
+  await waitFor(() => historyRows(ui).length === records.length - 1);
+  assert.ok(note.textWrites - writes <= 3, `redundant writes: ${note.textWrites - writes}`);
+  assert.match(note.textContent, /2 份结果/);
+  assert.equal(ui.elements.get('candy-results').querySelector('.candy-answer').textContent, '21');
+  assert.equal(ui.elements.get('candy-results').querySelectorAll('.candy-card').length, 2);
+});
+
 test("late create response does not regress a live generation from running to queued", async () => {
   const ui = await uiHarness({ bootstrap: boot([]), detail: () => run, create: async (_body, event) => {
     event("run", { run: { ...run, status: "running", hasHTML: false } });
@@ -479,7 +525,7 @@ test("canceling a request rule deletion keeps the rule and restores focus inside
 test("automatic refresh keeps focus by model and control, respects the account drawer and handles removed models", async () => {
   const other = { ...model, id: "fixture/two", name: "Other" };
   let clock = 0, models = [model, other];
-  const ui = await uiHarness({ now: () => clock, request: async path => {
+  const ui = await uiHarness({ now: () => clock, monotonicNow: () => clock, request: async path => {
     if (path === "api/bootstrap") return Response.json({ ...boot([]), models, accountsAvailable: true });
     if (path === "api/events") return new Response(new ReadableStream());
     if (path === "api/models") return Response.json({ models });
@@ -951,6 +997,20 @@ for (const entry of ['batch', 'clear-before', 'clear-all']) test(`${entry} expla
   assert.equal(historyDeletes(ui).length, 0);
 });
 
+test("history discloses incomplete startup cleanup without showing raw diagnostics or disabling deletion", async context => {
+  const recovery = { cleanupErrors: [{ error: "private annotation error" }, { error: "private receipt error" }],
+    bankCleanupError: "private bank error", deletionCleanupWarning: "private leftover receipt" };
+  const ui = await uiHarness({ bootstrap: { ...boot([run]), recovery }, detail: () => run, search: "?view=history" });
+  context.after(() => ui.closeStream());
+  await waitFor(() => historyDeletes(ui).length === 1);
+  const status = ui.elements.get("history-status");
+  assert.match(status.textContent, /启动清理有 3 项未完成/);
+  assert.match(status.textContent, /部分清理凭据已保留/);
+  assert.doesNotMatch(status.textContent, /private/);
+  assert.equal(status.dataset.error, "true");
+  assert.equal(historyDeletes(ui)[0].disabled, false);
+});
+
 test("failed batch deletion keeps its row and exposes a retryable error", async () => {
   let calls = 0;
   const ui = await uiHarness({ bootstrap: boot([run]), detail: async () => ({ ...run, html: FIXTURE_HTML, previewUrl: `preview/${id}?key=test` }), cleanup: async () => {
@@ -1148,9 +1208,28 @@ test("catalog refresh resets unsupported effort while preserving the selected mo
   await ui.elements.get("generate").fire("click"); assert.equal(ui.descendants(ui.elements.get("results"), "article").length, 1);
 });
 
+test('calendar rollback does not freeze visible catalog or reference status refresh', async context => {
+  let wall = Date.now(), mono = 0, catalogs = 0, banks = 0;
+  const stream = new ReadableStream({ start(controller) { context.after(() => controller.close()); } });
+  const ui = await uiHarness({ now: () => wall, monotonicNow: () => mono, request: async path => {
+    if (path === 'api/bootstrap') return Response.json({ ...boot([]), fingerprintAvailable: true, bankStatus: { state: 'missing' } });
+    if (path === 'api/events') return new Response(stream);
+    if (path === 'api/models') { catalogs++; return Response.json({ models: [model] }); }
+    if (path === 'api/fingerprint/bank') { banks++; return Response.json({ state: 'missing' }); }
+    throw Error(path);
+  } });
+  await chooseProvider(ui);
+  wall -= 86400000; mono = 29999; ui.tickIntervals();
+  assert.deepEqual([catalogs, banks], [0, 0]);
+  mono++; ui.tickIntervals();
+  assert.deepEqual([catalogs, banks], [0, 1]);
+  mono = 300000; ui.tickIntervals();
+  assert.deepEqual([catalogs, banks], [1, 1]);
+});
+
 test('model catalog refresh waits five visible-page minutes, coalesces clicks and retains valid selections', async () => {
   let clock = 0, requests = 0, release;
-  const ui = await uiHarness({ now: () => clock, request: async path => {
+  const ui = await uiHarness({ now: () => clock, monotonicNow: () => clock, request: async path => {
     if (path === 'api/bootstrap') return Response.json(boot([]));
     if (path === 'api/events') return new Response(new ReadableStream());
     if (path === 'api/models') { requests++; await new Promise(resolve => { release = resolve; }); return Response.json({ models: [model, { ...model, id: 'new/two', provider: 'new' }] }); }
@@ -1508,6 +1587,12 @@ test("late GIF cleanup removes the reopened preview and stale clipboard status",
   assert.equal(drawerControl(ui, "生成 GIF").disabled, false);
 });
 
+test('incomplete GIF save receipt leaves a retryable preview without claiming success', async context => {
+  const { pending, completion, state } = await reopenDuringGIFAction(context, 'saveGif');
+  pending.resolve({}); await completion;
+  assert.match(state.textContent, /保存.*未确认.*重试/);
+});
+
 test("late GIF save shows the destination in reopened details", async context => {
   const { pending, completion, state } = await reopenDuringGIFAction(context, "saveGif");
   pending.resolve({ path: "fixture-saved.gif" }); await completion;
@@ -1575,7 +1660,7 @@ test("GIF clipboard copy shows a prominent success notice beside its button", as
   assert.match(ui.descendants(panel, "p")[0].textContent, /GIF 文件已复制到剪贴板/, "The existing explanatory text remains available");
 });
 
-test("an expired copied GIF draft releases its preview and temporary file", async () => {
+for (const focused of ['复制到剪贴板', '另存为 GIF', '清理临时 GIF', '关闭']) test(`an expired copied GIF draft releases its preview and temporary file with focus on ${focused}`, async () => {
   const gifId = "ea4c00a9-bc67-4b1f-94a5-ef550621425b", removed = []; let now = Date.now();
   const ui = await uiHarness({ now: () => now, bootstrap: boot([run]), detail: async () => ({ ...run, html: FIXTURE_HTML, previewUrl: `preview/${id}?key=test` }),
     gifExport: async () => ({ id: gifId, expiresAt: new Date(now + 5000).toISOString(), size: 5000, name: "animation.gif" }),
@@ -1584,7 +1669,10 @@ test("an expired copied GIF draft releases its preview and temporary file", asyn
   await waitFor(() => ui.descendants(ui.elements.get("results"), "iframe").length === 1);
   await control(ui, "源码与详情").fire("click"); await waitFor(() => !drawerControl(ui, "生成 GIF").disabled);
   await drawerControl(ui, "生成 GIF").fire("click"); await drawerControl(ui, "复制到剪贴板").fire("click");
+  const close = ui.elements.get('drawer-close');
+  (focused === '关闭' ? close : drawerControl(ui, focused)).focus();
   now += 5001; ui.tickIntervals(); await waitFor(() => removed.length === 1);
+  assert.ok(ui.document.activeElement === (focused === '关闭' ? close : drawerControl(ui, '生成 GIF')));
   assert.deepEqual(removed, [`api/gifs/${gifId}/delete`]);
   assert.deepEqual(ui.revokedObjectUrls, ui.createdObjectUrls, "Expiry revokes the in-memory preview URL");
   const panel = ui.descendants(ui.elements.get("drawer-content"), "section").find(element => element.className === "gif-panel");

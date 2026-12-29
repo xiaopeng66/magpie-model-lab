@@ -9,7 +9,7 @@ import { Favorites, comparisonKey } from "../lib/favorites.mjs";
 import { FingerprintBank } from "../lib/fingerprint-bank.mjs";
 import { originalConditions } from "../lib/retest.mjs";
 import { conditionProfile, recentTrend } from "../lib/comparison.mjs";
-import { fakeGateway, temporary, waitFor } from "./helpers.mjs";
+import { fakeGateway, temporary, waitFor, writeFavoriteBaseline } from "./helpers.mjs";
 import { fingerprintGateway, referenceFixture } from "./fingerprint-helpers.mjs";
 
 const request = extra => ({ kind: "candy", models: [{ id: "fixture/one" }], maxTokens: 1024, ...extra });
@@ -158,7 +158,7 @@ test("automatic model timeout persists, separates batches, and is editable with 
   assert.equal(new Set(result.runs.map(run => run.batchId)).size, 2);
   assert.deepEqual(result.runs.map(run => run.timeoutMs), [1200000, 0]);
   const before = restored.snapshot().favorites[0].compareKeys.candy;
-  await restored.savePlan({ favoriteIds: [first.id], kinds: ["candy"], parameters: { timeoutMs: 0 } });
+  await restored.savePlan({ favoriteIds: [first.id], kinds: ["candy"], parameters: { timeoutMs: 0 }, expectedFavorite: writeFavoriteBaseline(restored.snapshot().favorites[0]) });
   assert.equal(restored.snapshot().favorites[0].timeoutMs, 0);
   assert.notEqual(restored.snapshot().favorites[0].compareKeys.candy, before);
   await assert.rejects(() => restored.save({ id: first.id, modelId: first.modelId, timeoutMs: -1 }), /超时/);

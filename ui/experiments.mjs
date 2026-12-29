@@ -10,7 +10,9 @@ export function repeatedResultGroups(records) {
   const ordered = [...records].sort((a, b) => (a.executionIndex ?? Number.MAX_SAFE_INTEGER) - (b.executionIndex ?? Number.MAX_SAFE_INTEGER));
   for (const run of ordered) {
     const { route, client } = clientConditions(run), api = actualRunApi(run);
-    const key = JSON.stringify([run.kind || 'pelican', readRunTarget(run).targetKey, run.effort, api, route, client, client && api ? null : run.id]);
+    let targetKey;
+    try { targetKey = readRunTarget(run).targetKey; } catch { targetKey = null; }
+    const key = JSON.stringify([run.kind || 'pelican', targetKey, run.effort, api, route, client, targetKey && client && api ? null : run.id]);
     if (!groups.has(key)) groups.set(key, { key, runs: [] });
     groups.get(key).runs.push(run);
   }

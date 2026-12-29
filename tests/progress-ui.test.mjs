@@ -154,6 +154,24 @@ test("local monotonic timing cannot move elapsed backwards or let old revisions 
   clock.observe(current, timing(1, 999999, 0)); assert.equal(clock.read(current).silenceMs, 0);
   assert.equal(mergeProgress(current.progress, progress()).phase, "output");
 });
+for (const kind of ['candy', 'fingerprint']) test(`detail duration follows the whole ${kind} run across clock changes`, async context => {
+  const startedAt = '2026-11-22T01:00:00Z';
+  let wall = Date.parse(startedAt) - 86400000, mono = 10;
+  const samples = [{ progress: progress('end'), state: 'complete' }, { progress: progress(), state: 'waiting' }, { progress: newProgress(), state: 'queued' }];
+  const current = run({ kind, startedAt, ...(kind === 'fingerprint'
+    ? { fingerprint: { samples }, runtimeTiming: [null, timing(1, 500), null], runtimeElapsedMs: 3500 }
+    : { runtimeTiming: timing(1, 3500) }) });
+  const ui = await uiHarness({ bootstrap: { models: [], runs: [current], defaultPrompt: 'test', candyAvailable: true, fingerprintAvailable: true },
+    detail: () => current, search: `?view=${kind}`, now: () => wall, monotonicNow: () => mono });
+  context.after(() => ui.closeStream());
+  const control = await waitFor(() => ui.descendants(ui.elements.get(`${kind}-results`), 'button').find(button => button.textContent === '查看详情'));
+  await control.fire('click');
+  const elapsed = ui.elements.get('drawer-content').querySelector('.stat-value');
+  assert.equal(elapsed.textContent, '3.5 s');
+  mono += 1000; wall += 172800000; ui.tickIntervals();
+  assert.equal(elapsed.textContent, '4.5 s');
+  await ui.elements.get('drawer-close').fire('click');
+});
 test("the shared drawer shows concise live progress and disposes its visible timer on close", async () => {
   let mono = 100; const current = run({ runtimeTiming: timing(1, 119000) });
   const ui = await uiHarness({ bootstrap: { models: [], runs: [current], defaultPrompt: "animate", candyAvailable: true }, detail: () => current, monotonicNow: () => mono });

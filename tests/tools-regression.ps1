@@ -209,20 +209,55 @@ public static class LabTestJournalLock {
     catch { $rejected = $_.Exception.Message -like '*Unexpected archive entry*' }
     Check $rejected 'Unexpected ignored entry passed verification'
   }
-  Invoke-Case 'Runtime ZIP contains Docker launchers but not development fixtures or packaging scripts' {
-    $root = New-TestProject 'runtime-package'
-    $out = Assert-TestPath (Join-Path $toolsTestRoot 'runtime-package-out')
-    Write-TestFile (Join-Path $root 'tests/example.test.mjs') 'source only'
-    & (Join-Path $root 'tools/package.ps1') -OutputDirectory $out -RuntimeOnly | Out-Null
+  Invoke-Case 'A release contains one complete ZIP and its checksum, and verification requires test sources' {
+    $root = New-TestProject 'release-package'
+    $out = Assert-TestPath (Join-Path $toolsTestRoot 'release-package-out')
+    Write-TestFile (Join-Path $root 'tests/example.test.mjs') 'included'
+    & (Join-Path $root 'tools/package.ps1') -OutputDirectory $out | Out-Null
     $archive = Join-Path $out 'magpie-pelican-bench-1.0.4.zip'
-    & (Join-Path $root 'tools/check-package.ps1') -Archive $archive -VerifyOnly -RuntimeOnly | Out-Null
-    $zip = [IO.Compression.ZipFile]::OpenRead($archive)
+    & (Join-Path $root 'tools/check-package.ps1') -Archive $archive | Out-Null
+    Check (@(Get-ChildItem -LiteralPath $out -Force -File).Count -eq 2) 'Expected only a ZIP and its checksum'
+    $digest = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+    Check ((Get-Content -LiteralPath ($archive + '.sha256') -Raw).Trim() -ceq "$digest  magpie-pelican-bench-1.0.4.zip") 'Incorrect release checksum'
+    $zip = [IO.Compression.ZipFile]::Open($archive, [IO.Compression.ZipArchiveMode]::Update)
     try {
-      foreach ($name in @('index.mjs','vendor/json-save/SaveFile.ps1','tools/compose.yaml','tools/compose.bun.yaml','tools/docker-start.sh','THIRD_PARTY_NOTICES.md')) {
-        Check ($null -ne $zip.GetEntry($name)) "Runtime file omitted: $name"
+      foreach ($name in @('package.json','index.mjs','vendor/json-save/SaveFile.ps1','tools/compose.yaml','tools/compose.bun.yaml','tools/docker-start.sh','THIRD_PARTY_NOTICES.md','docs/publishing.md','tools/package.ps1','tools/check-package.ps1','tools/replace-local.ps1','tests/example.test.mjs')) {
+        Check ($null -ne $zip.GetEntry($name)) "Release file omitted: $name"
       }
-      Check (-not ($zip.Entries.FullName -match '^(tests/|tools/.*\.ps1$)')) 'Unexpected development files in runtime ZIP'
+      $zip.GetEntry('tests/example.test.mjs').Delete()
     } finally { $zip.Dispose() }
+    $rejected = $false
+    try { & (Join-Path $root 'tools/check-package.ps1') -Archive $archive -VerifyOnly | Out-Null }
+    catch { $rejected = $_.Exception.Message -like '*Missing archive files*' }
+    Check $rejected 'An incomplete ZIP passed verification'
+  }
+  Invoke-Case 'Archive entry names must match case on every platform' {
+    $root = New-TestProject 'package-case'
+    $out = Assert-TestPath (Join-Path $toolsTestRoot 'package-case-out')
+    & (Join-Path $root 'tools/package.ps1') -OutputDirectory $out | Out-Null
+    $archive = Join-Path $out 'magpie-pelican-bench-1.0.4.zip'
+    $zip = [IO.Compression.ZipFile]::Open($archive, [IO.Compression.ZipArchiveMode]::Update)
+    try {
+      $zip.GetEntry('index.mjs').Delete()
+      [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, (Join-Path $root 'index.mjs'), 'Index.mjs') | Out-Null
+    } finally { $zip.Dispose() }
+    $rejected = $false
+    try { & (Join-Path $root 'tools/check-package.ps1') -Archive $archive -VerifyOnly | Out-Null }
+    catch { $rejected = $_.Exception.Message -ceq 'Unexpected archive entry: Index.mjs' }
+    Check $rejected 'A renamed entry passed verification'
+  }
+  Invoke-Case 'Obsolete release mode fails before creating or accepting a second package' {
+    $root = New-TestProject 'obsolete-release-mode'
+    $out = Assert-TestPath (Join-Path $toolsTestRoot 'obsolete-release-out')
+    $archive = Join-Path $out 'magpie-pelican-bench-1.0.4.zip'
+    foreach ($tool in @('package.ps1','check-package.ps1')) {
+      $options = if ($tool -eq 'package.ps1') { @{ OutputDirectory = $out } } else { @{ Archive = $archive; VerifyOnly = $true } }
+      $rejected = $false
+      try { & (Join-Path $root "tools/$tool") @options -RuntimeOnly | Out-Null }
+      catch [System.Management.Automation.ParameterBindingException] { $rejected = $_.Exception.ParameterName -eq 'RuntimeOnly' }
+      Check $rejected "Obsolete mode accepted by $tool"
+    }
+    Check (-not (Test-Path -LiteralPath $out)) 'Obsolete mode produced output'
   }
   Invoke-Case 'An unexpected executable in the source tree cannot enter a ZIP' {
     $root = New-TestProject 'package-executable'

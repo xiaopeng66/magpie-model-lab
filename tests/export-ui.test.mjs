@@ -26,6 +26,17 @@ test('JSON download waits for a confirmed save and blocks repeated clicks while 
   assert.match(ui.elements.get('drawer-status').textContent, /已保存.*saved\.json/);
 });
 
+test('incomplete JSON save receipts do not report success or resend', async () => {
+  const replies = [{}, { path: ' ' }, { path: 3 }, { cancelled: 'true' }]; let calls = 0;
+  const ui = await uiHarness({ bootstrap: boot([run]), exportBatch: () => ({ runs: [run] }), saveBatch: () => replies[calls++] });
+  const download = await open(ui);
+  for (const index of replies.keys()) {
+    await download.fire('click');
+    assert.match(ui.elements.get('drawer-status').textContent, /保存.*未确认/);
+    assert.equal(calls, index + 1); assert.equal(download.disabled, false);
+  }
+});
+
 test('cancelled or failed JSON saves leave content available and can retry', async () => {
   let calls = 0;
   const ui = await uiHarness({ bootstrap: boot([run]), exportBatch: () => ({ runs: [run] }), saveBatch: async () => { if (++calls === 1) return { cancelled: true }; if (calls === 2) throw new Error('磁盘无法写入'); return { path: 'C:/selected/retry.json' }; } });
@@ -92,21 +103,22 @@ for (const denied of [false, true]) test(`an outstanding JSON copy keeps its exp
 });
 
 test('JSON copy restores lost focus without pulling it away from a chosen control', async () => {
-  const pending = [Promise.withResolvers(), Promise.withResolvers()];
+  const pending = [Promise.withResolvers(), Promise.withResolvers(), Promise.withResolvers()];
   let request = 0;
   const ui = await uiHarness({ bootstrap: boot([run]), exportBatch: () => ({ runs: [run] }),
     writeClipboard: () => pending[request++].promise });
   await open(ui);
   const copy = button(ui, 'drawer-tools', '复制 JSON'), close = button(ui, 'drawer-footer', '关闭 JSON');
   ui.document.body ??= ui.document.createElement('body');
-  for (const [index, target] of [ui.document.body, close].entries()) {
+  for (const [index, target] of [ui.document.body, close, close].entries()) {
     copy.focus();
     const copying = copy.fire('click');
     target.focus();
-    pending[index].resolve();
+    if (index === 2) pending[index].reject(Error('denied')); else pending[index].resolve();
     await copying;
     assert.ok(ui.document.activeElement === (target === close ? close : copy));
   }
+  assert.match(ui.elements.get('drawer-status').textContent, /手动复制/);
 });
 
 test('switching sharing mode during export waits for the previous read and shows the latest mode', async () => {

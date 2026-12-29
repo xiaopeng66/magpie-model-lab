@@ -59,6 +59,12 @@ test('a malformed managed-service marker is rejected before any backend launch',
   await mkdir(join(runs, '.data-owner'), { recursive: true });
   await writeFile(join(runs, '.data-owner', 'owner.json'), JSON.stringify({ token: 'bad', service: { protocol: 'model-lab-host-v1', signature: 'bad', port: 3489 } }));
   await assert.rejects(() => connectPluginService({ directory: root }, { port: 3489 }), /后台身份标记无效/);
+  const original = Date.now;
+  let wall = original();
+  try {
+    Date.now = () => wall += 86400000;
+    await assert.rejects(() => connectPluginService({ directory: root }, { port: 3489 }), /后台身份标记无效/);
+  } finally { Date.now = original; }
 });
 
 test('the detached backend preserves its host working directory and environment on paths with spaces and Unicode', { timeout: 30000 }, async t => {

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { uiHarness } from "./ui-harness.mjs";
-import { waitFor } from "./helpers.mjs";
+import { waitFor, writePlanBaseline } from "./helpers.mjs";
 
 const model = { id: "fixture/one", name: "One · Supplier", provider: "fixture", providerName: "Supplier", efforts: ["low"] };
 const favorite = { id: "f-one", modelId: model.id, modelName: model.name, provider: model.provider, providerName: model.providerName, available: true, effort: "", maxTokens: 64000, prompt: "animate" };
@@ -127,14 +127,15 @@ test("adding selected models rejects an empty token limit and stays locked durin
   assert.equal(ui.elements.get("history-tab").getAttribute("aria-selected"), "true");
 });
 
-test("animation plan toggles preserve their scroll container and send only the switch change", async () => {
+test("animation plan toggles preserve their scroll container and send only the switch change and edit baseline", async () => {
   const state = structuredClone(boot.favorites); state.plans[0].kinds = ["pelican"]; let sent;
+  const expectedPlan = writePlanBaseline(state.plans[0]);
   const ui = await uiHarness({ bootstrap: { ...boot, runs: [], favorites: state }, favorites: (path, body) => {
-    if (path.endsWith("save")) { sent = body; Object.assign(state.plans[0], body); return { plan: state.plans[0] }; } return state;
+    if (path.endsWith("save")) { sent = body; state.plans[0].enabled = body.enabled; return { plan: state.plans[0] }; } return state;
   } }); await ready(ui); await ui.elements.get("favorite-pelican").fire("click");
   const root = ui.elements.get("favorite-results"), lane = ui.descendants(root).find(item => item.className === "animation-lane"); lane.scrollLeft = 180;
   const toggle = label(ui, root, "暂停 One 的动画计划"); toggle.focus(); await toggle.fire("click");
-  assert.deepEqual(sent, { id: plan.id, enabled: false });
+  assert.deepEqual(sent, { id: plan.id, enabled: false, expectedPlan });
   assert.ok(ui.descendants(root).includes(lane)); assert.equal(lane.scrollLeft, 180); assert.equal(toggle.isConnected, true);
 });
 

@@ -525,7 +525,11 @@ for (const receipt of ["lost", "truncated", "incomplete"]) test(`model removal c
   assert.match(editor.get("favorite-status").textContent, /已核对.*已移除/);
   assert.doesNotMatch(editor.get("favorite-status").textContent, /设置已保存/);
   assert.ok(editor.ui.document.activeElement === editor.get("favorite-manage"));
-  assert.deepEqual(posts, [{ edits: [], removeIds: [favorite.id], concurrency: 3 }]);
+  assert.equal(posts.length, 1);
+  assert.deepEqual(posts[0].removeIds, [favorite.id]);
+  assert.equal(posts[0].expected.concurrency, 3);
+  assert.equal(posts[0].expected.favorites[0].id, favorite.id);
+  assert.deepEqual(posts[0].expected.favorites[0].plans, []);
 });
 
 for (const outcome of ["removed", "unchanged", "read-only", "invalid list", "missing ID", "missing plan target"]) test(`a second click only rechecks an uncertain removal: ${outcome}`, async context => {
@@ -834,8 +838,8 @@ test("each model toggle changes only its own plan and leaves the other enabled",
   assert.equal(calls.filter(([path]) => path.endsWith("save")).length, 1);
 });
 
-async function planActions(context, { enabled = true, kind = "candy", request }) {
-  const current = { ...structuredClone(plan), enabled, kinds: [kind] };
+async function planActions(context, { enabled = true, kind = "candy", schedule, request }) {
+  const current = { ...structuredClone(plan), ...schedule, enabled, kinds: [kind] };
   current.today.slots.push({ key: "future", label: "16:00", at: "2099-11-14T08:00:00Z", state: enabled ? "waiting" : "paused" });
   const favorites = { ...boot.favorites, plans: [current] };
   const posts = [];
@@ -860,6 +864,19 @@ async function planActions(context, { enabled = true, kind = "candy", request })
   };
   return { ui, get, cards, posts, gear, toggle, edit };
 }
+
+test('plan toggles send one compact edit baseline even when the old list contains repeated entries', async context => {
+  const schedule = { times: Array(35000).fill('08:00'), days: Array(35000).fill(1) };
+  const { toggle, posts } = await planActions(context, { schedule, request: (path, body, current) => {
+    const paused = { ...current, times: ['08:00'], days: [1], enabled: false };
+    return body ? { plan: paused } : { ...boot.favorites, plans: [paused] };
+  } });
+  await toggle.fire('click');
+  assert.equal(posts.length, 1);
+  assert.deepEqual(posts[0][1].expectedPlan.times, ['08:00']);
+  assert.deepEqual(posts[0][1].expectedPlan.days, [1]);
+  assert.equal(toggle.getAttribute('aria-pressed'), 'false');
+});
 
 for (const operation of ["save", "remove"]) for (const applied of [true, false]) test(`plan receipt: ${operation} only rechecks after a failed read, applied=${applied}`, async context => {
   let reads = 0;
@@ -1014,8 +1031,41 @@ test("plan receipt: a different plan ID returned for a new draft cannot silently
   await get("favorites-tab").fire("click");
   await get("favorite-candy-grid").querySelectorAll("button").find(item => item.getAttribute("aria-label")?.startsWith("设置 ")).fire("click");
   await get("drawer-footer").querySelector(".primary").fire("click");
+  assert.equal(Object.hasOwn(sent, "expectedPlan"), false);
   assert.match(get("drawer-status").textContent, /已保存.*不一致/);
   assert.equal(get("drawer-footer").querySelector(".primary"), null);
+});
+
+test("plan receipt: a conflicting create keeps the draft and does not replay the save", async context => {
+  const initial = { ...boot.favorites, plans: [] };
+  let current = initial, writes = 0;
+  const ui = await uiHarness({ bootstrap: { ...boot, favorites: initial }, favorites: (path, body) => {
+    if (body) {
+      writes++;
+      assert.equal(Object.hasOwn(body, "expectedPlan"), false);
+      current = { ...initial, plans: [{ ...plan, revision: 2, times: ["07:30"] }] };
+      throw Object.assign(new Error("计划已被其他操作修改"), { status: 409 });
+    }
+    return current;
+  } });
+  context.after(() => ui.closeStream());
+  const get = id => ui.elements.get(id);
+  await waitFor(() => get("model-list").querySelector("input"));
+  await get("favorites-tab").fire("click");
+  await get("favorite-candy-grid").querySelectorAll("button").find(item => item.getAttribute("aria-label")?.startsWith("设置 ")).fire("click");
+  const times = get("drawer-content").querySelector("input");
+  times.value = "09:30"; await times.fire("input");
+  const save = get("drawer-footer").querySelector(".primary");
+  await save.fire("click");
+  assert.equal(writes, 1);
+  assert.equal(times.value, "09:30");
+  assert.match(get("drawer-status").textContent, /不一致/);
+  assert.match(get("favorite-candy-grid").querySelector(".card-plan-summary").textContent, /07:30/);
+  assert.equal(save.textContent, "重新核对");
+  await save.fire("click");
+  assert.equal(writes, 1);
+  assert.equal(times.value, "09:30");
+  assert.equal(get("favorite-drawer").hidden, false);
 });
 
 test("plan receipt: a delayed pause reply cannot restore a removed plan after a newer event", async context => {
@@ -1094,7 +1144,13 @@ for (const enabled of [true, false]) test(`plan writes: a committed ${enabled ? 
   assert.equal(gear().disabled, true, "cannot submit an obsolete enabled value through the editor");
   assert.equal(toggle.disabled, true);
   await toggle.fire("click"); release(); await changing;
-  assert.deepEqual(posts, [["api/schedules/save", { id: plan.id, enabled: !enabled }]]);
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0][0], "api/schedules/save");
+  assert.equal(posts[0][1].id, plan.id);
+  assert.equal(posts[0][1].enabled, !enabled);
+  assert.equal(posts[0][1].expectedPlan.id, plan.id);
+  assert.equal(posts[0][1].expectedPlan.revision, plan.revision);
+  assert.equal(posts[0][1].expectedPlan.enabled, enabled);
   assert.equal(toggle.getAttribute("aria-pressed"), String(!enabled));
   assert.equal(toggle.disabled, false); assert.equal(gear().disabled, false);
   assert.ok(ui.document.activeElement === toggle);

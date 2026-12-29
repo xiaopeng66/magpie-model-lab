@@ -12,7 +12,7 @@ import { RunStore } from '../lib/store.mjs';
 import { ConfigTransfer, configDigest } from '../lib/config-transfer.mjs';
 import { enhancementSetup } from './enhancement-helpers.mjs';
 import { fingerprintGateway } from './fingerprint-helpers.mjs';
-import { temporary, waitFor, FIXTURE_HTML } from './helpers.mjs';
+import { temporary, waitFor, FIXTURE_HTML, writeFavoriteBaseline } from './helpers.mjs';
 import * as protocol from '../lib/api-protocol.mjs';
 import * as diagnostics from '../lib/diagnostics.mjs';
 import { Scheduler, occurrence } from '../lib/scheduler.mjs';
@@ -90,7 +90,7 @@ test('favorite interfaces survive reload and each plan updates only its own test
   const { dir, upstream, runner, favorites } = await favoriteEnvironment(t);
   const favorite = await favorites.save({ modelId: 'fixture/chat', generationApis: { pelican: 'responses', candy: 'messages' }, maxTokens: 128 });
   assert.deepEqual(favorite.generationApis, { pelican: 'responses', candy: 'messages' });
-  await favorites.savePlan({ favoriteIds: [favorite.id], kinds: ['candy'], parameters: { api: 'responses' } });
+  await favorites.savePlan({ favoriteIds: [favorite.id], kinds: ['candy'], parameters: { api: 'responses' }, expectedFavorite: writeFavoriteBaseline(favorite) });
   const restored = restoreFavoritesState(JSON.parse(await readFile(join(dir, '.favorites/state.json'), 'utf8')));
   assert.deepEqual(restored.favorites[0].generationApis, { pelican: 'responses', candy: 'responses' });
   await favorites.save({ id: favorite.id, modelId: favorite.modelId, generationApis: { candy: 'messages' } });
@@ -109,7 +109,7 @@ test('invalid favorite interface edits roll back atomically and old states defau
     await assert.rejects(favorites.save({ id: favorite.id, modelId: favorite.modelId, generationApis }), error => error.status === 400);
     assert.deepEqual(favorites.state, before);
   }
-  await assert.rejects(favorites.savePlan({ favoriteIds: [favorite.id], kinds: ['candy'], parameters: { api: 'invalid', maxTokens: 7 } }), error => error.status === 400);
+  await assert.rejects(favorites.savePlan({ favoriteIds: [favorite.id], kinds: ['candy'], parameters: { api: 'invalid', maxTokens: 7 }, expectedFavorite: writeFavoriteBaseline(favorite) }), error => error.status === 400);
   assert.deepEqual(favorites.state, before);
   const old = structuredClone(before); delete old.favorites[0].generationApis;
   assert.deepEqual(restoreFavoritesState(old).favorites[0].generationApis, { pelican: 'auto', candy: 'auto' });
@@ -117,7 +117,7 @@ test('invalid favorite interface edits roll back atomically and old states defau
 
 test('editing an interface never duplicates an existing automatic slot and the next slot uses the new interface', async t => {
   const { favorites, upstream, runner } = await favoriteEnvironment(t), favorite = await favorites.save({ modelId: 'fixture/chat', maxTokens: 128 });
-  const start = new Date(Math.floor(Date.now() / 60000) * 60000), next = new Date(start.getTime() + 60000), clock = value => value.toISOString().slice(11, 16);
+  const start = new Date((Math.floor(Date.now() / 60000) + 2) * 60000), next = new Date(start.getTime() + 60000), clock = value => value.toISOString().slice(11, 16);
   const plan = await favorites.savePlan({ favoriteIds: [favorite.id], kinds: ['candy'], mode: 'times', times: [clock(start), clock(next)], days: [0,1,2,3,4,5,6], timeZone: 'UTC', enabled: true });
   const scheduler = new Scheduler(favorites, () => new Date(start.getTime() - 60000)); t.after(() => scheduler.close());
   await scheduler.tick(start); await waitFor(() => runner.list().length === 1 && runner.list()[0].status === 'completed');

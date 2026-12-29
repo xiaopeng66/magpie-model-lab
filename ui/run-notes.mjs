@@ -1,3 +1,15 @@
+function validNoteState(value, id, minimumRevision = 0) {
+  if (value?.runId !== id || !Number.isSafeInteger(value.revision) || value.revision < minimumRevision ||
+      !Number.isSafeInteger(value.runRevision) || value.runRevision < 0) return false;
+  const entry = value.annotation;
+  return entry === null || Boolean(entry && typeof entry === 'object' && !Array.isArray(entry) &&
+    (entry.revision === undefined || entry.revision === value.runRevision) &&
+    (entry.protected === undefined || typeof entry.protected === 'boolean') &&
+    (typeof entry.note === 'string' || entry.note === undefined && entry.protected === true));
+}
+
+const matchesNote = (value, wanted) => (value.annotation === null ? '' : value.annotation.note) === wanted.note;
+
 export function createRunNotes({ document, api, read, apply, confirmAction, drafts = new Map() }) {
   const node = (tag, text) => { const out = document.createElement(tag); if (text !== undefined) out.textContent = text; return out; };
   const inFlight = new Map();
@@ -20,9 +32,14 @@ export function createRunNotes({ document, api, read, apply, confirmAction, draf
     entry.className = 'run-notes-entry'; add.className = 'add-run-note quiet'; add.type = 'button'; entry.append(add, root);
     note.value = draft?.note ?? initial.annotation?.note ?? '';
     const field = (label, input) => { const row = node('label'); row.className = 'editor-field'; row.append(node('span', label), input); return row; };
-    const revisionOf = (value, fallback = 0) => value.runRevision ?? value.annotation?.revision ?? fallback;
+    const revisionOf = value => value.runRevision ?? value.annotation?.revision ?? 0;
     let expected = draft?.expected ?? revisionOf(initial), observedRevision = revisionOf(initial), dirty = Boolean(draft), conflict = false, editing = false;
-    const staleRevision = (value, fallback = 0) => revisionOf(value, fallback) < Math.max(observedRevision, revisionOf(read(id)));
+    const staleRevision = value => value.runRevision < Math.max(observedRevision, revisionOf(read(id)));
+    const readRemote = async () => {
+      const detail = await api('api/runs/' + id);
+      if ((detail?.id !== undefined && detail.id !== id) || !validNoteState(detail?.annotation, id, read(id).revision)) throw new Error('未读取到当前记录的备注，草稿保留。');
+      return detail.annotation;
+    };
     status.className = current.className = 'help'; status.setAttribute('role', 'status'); save.type = refresh.type = 'button'; save.className = 'primary'; refresh.className = 'quiet'; refresh.hidden = true;
     discard.type = 'button'; discard.className = 'quiet';
     actions.className = 'run-notes-actions'; actions.append(save, refresh, discard); root.append(field('备注 · 最多 2000 字', note), actions, status, current);
@@ -129,10 +146,10 @@ export function createRunNotes({ document, api, read, apply, confirmAction, draf
     });
     editor.acknowledge = (value, submitted, message) => {
       if (editor.locked || !hasRun()) return;
-      if (staleRevision(value, expected + 1)) { apply(value); update(read(id)); return; }
+      if (staleRevision(value)) { update(read(id)); return; }
       const latest = drafts.get(id); dirty = Boolean(latest && latest.note !== submitted.note);
-      expected = revisionOf(value, expected + 1); observedRevision = Math.max(observedRevision, expected); conflict = false;
-      if (ownsEditor() || latest && latest === submitted.draft) {
+      expected = value.runRevision; observedRevision = Math.max(observedRevision, expected); conflict = false;
+      if (ownsEditor() || latest && inFlight.get(id) === editor) {
         if (dirty) drafts.set(id, { ...latest, expected, conflict: false });
         else drafts.delete(id);
       }
@@ -150,12 +167,12 @@ export function createRunNotes({ document, api, read, apply, confirmAction, draf
       begin(refresh, '正在读取当前备注…');
       let target = refresh;
       try {
-        const detail = await api('api/runs/' + id); if (editor.locked || !hasRun()) return;
-        apply(detail.annotation); if (!ownsEditor()) return;
-        if (staleRevision(detail.annotation)) { update(read(id)); return; }
-        expected = revisionOf(detail.annotation); observedRevision = Math.max(observedRevision, expected); conflict = false;
+        const remote = await readRemote(); if (editor.locked || !hasRun()) return;
+        apply(remote); if (!ownsEditor()) return;
+        if (staleRevision(remote)) { update(read(id)); return; }
+        expected = remote.runRevision; observedRevision = Math.max(observedRevision, expected); conflict = false;
         remember(); status.textContent = '已读取当前备注，草稿保留；再次保存会替换当前备注。';
-        current.textContent = `当前备注：${detail.annotation.annotation?.note || '无'}`; target = note;
+        current.textContent = `当前备注：${remote.annotation?.note || '无'}`; target = note;
       }
       catch (error) { if (!editor.locked) status.textContent = error.message; }
       finally { finish(target); }
@@ -164,21 +181,22 @@ export function createRunNotes({ document, api, read, apply, confirmAction, draf
       if (editor.locked || inFlight.has(id) || confirmation || conflict || !ownsEditor() || !hasRun()) return;
       if ([...note.value].length > 2000) { remember(); status.textContent = '备注最多 2000 字；草稿保留。'; return; }
       begin(save, '正在保存备注…');
-      const submitted = { note: note.value, draft: drafts.get(id) };
-      const recipient = () => currentEditor?.id === id && submitted.draft && submitted.draft === drafts.get(id) ? currentEditor : editor;
+      const recipient = () => currentEditor?.id === id && drafts.has(id) ? currentEditor : editor;
       const wanted = { runId: id, expectedRunRevision: expected, note: note.value };
       try {
-        const value = await api('api/runs/annotations', { method: 'POST', body: JSON.stringify(wanted) }); recipient().acknowledge(value, submitted, '备注已保存');
+        const value = await api('api/runs/annotations', { method: 'POST', body: JSON.stringify(wanted) });
+        if (!validNoteState(value, id, read(id).revision) || value.runRevision !== wanted.expectedRunRevision + 1 || !matchesNote(value, wanted)) throw new Error('备注保存结果未确认');
+        recipient().acknowledge(value, wanted, '备注已保存');
       } catch (error) {
         if (editor.locked || !hasRun()) return;
         if (error.status === 423) return onLocked(error.message);
-        if (error.status === 409 && submitted.draft) submitted.draft.conflict = true;
+        if (error.status === 409 && drafts.has(id)) drafts.get(id).conflict = true;
         recipient().reject(error);
         if (!error.status || error.status >= 500) {
           try {
-            const remote = (await api('api/runs/' + id)).annotation;
+            const remote = await readRemote();
             if (editor.locked || !hasRun()) return;
-            if (revisionOf(remote) > wanted.expectedRunRevision && (remote.annotation?.note || '') === wanted.note) recipient().acknowledge(remote, submitted, '已读取并确认备注保存成功');
+            if (remote.runRevision > wanted.expectedRunRevision && matchesNote(remote, wanted)) recipient().acknowledge(remote, wanted, '已读取并确认备注保存成功');
             else apply(remote);
           }
           catch { /* The draft remains available until an explicit read. */ }

@@ -135,6 +135,34 @@ async function failingSubmission(focusStart = true) {
   return { ui, start, fail: () => { release(); return completion; } };
 }
 
+test('an incomplete retest receipt keeps the same selection and operation until explicit retry', async () => {
+  const sources = [record('one', 'completed'), record('two', 'completed')], requests = [];
+  const created = sources.map(source => ({ ...source, id: randomUUID(), roundId: 'round', batchId: 'sub-batch',
+    retest: { sourceRunId: source.id, sourceTime: source.createdAt }, status: 'queued' }));
+  const invalid = [{ runs: created }, { batchId: 'round', runs: [] }, { batchId: 'round', runs: created.slice(1) },
+    { batchId: 'round', runs: [created[0], created[0]] }, { batchId: 'other', runs: created },
+    { batchId: 'round', runs: [created[0], { ...created[1], retest: created[0].retest }] }];
+  const ui = await uiHarness({ bootstrap: boot(sources), search: '?view=candy', retests: async (path, body) => {
+    if (path.endsWith('preview')) return preview(sources);
+    requests.push(body);
+    return invalid[requests.length - 1] || { batchId: 'round', runs: created };
+  } });
+  const opener = await waitFor(() => control(ui, 'candy-batch-actions', '原条件复测'));
+  await opener.fire('click');
+  const start = control(ui, 'drawer-footer', '开始复测（2 条）'); start.focus();
+  for (const index of invalid.keys()) {
+    await start.fire('click');
+    assert.equal(ui.elements.get('favorite-drawer').hidden, false);
+    assert.match(ui.elements.get('drawer-status').textContent, /未确认/);
+    assert.equal(requests.length, index + 1); assert.ok(ui.document.activeElement === start);
+  }
+  await start.fire('click');
+  assert.equal(requests.length, invalid.length + 1);
+  assert.equal(new Set(requests.map(body => body.operationId)).size, 1);
+  assert.equal(ui.elements.get('favorite-drawer').hidden, true);
+  assert.deepEqual(ui.descendants(ui.elements.get('candy-results'), 'article').map(card => card.dataset.runId), created.map(run => run.id));
+});
+
 test("a failed retest restores Start when the user stayed on the pending focus target", async () => {
   const { ui, start, fail } = await failingSubmission();
   assert.equal(start.disabled, true);
@@ -162,6 +190,7 @@ test("a late failed retest does not change another drawer's title focus or statu
   await control(ui, "drawer-footer", "取消").fire("click");
   await control(ui, "candy-results", "查看详情").fire("click");
   await fail();
+  assert.match(ui.elements.get('notice').textContent, /未确认.*复测创建失败/);
   assert.equal(ui.elements.get("favorite-drawer").hidden, false);
   assert.equal(ui.elements.get("drawer-status").hidden, true);
   assert.ok(ui.document.activeElement === ui.elements.get("drawer-title"));
@@ -185,6 +214,24 @@ test("a different result's retest button recovers when a pending creation finish
   release(); await completion;
   assert.equal(ui.elements.get("favorite-drawer").hidden, false);
   assert.equal(retest.disabled, false, "A completed record must become available again without reopening its details");
+});
+
+test('a partially cleaned retest follows a remaining original and only then hides its link', async () => {
+  const originals = [record('one', 'completed'), record('two', 'completed')];
+  const copies = originals.map(source => ({ ...source, id: randomUUID(), batchId: 'new', createdAt: '2026-11-20T03:00:00Z',
+    retest: { sourceRunId: source.id, sourceTime: source.createdAt } }));
+  const runs = [...copies, ...originals];
+  const ui = await uiHarness({ bootstrap: boot(runs), detail: id => runs.find(run => run.id === id), search: '?view=candy' });
+  const source = await waitFor(() => control(ui, 'candy-batch-source', '查看原记录'));
+  ui.event('removed', { ids: [originals[0].id] });
+  await waitFor(() => !ui.descendants(ui.elements.get('candy-recent'), 'article').some(card => card.dataset.runId === originals[0].id));
+  assert.equal(source.hidden, false);
+  await source.fire('click');
+  assert.equal(ui.document.activeElement.dataset.runId, originals[1].id);
+  await ui.elements.get('candy-tab').fire('click'); source.focus();
+  ui.event('removed', { ids: [originals[1].id] });
+  await waitFor(() => source.hidden);
+  assert.match(ui.document.activeElement.textContent, /原记录已清理/);
 });
 
 test("a saved automatic candy source link restores the selected model and time on reload", async () => {

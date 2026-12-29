@@ -32,6 +32,37 @@ test('a request sent back to the queue reports a fresh waiting phase before its 
 
 const phases = [['pelican', 'saving'], ['candy', 'saving'], ['fingerprint', 'saving'], ['fingerprint', 'requeued']];
 
+for (const kind of ['pelican', 'fingerprint']) for (const shutdown of [false, true]) {
+  test(`a late timeout preserves ${kind} ${shutdown ? 'shutdown' : 'cancellation'} during initial save`, async context => {
+    const bank = { load: async () => ({ meta: { sha256: 'a'.repeat(64), builtAt: 'test', sdkVersion: '0.2.0' } }), close: async () => {} };
+    const { runner, store, seen } = await enhancementSetup(context, { runnerOptions: { bank } });
+    const save = store.save.bind(store), original = globalThis.setTimeout;
+    let release, expire, entered = false;
+    const gate = new Promise(resolve => { release = resolve; });
+    context.mock.method(globalThis, 'setTimeout', (callback, delay, ...args) => {
+      if (delay === 123456) expire = callback;
+      return original(callback, delay, ...args);
+    });
+    context.mock.method(store, 'save', async value => {
+      if (!entered && value.status === 'running') { entered = true; await gate; }
+      return save(value);
+    });
+    const [run] = await runner.submit({ kind, timeoutMs: 123456, concurrency: 1, prompt: 'cancel before fetch', targets: [{ modelId: 'fixture/one' }] });
+    let stopping;
+    try {
+      await waitFor(() => entered);
+      stopping = shutdown ? runner.close() : runner.cancel(run.id);
+      expire();
+    } finally { release(); }
+    await stopping;
+    const result = runner.get(run.id);
+    assert.equal(result.status, shutdown ? 'interrupted' : 'cancelled');
+    if (kind === 'fingerprint') assert.ok(result.samples.every(sample => sample.state === 'cancelled'));
+    assert.equal(seen.length, 0);
+    assert.equal(runner.usage.summary().knownRequests, 0);
+  });
+}
+
 for (const kind of ['pelican', 'candy', 'fingerprint']) test(`concurrent run and batch cancellation wait for the same queued ${kind} result`, async t => {
   const bank = { load: async () => ({ meta: { sha256: 'a'.repeat(64), builtAt: 'test', sdkVersion: '0.2.0' }, detector: { analyze() { throw new Error('A cancelled sample must never be scored'); } } }), close: async () => {} };
   const { runner, store, seen, dir } = await enhancementSetup(t, {

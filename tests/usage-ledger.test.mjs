@@ -10,7 +10,7 @@ import { Settings } from '../lib/settings.mjs';
 import { ConfigTransfer, configDigest } from '../lib/config-transfer.mjs';
 import { enhancementSetup } from './enhancement-helpers.mjs';
 
-import { UsageLedger } from '../lib/usage-ledger.mjs';
+import { UsageLedger, usageDay } from '../lib/usage-ledger.mjs';
 const oldLimits = { enabled: true, timeZone: 'UTC', activation: 'now', requests: 1, tokens: 1,
   providers: { fixture: { requests: 1, tokens: 1 } }, accounts: { '["fixture","a"]': { requests: 1, tokens: 1 } } };
 const request = (provider = 'fixture', accountId = 'a') => ({ physicalRequestId: randomUUID(), runId: randomUUID(), provider, accountId });
@@ -31,10 +31,45 @@ async function issue(usage, input = request(), tokens = 30) {
   await usage.complete(input.physicalRequestId); return input;
 }
 
+test('duplicate settlements and releases do not clone the whole ledger', async context => {
+  const { usage } = await ledger(context), done = await issue(usage), unused = request();
+  await usage.reserve(unused); await usage.release(unused.physicalRequestId);
+  const revision = usage.file.data.revision, snapshot = usage.file.snapshot.bind(usage.file);
+  let copies = 0;
+  context.mock.method(usage.file, 'snapshot', () => { copies++; return snapshot(); });
+  await usage.complete(done.physicalRequestId);
+  await usage.release(unused.physicalRequestId);
+  await usage.release(randomUUID());
+  await usage.complete(randomUUID());
+  assert.equal(copies, 0);
+  assert.equal(usage.file.data.revision, revision);
+});
+
 test('usage records every request even when legacy global, supplier and account quotas were exhausted', async t => {
   const { usage } = await ledger(t);
   await issue(usage); await issue(usage); await issue(usage);
   assert.equal(usage.summary().knownRequests, 3); assert.equal(usage.summary().tokens, 90);
+});
+
+test('ledger commits retain the last valid snapshot and detect same-length changes between replacements', async t => {
+  const { dir, usage } = await ledger(t);
+  await issue(usage);
+  const current = usage.file.path, previous = join(dir, '.budgets/state.previous.json');
+  const saved = JSON.parse(await readFile(current));
+  await writeFile(current, JSON.stringify(saved, null, 2));
+  const replace = usage.file.replace.bind(usage.file);
+  let external;
+  usage.file.replace = async (...args) => {
+    await replace(...args);
+    if (args[0] === previous) {
+      external = (await readFile(current, 'utf8')).replace('fixture', 'changed');
+      await writeFile(current, external);
+    }
+  };
+  await assert.rejects(usage.reserve(request()), error => error.status === 409);
+  assert.ok(usage.recoveryError);
+  assert.equal(await readFile(current, 'utf8'), external);
+  assert.deepEqual(JSON.parse(await readFile(previous)), saved);
 });
 
 test('restart settles interrupted entries once and leaves completed timestamps untouched', async t => {
@@ -109,6 +144,94 @@ test('startup size rejection retries every interrupted state without counting un
   assert.deepEqual(saved.archive, { requests: 2, tokens: 24, knownUsage: 1, unknownUsage: 1, usageNeedsReview: 0, possibleUnsent: 1 });
   await restored.reserve(request());
   assert.deepEqual(JSON.parse(await readFile(path)).archive, saved.archive);
+});
+
+test('a settled request is archived at the exact retention boundary before a capacity reservation', async context => {
+  let at = Date.parse('2026-11-23T10:00:00Z');
+  const { dir, usage } = await ledger(context, () => at), settled = await issue(usage);
+  const path = join(dir, '.budgets/state.json');
+  at += 72 * 3600000;
+  const input = request(), expected = usage.file.snapshot();
+  usage.compactState(expected);
+  expected.entries[input.physicalRequestId] = { ...input, state: 'reserved', reservedAt: new Date(at).toISOString(), startedAt: null,
+    day: usageDay(at, 'UTC'), timeZone: 'UTC', tokens: null, usageRevision: 0 };
+  expected.revision++;
+  usage.file.maxBytes = Math.max(await occupiedBytes(dir), Buffer.byteLength(JSON.stringify(expected, null, 2)));
+  const next = await usage.reserve(input);
+  const saved = JSON.parse(await readFile(path, 'utf8'));
+  assert.equal(Object.hasOwn(saved.entries, settled.physicalRequestId), false);
+  assert.equal(saved.entries[next.reservation.physicalRequestId].state, 'reserved');
+  assert.equal(saved.archive.requests, 1);
+  assert.equal(saved.archive.tokens, 30);
+});
+
+test('released reservations expire at the exact cutoff without advancing usage coverage', async context => {
+  let at = Date.parse('2026-11-23T10:00:00Z');
+  const { usage } = await ledger(context, () => at), released = request();
+  await usage.reserve(released);
+  await usage.release(released.physicalRequestId);
+  at += 72 * 3600000;
+  await usage.reserve(request());
+
+  assert.equal(Object.hasOwn(usage.file.data.entries, released.physicalRequestId), false);
+  assert.equal(usage.file.data.retainedFromAt, undefined);
+  assert.equal(usage.file.data.archive.requests, 0);
+});
+
+test('archiving an exact-cutoff request marks the first omitted millisecond as partial coverage', async context => {
+  const startedAt = Date.parse('2026-12-02T00:00:00.000Z');
+  let at = startedAt;
+  const { usage } = await ledger(context, () => at), settled = await issue(usage);
+  at = startedAt + 72 * 3600000;
+  await usage.reserve(request());
+  assert.equal(Object.hasOwn(usage.file.data.entries, settled.physicalRequestId), false);
+  assert.equal(usage.file.data.retainedFromAt, new Date(startedAt + 1).toISOString());
+
+  at = startedAt + 100;
+  assert.equal(usage.summary().knownRequests, 0);
+  assert.equal(usage.summary().partial, true);
+});
+
+test('usage coverage watermark never moves backward after a wall-clock rollback', async context => {
+  const startedAt = Date.parse('2026-12-02T00:00:00.000Z');
+  let at = startedAt;
+  const { usage } = await ledger(context, () => at);
+  await issue(usage);
+  at = startedAt + 72 * 3600000;
+  await usage.reserve(request());
+  const retainedFromAt = usage.file.data.retainedFromAt;
+  assert.equal(retainedFromAt, new Date(startedAt + 1).toISOString());
+
+  at = startedAt - 4 * 3600000;
+  const afterRollback = await issue(usage);
+  at = startedAt + 72 * 3600000 - 3 * 3600000;
+  await usage.reserve(request());
+
+  assert.equal(Object.hasOwn(usage.file.data.entries, afterRollback.physicalRequestId), false);
+  assert.equal(usage.file.data.retainedFromAt, retainedFromAt);
+});
+
+test('settled compaction distinguishes cutoff minus one, exact cutoff and cutoff plus one millisecond', async context => {
+  const cutoff = Date.parse('2026-11-23T10:00:00Z');
+  let at = cutoff - 1;
+  const { usage } = await ledger(context, () => at);
+  const before = await issue(usage), exact = request(), after = request();
+  at = cutoff;
+  await issue(usage, exact);
+  at = cutoff + 1;
+  await issue(usage, after);
+
+  at = cutoff + 72 * 3600000;
+  await usage.reserve(request());
+  assert.equal(Object.hasOwn(usage.file.data.entries, before.physicalRequestId), false);
+  assert.equal(Object.hasOwn(usage.file.data.entries, exact.physicalRequestId), false);
+  assert.equal(Object.hasOwn(usage.file.data.entries, after.physicalRequestId), true);
+  assert.equal(usage.file.data.archive.requests, 2);
+
+  at += 1;
+  await usage.reserve(request());
+  assert.equal(Object.hasOwn(usage.file.data.entries, after.physicalRequestId), false);
+  assert.equal(usage.file.data.archive.requests, 3);
 });
 
 test('interrupted usage keeps its uncertainty visible until and after an early capacity retry', async context => {

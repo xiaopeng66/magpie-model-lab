@@ -47,13 +47,28 @@ test('collapsed settings reopen on invalid input and display route totals withou
   assert.equal(calls.length, 0);
 });
 
+test('prompt edits skip planning and a filtered catalog never updates detached badges', async () => {
+  const { get, edit } = await setup(() => { throw Error('unexpected request'); });
+  const previous = get('model-list').querySelectorAll('.route-badge');
+  await edit('model-search', 'one', 'input');
+  const visible = get('model-list').querySelector('.route-badge');
+  const writes = previous.map(badge => badge.textWrites), replacements = get('client-groups').replacements;
+  await edit('prompt', 'new prompt', 'input');
+  assert.equal(get('client-groups').replacements, replacements);
+  await edit('generation-api', 'messages');
+  assert.deepEqual(previous.map(badge => badge.textWrites), writes);
+  assert.match(visible.title, /Messages/);
+});
+
 test('client choices show incompatible targets before sending and recover after target removal', async () => {
   const { ui, get, edit } = await setup(() => { throw Error('unexpected request'); });
   const choices = () => new Map(get('client-environment').children.map(option => [option.value, option]));
   assert.equal(choices().get('codex').disabled, true);
   assert.equal(choices().get('claude').disabled, true);
   assert.match(get('client-help').textContent, /标准 API：/);
+  const before = get('client-groups').replacements;
   await edit('client-environment', 'match');
+  assert.equal(get('client-groups').replacements - before, 1);
   assert.match(get('client-help').textContent, /Responses（R）→ Codex/);
   assert.match(get('client-groups').textContent, /网关R标准 API/);
   const two = ui.descendants(get('selected-models')).find(element => element.className === 'selected-row' && ui.descendants(element).some(child => child.textContent === 'Two'));
@@ -135,7 +150,9 @@ test('losing the final simulatable target keeps submission blocked and offers an
   await start();
   assert.equal(calls.length, 0, 'an unavailable match plan must not submit');
 
+  const before = get('client-groups').replacements;
   await get('use-match').fire('click');
+  assert.equal(get('client-groups').replacements - before, 1);
   assert.equal(get('client-environment').value, 'standard');
   assert.equal(get('client-problem').hidden, true);
   assert.equal(get('form-error').hidden, true);

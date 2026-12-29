@@ -12,7 +12,7 @@ test('the initial page version agrees with the installed package before bootstra
   assert.ok(html.includes(`aria-label="查看 ${metadata.version} 更新日志"`));
 });
 
-const current = '1.1.6';
+const current = '1.1.7';
 async function setup(t, version = current) {
   const ui = await uiHarness({ bootstrap: { version, models: [], runs: [], defaultPrompt: 'test' } });
   await waitFor(() => !ui.elements.get('generate').disabled);
@@ -30,9 +30,9 @@ test('the version entry opens all versions with only the installed version expan
   await entry.fire('click');
   assert.equal(ui.elements.get('drawer-title').textContent, '更新日志');
   const versions = ui.descendants(body, 'details');
-  assert.deepEqual(versions.map(item => item.dataset.version), [current, '1.1.5', '1.1.4', '1.1.3', '1.1.2', '1.1.1', '1.1.0', '1.0.9', '1.0.8', '1.0.7', '1.0.6', '1.0.5', '1.0.4', '1.0.3', '1.0.2', '1.0.1', '1.0.0']);
+  assert.deepEqual(versions.map(item => item.dataset.version), [current, '1.1.6', '1.1.5', '1.1.4', '1.1.3', '1.1.2', '1.1.1', '1.1.0', '1.0.9', '1.0.8', '1.0.7', '1.0.6', '1.0.5', '1.0.4', '1.0.3', '1.0.2', '1.0.1', '1.0.0']);
   assert.deepEqual(versions.filter(item => item.open).map(item => item.dataset.version), [current]);
-  assert.ok(!ui.descendants(body).some(item => item.textContent === '本地未发布'));
+  assert.equal(ui.descendants(body).filter(item => item.textContent === '本地未发布').length, 0);
   for (const version of versions) {
     const links = ui.descendants(version, 'a').filter(item => item.textContent === 'GitHub 发行说明');
     assert.deepEqual(links.map(item => item.href), [`https://github.com/xiaopeng66/magpie-model-lab/releases/tag/v${version.dataset.version}`]);
@@ -52,8 +52,8 @@ test('the plugin shows update content while GitHub-only installation and validat
   for (const release of ui.descendants(body, 'details')) {
     const headings = ui.descendants(release, 'h3').map(item => item.textContent);
     if (release.dataset.version === '1.1.3') assert.deepEqual(headings, ['修复']);
-    else if (['1.1.5', '1.1.2'].includes(release.dataset.version)) assert.deepEqual(headings, ['优化', '修复']);
-    else if ([current, '1.1.4', '1.1.1', '1.1.0'].includes(release.dataset.version)) assert.deepEqual(headings, ['更新', '优化', '修复']);
+    else if ([current, '1.1.5', '1.1.2'].includes(release.dataset.version)) assert.deepEqual(headings, ['优化', '修复']);
+    else if (['1.1.6', '1.1.4', '1.1.1', '1.1.0'].includes(release.dataset.version)) assert.deepEqual(headings, ['更新', '优化', '修复']);
     else assert.ok(headings.includes('更新内容'), release.dataset.version + ' must keep its update content');
     assert.ok(!headings.some(heading => ['验证', '安装与升级', '使用说明'].includes(heading)), release.dataset.version + ' exposes a GitHub-only section');
     assert.equal(ui.descendants(release, 'pre').length, 0, 'Installation commands belong on GitHub');

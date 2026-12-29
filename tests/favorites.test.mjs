@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { Gateway } from "../lib/gateway.mjs";
 import { Runner } from "../lib/runner.mjs";
 import { RunStore } from "../lib/store.mjs";
-import { temporary, fakeGateway, waitFor } from "./helpers.mjs";
+import { temporary, fakeGateway, waitFor, writePlanBaseline } from "./helpers.mjs";
 const favoritesModule = await import("../lib/favorites.mjs").catch(() => ({}));
 const scheduling = await import("../lib/scheduler.mjs").catch(() => ({}));
 
@@ -43,7 +43,7 @@ test("favorite runs share a round, deduplicate in-flight work, and use shared au
   await favorites.settings({ enabled: true, concurrency: 1 });
   const plans = [];
   for (const id of [one.id, two.id]) for (const kind of ["candy", "pelican"]) plans.push(await favorites.savePlan({ favoriteIds: [id], kinds: [kind], times: ["09:00"], days: [1, 2, 3, 4, 5], timeZone: "Asia/Shanghai", enabled: true }));
-  const context = { source: "automatic", plans: plans.map(plan => ({ id: plan.id, revision: plan.revision })), expiresAt: new Date(Date.now() + 60000).toISOString() };
+  const context = { source: "automatic", plans: plans.map(plan => ({ id: plan.id, revision: plan.revision })), scheduledAt: new Date(Date.now() + 1000).toISOString(), expiresAt: new Date(Date.now() + 60000).toISOString() };
   const first = await favorites.run({ ids: [one.id, two.id], kinds: ["candy", "pelican"] }, context);
   assert.equal(first.runs.length, 4); assert.equal(new Set(first.runs.map(run => run.roundId)).size, 1);
   const second = await favorites.run({ ids: [one.id], kinds: ["candy"] });
@@ -77,7 +77,7 @@ test("zero automatic concurrency releases queued work and persists through resta
     plans.push(await favorites.savePlan({ favoriteIds: [favorite.id], kinds: ["candy"], enabled: true }));
   }
   await favorites.settings({ concurrency: 1 });
-  const result = await favorites.run({ ids: members, kinds: ["candy"] }, { source: "automatic", plans: plans.map(plan => ({ id: plan.id, revision: plan.revision })), expiresAt: new Date(Date.now() + 60000).toISOString() });
+  const result = await favorites.run({ ids: members, kinds: ["candy"] }, { source: "automatic", plans: plans.map(plan => ({ id: plan.id, revision: plan.revision })), scheduledAt: new Date(Date.now() + 1000).toISOString(), expiresAt: new Date(Date.now() + 60000).toISOString() });
   assert.equal(result.errors.length, 0); assert.equal(result.runs.length, 4);
   await waitFor(() => upstream.seen.requests.length === 1);
   assert.equal(runner.queue.length, 3);
@@ -115,11 +115,11 @@ test("automatic windows end at the local wall clock across DST and expired or st
   assert.equal(scheduling.occurrence(plan, new Date("2026-11-01T05:30:00Z")).expiresAt, "2026-11-01T08:00:00.000Z");
   const { favorites } = await setup(t), one = await favorites.save({ modelId: "fixture/one" });
   const short = await favorites.savePlan({ favoriteIds: [one.id], kinds: ["candy"], enabled: true });
-  const long = await favorites.savePlan({ ...short, name: "更新后的计划", enabled: true });
+  const long = await favorites.savePlan({ ...short, name: "更新后的计划", enabled: true, expectedPlan: writePlanBaseline(short) });
   await favorites.settings({ enabled: true });
   const future = new Date(Date.now() + 60000).toISOString(), past = new Date(Date.now() - 1000).toISOString();
-  const run = { kind: "candy", favoriteId: one.id, expiresAt: future, plans: [{ id: short.id, revision: short.revision, expiresAt: past }, { id: long.id, revision: long.revision, expiresAt: future }] };
-  assert.equal(favorites.eligible(run), true); await favorites.savePlan({ ...long, enabled: false });
+  const run = { kind: "candy", favoriteId: one.id, scheduledAt: new Date(Date.now() + 1000).toISOString(), expiresAt: future, plans: [{ id: short.id, revision: short.revision, expiresAt: past }, { id: long.id, revision: long.revision, expiresAt: future }] };
+  assert.equal(favorites.eligible(run), true); await favorites.savePlan({ ...long, enabled: false, expectedPlan: writePlanBaseline(long) });
   assert.equal(favorites.eligible(run), false);
 });
 

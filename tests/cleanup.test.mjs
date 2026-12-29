@@ -198,3 +198,36 @@ test("server startup applies seven-day retention and manual cleanup uses the aut
   assert.equal((await fetch(service.url + detail.previewUrl)).status, 403, "Cleanup revokes preview links");
   assert.equal(upstream.seen.requests.length, 0);
 });
+
+test("startup and hourly retention report every cleanup failure class", async context => {
+  const dir = await temporary(context), upstream = await fakeGateway(context);
+  let stage = "startup";
+  const interval = globalThis.setInterval, hourlyChecks = [], logs = [];
+  context.mock.method(globalThis, "setInterval", (callback, delay, ...args) => {
+    if (delay === 3600000) hourlyChecks.push(callback);
+    return interval(callback, delay, ...args);
+  });
+  context.mock.method(console, "error", message => { logs.push(message); });
+  context.mock.method(Runner.prototype, "expireRetention", async () => ({ removed: [ids[0]],
+    errors: [{ id: ids[1], error: `${stage} record failure` }], annotationErrors: [`${stage} annotation failure`],
+    receiptErrors: [`${stage} receipt failure`], bankErrors: [`${stage} reference bank failure`] }));
+  const service = await startServer({ port: 0, dataDir: dir, gatewayUrl: upstream.url });
+  context.after(() => service.close());
+  const html = await (await fetch(service.url)).text(), token = html.match(/name="pelican-token" content="([a-f0-9]+)"/)[1];
+  const { recovery } = await (await fetch(service.url + "api/bootstrap", { headers: { "x-pelican-token": token, origin: "null" } })).json();
+  assert.equal(recovery.expiredRemoved, 1);
+  assert.equal(recovery.cleanupErrors.length, 4);
+  assert.deepEqual(recovery.cleanupErrors[0], { id: ids[1], error: "startup record failure" });
+  assert.match(recovery.cleanupErrors[1].error, /记录注释.*startup annotation failure/);
+  assert.match(recovery.cleanupErrors[2].error, /清理凭据.*startup receipt failure/);
+  assert.match(recovery.cleanupErrors[3].error, /参考库.*startup reference bank failure/);
+  for (const { error } of recovery.cleanupErrors) assert.ok(logs.some(message => message.endsWith(`startup retention cleanup: ${error}`)));
+
+  stage = "hourly";
+  assert.ok(hourlyChecks.length >= 2);
+  hourlyChecks.at(-2)();
+  await waitFor(() => logs.some(message => message.includes("hourly record failure")));
+  for (const type of ["record", "annotation", "receipt", "reference bank"]) {
+    assert.ok(logs.some(message => message.includes("cleanup: ") && message.includes(`hourly ${type} failure`)), type);
+  }
+});

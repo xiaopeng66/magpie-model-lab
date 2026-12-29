@@ -23,6 +23,38 @@ async function setup(t, handler, opts = {}) {
 
 const request = (ids = ["one"]) => ({ prompt: "生成鹈鹕", models: ids.map((id) => ({ id: "fixture/" + id, effort: "low" })), maxTokens: 1024 });
 
+test('model catalog expires at thirty elapsed seconds even if calendar time stalls', async context => {
+  let mono = 0, loads = 0;
+  const { runner } = await setup(context, undefined, { monoNow: () => mono });
+  runner.gateway.models = async () => [{ id: `fixture/${++loads}` }];
+  const original = await runner.models(true);
+  mono = 29999;
+  assert.equal(await runner.models(), original);
+  mono++;
+  assert.deepEqual(await runner.models(), [{ id: 'fixture/2' }]);
+});
+
+test('stored timing and streaming checkpoints follow the live elapsed clock, not calendar drift', async context => {
+  let mono = 300;
+  const { runner, store } = await setup(context, undefined, { monoNow: () => mono });
+  let checkpoint = false;
+  const save = store.save.bind(store);
+  store.save = run => {
+    if (run.status === 'running' && run.content === FIXTURE_HTML) checkpoint = true;
+    return save(run);
+  };
+  runner.gateway.generate = async (_payload, { onChunk }) => {
+    mono += 2200;
+    onChunk({ content: FIXTURE_HTML });
+    mono += 300;
+    return { finishReason: 'stop' };
+  };
+  const [created] = await runner.submit(request());
+  await waitFor(() => runner.get(created.id).status === 'completed');
+  const saved = await store.get(created.id);
+  assert.deepEqual([saved.firstContentMs, saved.elapsedMs, checkpoint], [2200, 2500, true]);
+});
+
 test("completed HTML, original output and real usage survive a service restart", async (t) => {
   const { runner, store, dir } = await setup(t);
   const [created] = await runner.submit(request());

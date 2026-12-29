@@ -39,6 +39,25 @@ test('authenticated manual saves write each result type, exclude preview capabil
   assert.equal(upstream.seen.requests.length, 0);
 });
 
+test('daily exports distinguish an account mismatch from an unverified but valid candy answer', async t => {
+  const records = ['mismatch', 'unavailable'].map(verification => run('candy', {
+    model: 'fixture/' + verification, source: 'automatic', scheduledAt: at,
+    routing: { verification, requestedAccountId: 'private-one', reportedAccountId: 'private-two' },
+  }));
+  const { save } = await setup(t, records);
+  for (const shareMode of [true, false]) {
+    const response = await save('api/batches/export', { runIds: records.map(record => record.id), shareMode });
+    assert.equal(response.status, 200);
+    const { runs } = await response.json();
+    for (const record of runs) {
+      assert.equal(record.candy.answer, 21);
+      assert.equal(record.candy.verdict, 'match');
+      assert.equal(record.candy.excludedReason, record.routing.verification === 'mismatch' ? 'account_mismatch' : undefined);
+      if (shareMode) assert.doesNotMatch(JSON.stringify(record), /private-one|private-two/);
+    }
+  }
+});
+
 test('automatic daily saves validate complete model groups and retain each model result', async t => {
   const records = [run('candy', { source: 'automatic', scheduledAt: at }), run('candy', { source: 'automatic', scheduledAt: at, model: 'fixture/two' })], calls = [];
   const { save, upstream } = await setup(t, records, async data => { calls.push(data); return { cancelled: true }; });
@@ -124,9 +143,15 @@ test('in-flight or nonexistent manual batches never open the native picker', asy
   let release, saves = 0; const pending = new Promise(resolve => { release = resolve; });
   const { save, service, headers, upstream } = await setup(t, [], async () => { saves++; return { cancelled: true }; }, async ({ complete }) => { await pending; complete(); });
   const { runs } = await (await save('api/runs', { prompt: 'fixture', models: [{ id: 'fixture/one' }] })).json();
+  const readExport = async query => {
+    const response = await fetch(service.url + `api/batches/${runs[0].batchId}/export${query}`, { headers });
+    await response.json(); return response.status;
+  };
+  const readExports = async () => [await readExport(''), await readExport('?shareMode=true')];
   try {
     assert.equal((await save(`api/batches/${runs[0].batchId}/save`)).status, 409);
     assert.equal((await save(`api/batches/${randomUUID()}/save`)).status, 404); assert.equal(saves, 0);
+    assert.deepEqual(await readExports(), [409, 409]);
   } finally {
     release();
     // The gateway can still be idle before the queued request starts; wait for its persisted result.
@@ -135,4 +160,6 @@ test('in-flight or nonexistent manual batches never open the native picker', asy
       return result.status === 'completed' && upstream.seen.active === 0;
     });
   }
+  assert.deepEqual(await readExports(), [200, 200]);
+  assert.equal(saves, 0);
 });

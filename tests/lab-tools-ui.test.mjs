@@ -252,6 +252,31 @@ test('refreshing a config preview retires the old approval before a new request 
   assert.deepEqual(applied, ['preview-2']); assert.equal(apply.disabled, true);
 });
 
+test('incomplete config save receipt restores the locked share selection without resending', async context => {
+  const pending = Promise.withResolvers(), requests = [];
+  const env = await setup(context, { api: (path, options) => { requests.push([path, JSON.parse(options.body)]); return pending.promise; } });
+  env.tools.appendLocal(env.body);
+  const share = env.ui.descendants(env.body, 'input').find(input => input.getAttribute('aria-label')?.includes('去除账号绑定'));
+  const save = env.find('保存配置 JSON');
+  const saving = save.fire('click'); await save.fire('click');
+  const locked = share.disabled;
+  pending.resolve({}); await saving;
+  assert.deepEqual(requests, [['api/config/save', { shareMode: true }]]);
+  assert.equal(locked, true); assert.equal(share.disabled, false);
+  assert.match(env.body.textContent, /保存.*未确认/);
+});
+
+test('a non-string plan kind cannot pass the draft check through string coercion', async context => {
+  const requests = [], env = await setup(context, { api: async path => { requests.push(path); return { accounts: [] }; } });
+  env.tools.appendLocal(env.body); await env.find('从本地 JSON 导入').fire('click');
+  const file = env.ui.descendants(env.body, 'input').find(input => input.type === 'file');
+  const document = structuredClone(imported);
+  document.payload.plans.push({ sourceRef: 'plan-1', favoriteRef: 'target-1', kind: ['candy'] });
+  file.files = [{ size: 500, text: async () => JSON.stringify(document) }]; await file.fire('change');
+  assert.deepEqual(requests, []); assert.equal(env.find('预览配置差异').disabled, true);
+  assert.match(env.body.textContent, /配置计划标识/);
+});
+
 test('config import validates local draft references and counts before building any account controls', async t => {
   const requests = [], env = await setup(t, { api: async path => { requests.push(path); return { accounts: [] }; } });
   env.tools.appendLocal(env.body); await env.find('从本地 JSON 导入').fire('click');
@@ -267,6 +292,23 @@ test('config import validates local draft references and counts before building 
     assert.equal(env.ui.descendants(env.body, 'select').length, 0);
   }
   assert.deepEqual(requests, []);
+});
+
+test('a local configuration with 501 automatic targets can reach preview without account lookups', async context => {
+  const requests = [];
+  const env = await setup(context, { api: async path => { requests.push(path); return { token: 'preview', differences: [], pausedPlanIds: [], unresolved: [] }; } });
+  env.tools.appendLocal(env.body);
+  await env.find('从本地 JSON 导入').fire('click');
+  const file = env.ui.descendants(env.body, 'input').find(input => input.type === 'file');
+  const document = structuredClone(imported);
+  document.payload.favorites = Array.from({ length: 501 }, (_, index) => ({ sourceRef: `target-${index + 1}`, modelId: `fixture/model-${index}`, account: { mode: 'auto' } }));
+  const text = JSON.stringify(document);
+  file.files = [{ size: text.length, text: async () => text }];
+  await file.fire('change');
+  const preview = env.find('预览配置差异');
+  assert.equal(preview.disabled, false);
+  await preview.fire('click');
+  assert.deepEqual(requests, ['api/config/import/preview']);
 });
 
 test('configuration rebinding uses the target model and readable Key labels while skipping unavailable Keys', async t => {

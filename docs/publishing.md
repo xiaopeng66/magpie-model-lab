@@ -4,6 +4,8 @@
 
 ## 正式包与升级演练
 
+每个版本只上传一个完整安装包 `magpie-pelican-bench-<版本>.zip` 和对应的 `.zip.sha256` 校验文件。安装包包含插件、文档、Docker 启动文件、工具和测试。用户安装、升级演练和发布验收使用同一份 ZIP，不再单独生成或上传其他安装包。
+
 包名保持为 `magpie-pelican-bench`。发布前在干净的源码目录运行下方的文件检查和测试，再生成独立 ZIP 和校验文件。版本号取自 `package.json`。
 
 ```powershell
@@ -12,7 +14,7 @@ powershell -NoProfile -File tools/package.ps1 -OutputDirectory "dist/release-$ve
 powershell -NoProfile -File tools/check-package.ps1 -Archive "dist/release-$version/magpie-pelican-bench-$version.zip"
 ```
 
-工具按同一份文件清单打包并逐项核对源码摘要。将 ZIP 解压到空目录，使用含测试文件的 v1.1.3 源码副本和解压目录做升级演练。`--output` 指向已有的验证目录。脚本在其中创建独立子目录，使用本地合成网关，保留升级前、升级后、恢复后三份数据与 `result.json`。
+工具按同一份文件清单打包并逐项核对源码摘要。将 ZIP 解压到空目录，使用上一正式版的完整源码副本和解压目录做升级演练。`--output` 指向已有的验证目录。脚本在其中创建独立子目录，使用本地合成网关，保留升级前、升级后、恢复后三份数据与 `result.json`。
 
 ```powershell
 node tests/upgrade-rehearsal.mjs --previous $previousSource --candidate $extractedCandidate --output $validationDirectory
@@ -111,7 +113,7 @@ npm pack --dry-run --json
 powershell -NoProfile -File tests/tools-regression.ps1
 ```
 
-打包先写唯一临时 ZIP，逐文件核验成功后才生成最终文件名；失败不留下半包，补齐文件后可在同一目录重试。脚本拒绝覆盖已经存在的同名 ZIP；需要再次构建时通过 `-OutputDirectory` 指定新目录。`tools/package.ps1` 输出 ZIP 路径和 SHA-256，不会单独写校验文件。文首第二条脚本 `tools/check-package.ps1` 不带 `-VerifyOnly` 时才会生成 `.zip.sha256` 和 `.test-data/` 下的核对报告；验证 `-RuntimeOnly` 包时也须传入该开关。核对校验文件和 ZIP 内实际文件清单后再发布。
+打包先写唯一临时 ZIP，逐文件核验成功后才生成最终文件名；失败不留下半包，补齐文件后可在同一目录重试。脚本拒绝覆盖已经存在的同名 ZIP；需要再次构建时通过 `-OutputDirectory` 指定新目录。`tools/package.ps1` 输出 ZIP 路径和 SHA-256，不会单独写校验文件。文首第二条脚本 `tools/check-package.ps1` 不带 `-VerifyOnly` 时才会生成 `.zip.sha256` 和 `.test-data/` 下的核对报告。发布前确认输出目录只有完整 ZIP 和与其匹配的校验文件。
 
 ## 可选签署 Windows 辅助文件
 

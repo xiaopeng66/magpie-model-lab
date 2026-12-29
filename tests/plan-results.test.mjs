@@ -8,9 +8,10 @@ import { Runner } from "../lib/runner.mjs";
 import { RunStore } from "../lib/store.mjs";
 import { Favorites } from "../lib/favorites.mjs";
 import { Scheduler } from "../lib/scheduler.mjs";
-import { temporary, fakeGateway, waitFor, FIXTURE_HTML } from "./helpers.mjs";
+import { temporary, fakeGateway, waitFor, FIXTURE_HTML, writePlanBaseline } from "./helpers.mjs";
 
 const config = { mode: "times", times: ["09:00", "10:00", "11:00"], days: [0, 1, 2, 3, 4, 5, 6], timeZone: "UTC", enabled: true };
+const savePlanUpdate = (favorites, plan, patch) => favorites.savePlan({ ...plan, ...patch, expectedPlan: writePlanBaseline(plan) });
 const slotAt = (favorites, plan, at, time) => favorites.snapshot(at).plans.find(p => p.id === plan.id).today.slots.find(slot => slot.time === time);
 async function setup(t, handler) {
   const dir = await temporary(t), upstream = await fakeGateway(t, handler), store = new RunStore(dir); await store.init();
@@ -37,19 +38,19 @@ for (const kind of ["candy", "pelican"]) test(`${kind} results survive schedule 
   await waitFor(() => runner.list()[0]?.status === "completed");
   const original = runner.list()[0], saved = await readFile(join(dir, original.id, "run.json"), "utf8");
   await favorites.save({ id: favorite.id, modelId: favorite.modelId, maxTokens: 0 });
-  let edited = await favorites.savePlan({ ...first, mode: "interval", start: "09:00", end: "12:00", intervalMinutes: 60, allDay: false });
+  let edited = await savePlanUpdate(favorites, first, { mode: "interval", start: "09:00", end: "12:00", intervalMinutes: 60, allDay: false });
   assert.equal(slotAt(favorites, edited, start, "09:00").runId, original.id, "Changing revision/mode must preserve the matching result");
   assert.equal(slotAt(favorites, edited, start, "10:00").runId, undefined, "Other times must remain separate");
   const repeated = new Scheduler(favorites, () => new Date(start.getTime() - 60000)); t.after(() => repeated.close());
   await repeated.tick(new Date(start.getTime() + 8000));
   assert.equal(runner.list().length, 1, "An edited plan cannot charge again for the same scheduled minute");
   assert.equal(slotAt(favorites, edited, start, "09:00").runId, original.id);
-  edited = await favorites.savePlan({ ...edited, mode: "times", times: ["08:00", "09:00", "11:00"] });
+  edited = await savePlanUpdate(favorites, edited, { mode: "times", times: ["08:00", "09:00", "11:00"] });
   assert.equal(slotAt(favorites, edited, start, "09:00").runId, original.id, "Interval-to-times must also reuse results");
-  edited = await favorites.savePlan({ ...edited, times: ["10:00"] });
-  edited = await favorites.savePlan({ ...edited, times: ["09:00", "10:00"] });
+  edited = await savePlanUpdate(favorites, edited, { times: ["10:00"] });
+  edited = await savePlanUpdate(favorites, edited, { times: ["09:00", "10:00"] });
   assert.equal(slotAt(favorites, edited, start, "09:00").runId, original.id, "Search all saved revisions, not just the previous one");
-  await favorites.removePlan({ id: edited.id });
+  await favorites.removePlan({ id: edited.id, expectedPlan: writePlanBaseline(edited) });
   edited = await favorites.savePlan({ ...config, favoriteIds: [favorite.id], kinds: [kind] });
   const restoredStore = new RunStore(dir); await restoredStore.init();
   const restoredRunner = new Runner({ store: restoredStore, gateway: new Gateway({ url: upstream.url }) }); t.after(() => restoredRunner.close());
@@ -99,10 +100,10 @@ test("overnight and timezone edits reuse matching actual times without mixing eq
   const plan = await favorites.savePlan({ ...config, timeZone: "Asia/Shanghai", favoriteIds: [favorite.id], kinds: ["candy"], times: ["00:30"] });
   let at = new Date("2026-11-16T16:45:00Z");
   assert.equal(slotAt(favorites, plan, at, "00:30").runId, old.id);
-  let edited = await favorites.savePlan({ ...plan, mode: "interval", start: "23:30", end: "01:00", intervalMinutes: 30, allDay: false });
+  let edited = await savePlanUpdate(favorites, plan, { mode: "interval", start: "23:30", end: "01:00", intervalMinutes: 30, allDay: false });
   assert.equal(favorites.snapshot(at).plans[0].today.date, "2026-11-16");
   assert.equal(slotAt(favorites, edited, at, "00:30").runId, old.id);
-  edited = await favorites.savePlan({ ...edited, mode: "times", times: ["00:30"], timeZone: "UTC" });
+  edited = await savePlanUpdate(favorites, edited, { mode: "times", times: ["00:30"], timeZone: "UTC" });
   at = new Date("2026-11-17T01:00:00Z");
   assert.equal(slotAt(favorites, edited, at, "00:30").runId, undefined, "The same clock label in another zone is a different instant");
 });
@@ -115,7 +116,7 @@ test("editing a plan keeps its in-flight record visible through completion", asy
   const scheduler = new Scheduler(favorites, () => new Date(start.getTime() - 60000)); t.after(() => scheduler.close());
   await scheduler.tick(start); await waitFor(() => complete);
   const run = runner.list()[0];
-  const edited = await favorites.savePlan({ ...plan, times: ["08:00", "09:00", "10:00"] });
+  const edited = await savePlanUpdate(favorites, plan, { times: ["08:00", "09:00", "10:00"] });
   assert.equal(slotAt(favorites, edited, start, "09:00").runId, run.id);
   assert.equal(runner.get(run.id).status, "running");
   complete("最终答案：21"); await waitFor(() => runner.get(run.id).status === "completed");
@@ -132,7 +133,7 @@ test("editing during a repeated DST clock time cannot create a second result for
   const first = new Scheduler(favorites, () => new Date(fall.getTime() - 60000)); t.after(() => first.close());
   await first.tick(fall); await waitFor(() => runner.list()[0]?.status === "completed");
   const original = runner.list()[0];
-  const edited = await favorites.savePlan({ ...plan, mode: "interval", start: "01:30", end: "02:30", intervalMinutes: 60, allDay: false });
+  const edited = await savePlanUpdate(favorites, plan, { mode: "interval", start: "01:30", end: "02:30", intervalMinutes: 60, allDay: false });
   const second = new Scheduler(favorites, () => new Date(repeated.getTime() - 60000)); t.after(() => second.close());
   await second.tick(repeated);
   assert.equal(runner.list().length, 1, "One local clock slot stays idempotent across schedule revisions during DST fall-back");

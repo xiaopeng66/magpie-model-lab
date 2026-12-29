@@ -317,6 +317,43 @@ test("events send a ready snapshot before generation and support authenticated o
   await reader.cancel().catch(() => {});
 });
 
+test("the first hello skips identical history only and catches intervening runs and notes", async t => {
+  let finish;
+  const { service, headers } = await setup(t, ({ complete }) => { finish = complete; });
+  const boot = async () => (await fetch(service.url + "api/bootstrap", { headers })).json();
+  const hello = async snapshot => {
+    const response = await fetch(service.url + "api/events", { headers: { ...headers, origin: "null", ...(snapshot && { "x-history-snapshot": snapshot }) } });
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    try {
+      assert.match(response.headers.get("access-control-allow-headers"), /x-history-snapshot/i);
+      let data = "";
+      while (!data.includes("\n\n")) data += (await reader.read()).value;
+      return JSON.parse(data.split("\n")[1].slice(6));
+    } finally { await reader.cancel(); }
+  };
+  const initial = await boot();
+  assert.ok(initial.historySnapshot);
+  assert.deepEqual(await hello(initial.historySnapshot), { unchanged: true });
+  const { runs } = await (await submit(service, headers)).json();
+  await waitFor(() => finish);
+  assert.equal((await boot()).historySnapshot, undefined);
+  assert.equal((await hello(initial.historySnapshot)).runs[0].status, 'running');
+  finish();
+  const current = await waitFor(async () => {
+    const snapshot = await boot();
+    return snapshot.runs[0]?.status === "completed" && snapshot;
+  });
+  assert.equal((await hello(initial.historySnapshot)).runs[0].id, runs[0].id);
+  assert.deepEqual(await hello(current.historySnapshot), { unchanged: true });
+  assert.deepEqual((await hello()).runs, current.runs);
+  const edited = await fetch(service.url + "api/runs/annotations", { method: "POST", headers,
+    body: JSON.stringify({ runId: runs[0].id, expectedRunRevision: 0, note: "after bootstrap" }) });
+  assert.equal(edited.status, 200);
+  const latest = await boot();
+  assert.notDeepEqual(latest.annotations, current.annotations);
+  assert.deepEqual(await hello(current.historySnapshot), { runs: latest.runs, annotations: latest.annotations });
+});
+
 test("occupied service port waits in background and binds after the old host releases it", async (t) => {
   assert.equal(typeof httpService.startServer, "function", "Authenticated plugin service is missing");
   const occupying = createServer();

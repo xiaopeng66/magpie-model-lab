@@ -1,11 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { temporary, startTestServer, waitFor } from './helpers.mjs';
 import { fingerprintGateway, referenceFixture } from './fingerprint-helpers.mjs';
 import { conditionProfile } from '../lib/comparison.mjs';
 import { planRequests } from '../lib/request-plan.mjs';
+import { RunStore } from '../lib/store.mjs';
+import { Runner } from '../lib/runner.mjs';
 
 const targets = ['responses', 'chat'].map(name => ({ modelId: 'fixture/' + name }));
 const options = { kind: 'fingerprint', targets, clientMode: 'match', compareStandard: true, repeat: { count: 2 }, maxTokens: 1024, concurrency: 2 };
@@ -44,8 +47,17 @@ async function fixture(context, catalog = {}) {
     const { runs } = await request('runs');
     return runs.length === count && runs.every(run => !['queued', 'running'].includes(run.status)) && runs;
   }, 30000);
-  return { request, planned, settled, restart, models, upstream, direct, calls, directTransport, planRequests };
+  return { request, planned, settled, restart, models, upstream, direct, calls, directTransport, planRequests, dir: join(root, 'runs') };
 }
+
+test('legacy repeat groups isolate missing models and inconsistent targets without dropping known rounds', async () => {
+  const { repeatedResultGroups } = await import('../ui/experiments.mjs');
+  const entry = { kind: 'candy', id: 'known', model: 'fixture/one', experiment: { repeatCount: 2 } };
+  const legacy = { ...entry, id: 'legacy', model: undefined };
+  const groups = repeatedResultGroups([entry, legacy, { ...entry, id: 'next' }, { ...legacy, id: 'other' }, { ...entry, id: 'different', targetKey: 'inconsistent' }]);
+  assert.deepEqual(groups.map(group => group.runs.map(run => run.id)), [['known', 'next'], ['legacy'], ['other'], ['different']]);
+  assert.equal(repeatedResultGroups([{ ...legacy, experiment: undefined }]), null);
+});
 
 test('result groups, copyable diagnostics and pair labels use verified effective conditions', async () => {
   const { repeatedResultGroups } = await import('../ui/experiments.mjs');
@@ -262,6 +274,101 @@ test('cancelling the waiting control leaves exactly three primary samples at con
   assert.deepEqual(results.map(run => run.status).sort(), ['cancelled', 'completed']);
   assert.deepEqual(calls.map(call => call.client), ['codex', 'codex', 'codex']);
   assert.equal((await request('usage')).knownRequests, 3);
+});
+
+for (const scenario of ['case', 'cleanup', 'damaged']) test(`planned replay cannot dispatch twice after ${scenario}`, async context => {
+  const { request, planned, settled, restart, calls, upstream, dir } = await fixture(context);
+  const input = planned({ kind: 'pelican', targets: targets.slice(0, 1), clientMode: 'standard', compareStandard: false, prompt: 'test' });
+  const first = await request('runs/planned', input);
+  assert.equal(first.status, 201);
+  const [run] = await settled(1);
+  if (scenario === 'cleanup') {
+    assert.deepEqual((await request('runs/cleanup', { mode: 'all' })).removed, [run.id]);
+  } else if (scenario === 'damaged') {
+    const path = join(dir, run.id, 'run.json');
+    const record = JSON.parse(await readFile(path));
+    await writeFile(path, JSON.stringify({ ...record, status: 'unreadable' }));
+  }
+  await restart();
+  const upper = { ...input, operationId: input.operationId.toUpperCase() };
+  const retries = await Promise.all([input, upper, input].map(body => request('runs/planned', body)));
+  if (scenario === 'case') assert.deepEqual(retries.map(result => result.runs?.[0].id), [run.id, run.id, run.id]);
+  else assert.deepEqual(retries.map(result => result.status), [409, 409, 409]);
+  assert.equal((await request('runs/planned', { ...upper, prompt: 'changed' })).status, 409);
+  const fresh = await request('runs/planned', { ...input, operationId: randomUUID() });
+  assert.equal(fresh.status, 201);
+  await settled(scenario === 'case' ? 2 : 1);
+  assert.equal(calls.length + upstream.seen.requests.length, 2);
+  assert.equal((await request('usage')).knownRequests, 2);
+});
+
+test('planned reservation at capacity sends nothing and a failed batch cannot be replayed after restart', async context => {
+  const dir = await temporary(context), store = new RunStore(dir);
+  await store.init();
+  const model = { id: 'fixture/one', name: 'One', provider: 'fixture', providerName: 'Fixture', efforts: [] };
+  let sent = 0;
+  const gateway = { models: async () => [model], generate: async () => { sent++; } };
+  const runner = new Runner({ store, gateway });
+  const body = { kind: 'pelican', prompt: 'Draw a bird', targets: [{ modelId: model.id }], clientMode: 'standard', compareStandard: false };
+  const input = { ...body, planDigest: planRequests(body, [model]).planDigest, operationId: randomUUID() };
+  const file = await store.ensurePlannedOperations(), limit = file.maxBytes;
+  file.maxBytes = 60;
+  await assert.rejects(runner.submitPlanned(input), error => error.status === 413);
+  assert.deepEqual(file.data.operations, {});
+  file.maxBytes = limit;
+  store.save = async () => { throw Error('failed preparation'); };
+  await assert.rejects(runner.submitPlanned(input), /failed preparation/);
+  assert.deepEqual(file.data.operations, { [input.operationId]: true });
+  assert.deepEqual(runner.list(), []);
+  await runner.close();
+  const reopened = new RunStore(dir);
+  await reopened.init();
+  const restored = new Runner({ store: reopened, gateway });
+  try {
+    await assert.rejects(restored.submitPlanned(input), error => error.status === 409);
+    assert.equal(sent, 0);
+  } finally { await restored.close(); }
+});
+
+for (const mode of ['cleanup', 'moved', 'invalid']) test(`legacy manual operation survives ${mode} without a pre-existing receipt`, async context => {
+  const dir = await temporary(context), initial = new RunStore(dir);
+  await initial.init();
+  const operationId = randomUUID().toUpperCase(), id = randomUUID(), token = randomUUID();
+  const record = { id, batchId: id, createdAt: new Date().toISOString(), status: 'completed', model: 'fixture/one',
+    manualOperation: { operationId, count: 1, index: 0, inputDigest: 'a'.repeat(64) } };
+  await initial.save(record);
+  if (mode === 'moved') {
+    initial.purgeDeletion = async () => { throw Error('pause after move'); };
+    await assert.rejects(initial.remove(id, token), /pause after move/);
+  } else if (mode === 'invalid') {
+    await writeFile(join(dir, id, 'run.json'), JSON.stringify({ ...record, status: 'broken', content: 'x'.repeat(300000) }));
+  }
+  const store = new RunStore(dir);
+  await store.init();
+  const runner = new Runner({ store, gateway: {} });
+  const input = { operationId: operationId.toLowerCase(), planDigest: 'b'.repeat(64), clientMode: 'standard', compareStandard: false };
+  if (mode === 'moved') {
+    await assert.rejects(runner.submitPlanned(input), error => error.status === 503);
+    assert.equal(await store.reconcileDeletion(id, token), 'deleted');
+  } else if (mode === 'cleanup') {
+    assert.equal((await runner.plannedStatus({ operationId: input.operationId })).runs[0].id, id);
+    const file = await store.ensurePlannedOperations(), limit = file.maxBytes;
+    file.maxBytes = 60;
+    const failed = await runner.cleanup({ mode: 'all' });
+    assert.deepEqual(failed.removed, []);
+    assert.equal(failed.errors[0].id, id);
+    assert.equal((await store.get(id)).id, id);
+    file.maxBytes = limit;
+    assert.deepEqual((await runner.cleanup({ mode: 'all' })).removed, [id]);
+  }
+  await runner.close();
+  const reopened = new RunStore(dir);
+  await reopened.init();
+  const restored = new Runner({ store: reopened, gateway: {} });
+  try {
+    await assert.rejects(restored.submitPlanned(input), error => error.status === 409);
+    assert.deepEqual(restored.list(), []);
+  } finally { await restored.close(); }
 });
 
 test('manual operations survive response loss and restart without leaking internal metadata', async context => {

@@ -21,6 +21,168 @@ async function setup(t) {
   return { dir, id, store, annotations, runner };
 }
 
+async function setupLimitedCleanup(context, room, protectedLast = false) {
+  const dir = await temporary(context), store = new RunStore(dir), annotations = new Annotations(dir);
+  await store.init(); await annotations.init();
+  const ids = Array.from({ length: 4 }, () => randomUUID()), at = "2026-11-12T00:00:00.000Z";
+  for (const [index, id] of ids.entries()) {
+    await store.save({ id, batchId: ids[0], model: "fixture/one", status: "completed", createdAt: at, finishedAt: at });
+    await annotations.save({ runId: id, expectedRunRevision: 0, note: '备注"\n😀'.repeat(80), protected: protectedLast && index === ids.length - 1 });
+  }
+  const state = annotations.snapshot();
+  const pendingDeletes = Object.fromEntries(ids.slice(0, room).map(id => [id, { token: randomUUID() }]));
+  annotations.file.maxBytes = Buffer.byteLength(JSON.stringify({ ...state, revision: state.revision + 1, pendingDeletes }, null, 2));
+  const runner = new Runner({ store, gateway: {}, annotations });
+  context.after(async () => { await runner.close(); await annotations.close(); });
+  return { dir, ids, store, annotations, runner };
+}
+
+test("retention segments deletion intents at the actual 64 MiB annotation limit", async context => {
+  const annotations = new Annotations(await temporary(context));
+  const ids = Array.from({ length: 10_750 }, () => randomUUID()), at = "2026-11-12T00:00:00.000Z";
+  const note = { protected: false, note: "字".repeat(2_000), revision: 1, updatedAt: at };
+  const { file } = annotations;
+  file.data = { schema: 4, revision: ids.length, byRunId: Object.fromEntries(ids.map(id => [id, note])), pendingDeletes: {} };
+  assert.equal(file.maxBytes, 64 * 1024 * 1024);
+  assert.ok(Buffer.byteLength(file.encode(file.data)) > 63 * 1024 * 1024);
+  assert.throws(() => file.encode({ ...file.data, revision: file.data.revision + 1,
+    pendingDeletes: Object.fromEntries(ids.map(id => [id, { token: id }])) }), { status: 413 });
+  let persisted = {}, intentCommits = 0;
+  file.assertUnchanged = async () => {};
+  file.replace = async (path, value) => {
+    if (path !== file.path) return;
+    persisted = value.pendingDeletes;
+    if (Object.keys(persisted).length) intentCommits++;
+  };
+  const removed = [], store = { records: new Map(ids.map(id => [id, { id, status: "completed", finishedAt: at }])), pending: new Map(),
+    async remove(id, token) { assert.equal(token, persisted[id]?.token); assert.match(token, /^[0-9a-f-]{36}$/i); removed.push(id); },
+    async completeDeletion() {} };
+  const runner = new Runner({ store, annotations, gateway: {}, retentionNow: () => Date.parse("2026-11-20T00:00:00.000Z") });
+  context.after(async () => { await runner.close(); await annotations.close(); });
+  const result = await runner.expireRetention();
+  assert.equal(result.annotationErrors, undefined);
+  assert.deepEqual(result.errors, []);
+  assert.deepEqual(result.removed, ids);
+  assert.deepEqual(removed, ids);
+  assert.ok(intentCommits > 1);
+  assert.deepEqual(annotations.snapshot().byRunId, {});
+  assert.deepEqual(persisted, {});
+});
+
+test("segmented cleanup keeps protected notes and recovers failed removals and leftover receipts on restart", async context => {
+  const { dir, ids, store, annotations, runner } = await setupLimitedCleanup(context, 2, true);
+  const [first, interrupted, later, protectedId] = ids, remove = store.remove.bind(store), complete = store.completeDeletion.bind(store);
+  let firstToken;
+  const seen = [];
+  store.remove = async (id, token) => {
+    const persisted = JSON.parse(await readFile(annotations.file.path, "utf8"));
+    assert.equal(persisted.pendingDeletes[id]?.token, token);
+    assert.match(token, /^[0-9a-f-]{36}$/i);
+    seen.push(Object.keys(persisted.pendingDeletes));
+    if (id === first) firstToken = token;
+    return remove(id, token);
+  };
+  const writeReceipt = store.writeDeletionReceipt.bind(store);
+  store.writeDeletionReceipt = async (id, token, phase, directoryId) => {
+    if (id === interrupted && phase === "moved") throw new Error("interrupted second deletion");
+    return writeReceipt(id, token, phase, directoryId);
+  };
+  store.completeDeletion = async token => {
+    if (token === firstToken) throw new Error("interrupted receipt cleanup");
+    return complete(token);
+  };
+  const emitted = [];
+  runner.subscribe(event => { if (event.type === "removed") emitted.push(event.ids); });
+  const result = await runner.cleanup({ mode: "batch", batchId: first, runIds: ids });
+  assert.deepEqual(result.removed, [first, later]);
+  assert.deepEqual(result.errors, [{ id: interrupted, error: "interrupted second deletion" }]);
+  assert.deepEqual(result.receiptErrors, ["interrupted receipt cleanup"]);
+  assert.equal(result.skippedProtected, 1);
+  assert.deepEqual(seen, [[first, interrupted], [first, interrupted], [interrupted, later]]);
+  assert.deepEqual(emitted, [[first, later]]);
+  assert.equal(annotations.detail(first).annotation, null);
+  assert.ok(annotations.detail(interrupted).annotation?.note);
+  assert.equal(annotations.isProtected(protectedId), true);
+  assert.deepEqual(Object.keys(annotations.snapshot().pendingDeletes), [interrupted]);
+  assert.equal((await store.readDeletionReceipt(firstToken)).phase, "purged");
+  await runner.close(); await annotations.close();
+
+  const reopened = new RunStore(dir); await reopened.init();
+  const restored = new Annotations(dir); await restored.init();
+  context.after(() => restored.close());
+  assert.deepEqual(await restored.reconcileOrphanRemovals(reopened), { removed: [interrupted] });
+  assert.deepEqual(await reopened.deletionReceipts(), []);
+  assert.deepEqual(restored.snapshot().pendingDeletes, {});
+  assert.equal(restored.detail(interrupted).annotation, null);
+  assert.equal(restored.isProtected(protectedId), true);
+  assert.ok(await reopened.get(protectedId));
+});
+
+test("a failed later intent write reports partial cleanup and leaves the rejected segment intact", async context => {
+  const { ids, store, annotations, runner } = await setupLimitedCleanup(context, 1);
+  const [first, rejected, ...rest] = ids, replace = annotations.file.replace.bind(annotations.file), emitted = [];
+  annotations.file.replace = async (path, value, verifyCurrent) => {
+    if (path === annotations.file.path && value.pendingDeletes[rejected]) throw new Error("interrupted later intent write");
+    return replace(path, value, verifyCurrent);
+  };
+  runner.subscribe(event => { if (event.type === "removed") emitted.push(event.ids); });
+  const result = await runner.cleanup({ mode: "all" });
+  assert.deepEqual(result.removed, [first]);
+  assert.deepEqual(emitted, [[first]]);
+  assert.deepEqual(result.errors, []);
+  assert.equal(result.annotationErrors.length, 1);
+  assert.match(result.annotationErrors[0], /interrupted later intent write/);
+  assert.deepEqual(await store.deletionReceipts(), []);
+  assert.deepEqual(annotations.snapshot().pendingDeletes, {});
+  assert.equal(annotations.detail(first).annotation, null);
+  for (const id of [rejected, ...rest]) {
+    assert.ok(await store.get(id));
+    assert.ok(annotations.detail(id).annotation?.note);
+  }
+});
+
+test("cleanup retains all records without pausing annotation writes when even one intent exceeds capacity", async context => {
+  const { ids, store, annotations, runner } = await setupLimitedCleanup(context, 0);
+  const before = await readFile(annotations.file.path, "utf8");
+  const result = await runner.cleanup({ mode: "all" });
+  assert.deepEqual(result.removed, []);
+  assert.equal(result.annotationErrors.length, 1);
+  assert.match(result.annotationErrors[0], /总大小/);
+  assert.equal(annotations.recoveryError, "");
+  assert.deepEqual(await store.deletionReceipts(), []);
+  assert.equal(await readFile(annotations.file.path, "utf8"), before);
+  for (const id of ids) assert.ok(await store.get(id));
+});
+
+test("cleanup reuses an existing intent to free space when a new one cannot fit", async context => {
+  const { ids, store, annotations, runner } = await setupLimitedCleanup(context, 1);
+  const last = ids.at(-1), before = await annotations.prepareOrphanRemoval([last]);
+  const remove = store.remove.bind(store);
+  store.remove = async (id, token) => {
+    if (id === last) assert.equal(token, before[last]);
+    return remove(id, token);
+  };
+  const result = await runner.cleanup({ mode: "all" });
+  assert.equal(result.annotationErrors, undefined);
+  assert.deepEqual(result.errors, []);
+  assert.deepEqual(result.removed, [last, ...ids.slice(0, -1)]);
+  assert.deepEqual(await store.deletionReceipts(), []);
+});
+
+test("cleanup verifies that a reused intent is still on disk before removing its record", async context => {
+  const { ids, store, annotations, runner } = await setupLimitedCleanup(context, 1);
+  await annotations.prepareOrphanRemoval([ids.at(-1)]);
+  const changed = annotations.snapshot();
+  changed.pendingDeletes = {};
+  await writeFile(annotations.file.path, JSON.stringify(changed, null, 2));
+  const result = await runner.cleanup({ mode: "all" });
+  assert.deepEqual(result.removed, []);
+  assert.deepEqual(result.errors, []);
+  assert.match(result.annotationErrors?.[0] || "", /服务外发生变化/);
+  assert.deepEqual(await store.deletionReceipts(), []);
+  for (const id of ids) assert.ok(await store.get(id));
+});
+
 test("failed final annotation commit is recovered after the record directory is gone", async t => {
   const { dir, id, store, annotations, runner } = await setup(t);
   const replace = annotations.file.replace.bind(annotations.file);

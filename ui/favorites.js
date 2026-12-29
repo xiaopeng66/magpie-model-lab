@@ -1,6 +1,6 @@
 /* Shared favorites use the same saved runs and preview components as the test pages. */
 "use strict";
-globalThis.createFavoritesUI = function ({ $, node, text, button, iconButton, api, models, runs, modelLabel, active, makeUsage, renderUsage, mount, openResultDetail, confirmAction, isVisible, initialKind, rememberView, accountLabel = () => '', normalizeTarget, onAccountTarget, parseTimeoutSeconds, nonnegativeInteger, API_LABELS, resolveApi, apiSelectionText, CLIENT_LABELS, ROUTE_LABELS, chooseClient, clientText, planRequests }) {
+globalThis.createFavoritesUI = function ({ $, node, text, button, iconButton, api, models, runs, modelLabel, active, makeUsage, renderUsage, mount, openResultDetail, confirmAction, isVisible, initialKind, rememberView, accountLabel = () => '', normalizeTarget, onAccountTarget, parseTimeoutSeconds, nonnegativeInteger, API_LABELS, resolveApi, apiSelectionText, CLIENT_LABELS, ROUTE_LABELS, chooseClient, clientText, planRequests, accountMismatch, candyVerdict, candyVerdictLabel, readGrade, savedPath }) {
   let clientPlans = false;
   const apiChoices = Object.entries(API_LABELS);
   const limitHint = '输出上限填 0 时 Messages 请求 max_tokens=64000；Responses／Chat／Gemini 由上游决定；生成超时填 0 不设插件侧超时。';
@@ -71,8 +71,12 @@ globalThis.createFavoritesUI = function ({ $, node, text, button, iconButton, ap
     focused?.scrollIntoView?.({ block: "nearest" });
   }
   addEventListener("resize", updateModelNames);
-  const verdictOf = run => run.status === "completed" ? run.candy?.verdict || "review" : "incomplete";
-  const verdictLabel = run => active(run) ? run.status === "running" ? "生成中" : "排队中" : ({ match: "答案 21", mismatch: `答案 ${run.candy?.answer}`, review: "待复核", incomplete: ({ error: "请求失败", cancelled: "已取消", interrupted: "已中断", truncated: "已截断" })[run.status] || "未完成" })[verdictOf(run)];
+  function verdictLabel(run) {
+    if (active(run)) return run.status === 'running' ? '生成中' : '排队中';
+    const grade = readGrade(run);
+    if (run.status === 'completed' && grade?.answer != null) return `答案 ${grade.answer}${accountMismatch(run) ? ` · ${candyVerdictLabel(run)}` : ''}`;
+    return candyVerdictLabel(run);
+  }
   const planOf = favorite => state.plans.find(plan => plan.favoriteIds[0] === favorite.id && plan.kinds[0] === kind);
   const phaseLabel = { waiting: "待运行", paused: "已暂停", missed: "已错过", skipped: "已跳过", started: "结果已清理", error: "请求失败" };
   function animationTarget(slots, now = Date.now()) {
@@ -83,7 +87,7 @@ globalThis.createFavoritesUI = function ({ $, node, text, button, iconButton, ap
     return (plan?.today?.slots || []).map(slot => {
       const candidate = (slot.runId ? runs.get(slot.runId) : null) || indexed.get(slot.key);
       const run = candidate?.favoriteId === favorite.id && candidate.kind === kind ? candidate : null;
-      return { ...slot, run, verdict: run ? active(run) ? run.status : verdictOf(run) : slot.state,
+      return { ...slot, run, verdict: run ? active(run) ? run.status : candyVerdict(run) : slot.state,
         labelText: `${slot.label} · ${run ? [verdictLabel(run), clientText(run), API_LABELS[run.api]].filter(Boolean).join(' · ') : phaseLabel[slot.state] || "待运行"}${slot.reason ? ` · ${slot.reason}` : ""}` };
     });
   }
@@ -220,10 +224,21 @@ globalThis.createFavoritesUI = function ({ $, node, text, button, iconButton, ap
       typeof plan.enabled === "boolean" && Array.isArray(plan.days) && plan.days.length && plan.timeZone &&
       (plan.mode === "times" ? Array.isArray(plan.times) && plan.times.length : plan.mode === "interval" && Number.isSafeInteger(plan.intervalMinutes));
   }
+  const scheduleValues = values => [...new Set(values)].sort();
+  function planWriteBaseline(plan) {
+    return { id: plan.id, revision: plan.revision, name: plan.name, favoriteIds: [...plan.favoriteIds], kinds: [...plan.kinds], mode: plan.mode,
+      times: scheduleValues(plan.times), intervalMinutes: plan.intervalMinutes, start: plan.start, end: plan.end, allDay: plan.allDay,
+      days: scheduleValues(plan.days), timeZone: plan.timeZone, enabled: plan.enabled, resumeAfter: plan.resumeAfter ?? null };
+  }
+  function favoriteWriteBaseline(favorite) {
+    return { modelId: favorite.modelId, targetKey: favorite.targetKey, account: favorite.account, effort: favorite.effort, maxTokens: favorite.maxTokens,
+      timeoutMs: favorite.timeoutMs, prompt: favorite.prompt, generationApis: favorite.generationApis, clientModes: favorite.clientModes ?? null,
+      concurrency: favorite.concurrency, fingerprint: favorite.fingerprint };
+  }
   function matchesPlan(plan, expected) {
     if (!validPlan(plan) || (expected.id && plan.id !== expected.id) || plan.enabled !== expected.enabled) return false;
     if (!expected.mode) return true;
-    const sameValues = (first, second) => JSON.stringify([...first].sort()) === JSON.stringify([...second].sort());
+    const sameValues = (first, second) => JSON.stringify(scheduleValues(first)) === JSON.stringify(scheduleValues(second));
     if (plan.mode !== expected.mode || plan.timeZone !== expected.timeZone || !sameValues(plan.days, expected.days)) return false;
     if (plan.mode === "times") return sameValues(plan.times, expected.times);
     return plan.intervalMinutes === expected.intervalMinutes && plan.allDay === expected.allDay &&
@@ -270,7 +285,10 @@ globalThis.createFavoritesUI = function ({ $, node, text, button, iconButton, ap
       let committed, failure;
       if (!checkOnly) {
         try {
-          const reply = body ? await post("api/schedules/save", body) : await post("api/schedules/remove", { id: prior.id });
+          const expectedPlan = prior ? planWriteBaseline(prior) : null;
+          const payload = body ? { ...body, ...(expectedPlan ? { expectedPlan } : {}), ...(body.parameters ? { expectedFavorite: favoriteWriteBaseline(favorite) } : {}) }
+            : { id: prior.id, expectedPlan };
+          const reply = body ? await post("api/schedules/save", payload) : await post("api/schedules/remove", payload);
           if (body ? !matchesPlan(reply?.plan, body) || reply.plan.favoriteIds[0] !== favorite.id || reply.plan.kinds[0] !== targetKind
               : reply?.removed !== prior.id) throw new Error("未能核对计划回执，请刷新后核对。");
           committed = body ? { plan: reply.plan } : { removed: prior.id };
@@ -347,7 +365,8 @@ globalThis.createFavoritesUI = function ({ $, node, text, button, iconButton, ap
     return { root, heading, ratio, summary, schedule, bars, exceptions, foot, date, stateLabel, slots: new Map() };
   }
   function updateCandyCard(card, favorite, plan, slots, current) {
-    const records = slots.map(slot => slot.run).filter(Boolean), match = records.filter(run => verdictOf(run) === "match").length, mismatch = records.filter(run => verdictOf(run) === "mismatch").length;
+    const records = slots.map(slot => slot.run).filter(Boolean), match = slots.filter(slot => slot.verdict === 'match').length, mismatch = slots.filter(slot => slot.verdict === 'mismatch').length;
+    const excluded = records.filter(accountMismatch).length;
     const failedSlots = slots.filter(slot => !slot.run && slot.state === 'error').length;
     const failures = records.filter(run => run.status === 'error').length + failedSlots;
     const cancelled = records.filter(run => run.status === 'cancelled').length;
@@ -358,7 +377,7 @@ globalThis.createFavoritesUI = function ({ $, node, text, button, iconButton, ap
     text(ratio, match + mismatch ? `${Math.round(match / (match + mismatch) * 100)}%` : working ? verdictLabel(working) : "—");
     ratio.className = "candy-ratio" + (!match && !mismatch && working ? " candy-progress-label" : "");
     text(summary, match + mismatch ? `${match} / ${match + mismatch} 个可判定结果` : working ? "" : records.length || failedSlots ? "暂无可判定结果" : empty); schedule.update(plan, favorite); card.heading.update(favorite);
-    text(card.exceptions, `请求失败 ${failures} · 中断 ${records.filter(run => run.status === "interrupted").length}${cancelled ? ` · 已取消 ${cancelled}` : ''}`);
+    text(card.exceptions, `请求失败 ${failures} · 中断 ${records.filter(run => run.status === "interrupted").length}${cancelled ? ` · 已取消 ${cancelled}` : ''}${excluded ? ` · 账号不符 ${excluded}（不计入命中率）` : ''}`);
     const hourly = slots.length === 24 && slots.every((slot, index) => slot.label === `${String(index).padStart(2, "0")}:00`), now = Date.now();
     bars.dataset.empty = String(!slots.length); card.exceptions.dataset.empty = String(!records.length && !failedSlots); card.foot.dataset.empty = String(!plan?.today && !records.length && !failedSlots);
     for (const [key, entry] of card.slots) if (!slots.some(slot => slot.key === key)) { entry.bar.remove(); card.slots.delete(key); }
@@ -505,8 +524,9 @@ globalThis.createFavoritesUI = function ({ $, node, text, button, iconButton, ap
     const retry = button("重试读取", () => read(true)); retry.hidden = true;
     let readVersion = 0;
     const sharing = check("分享时隐藏账号与本机路径", false, () => read());
+    const excluded = group.runs.filter(accountMismatch).length;
     content.append(node("h3", "detail-name", `${group.date} · ${type}${group.source === "automatic" ? "每日批次" : "批次"}`),
-      node("p", "help", `${group.modelIds.length} 个模型 · ${group.runs.length} 份结果`), sharing.row,
+      node("p", "help", `${group.modelIds.length} 个模型 · ${group.runs.length} 份结果${excluded ? ` · 账号不符 ${excluded} 份，保留原始回答，不计入命中率` : ''}`), sharing.row,
       node("p", "help", "分享导出仍包含提示词、模型回复和错误内容，发送前请检查正文中的私人信息。"), source, retry);
     const options = () => sharing.control.checked ? { shareMode: true } : {};
     const copy = editorAction("复制 JSON", async copyVersion => {
@@ -516,6 +536,10 @@ globalThis.createFavoritesUI = function ({ $, node, text, button, iconButton, ap
         if (copyVersion === drawerVersion) status("已复制 JSON", true, "success");
       } catch {
         if (copyVersion !== drawerVersion) return;
+        const focused = document.activeElement;
+        if (focused && focused !== document.body && focused !== $("drawer-title") && focused !== copy) {
+          status("复制失败，请手动复制 JSON", true, "note"); return;
+        }
         source.focus(); source.select(); status("请复制选中的 JSON", true, "note");
       }
     }, "primary", item => item === sharing.control || item === download);
@@ -525,7 +549,9 @@ globalThis.createFavoritesUI = function ({ $, node, text, button, iconButton, ap
       const result = await queueBatchExport(() => group.source === "automatic"
         ? post("api/batches/save", { runIds: group.runs.map(run => run.id), ...saveOptions })
         : post(`api/batches/${encodeURIComponent(group.id)}/save`, saveOptions));
-      if (saveVersion === drawerVersion) status(result.cancelled ? "已取消保存" : `已保存 JSON · ${result.path}`, true, result.cancelled ? "note" : "success");
+      if (saveVersion !== drawerVersion) return;
+      const path = savedPath(result);
+      status(path ? `已保存 JSON · ${path}` : "已取消保存", true, path ? "success" : "note");
     }, "quiet");
     copy.disabled = download.disabled = true;
     $("drawer-tools").append(copy);
@@ -750,7 +776,8 @@ globalThis.createFavoritesUI = function ({ $, node, text, button, iconButton, ap
   }
 
   function manageEditor(draft, restore) {
-    draft ||= { favorites: structuredClone(state.favorites), baseline: structuredClone(state.favorites), concurrency: String(state.concurrency), initialConcurrency: state.concurrency, parameterInputs: {}, shown: 30, scrollTop: 0 };
+    draft ||= { favorites: structuredClone(state.favorites), baseline: structuredClone(state.favorites), plans: structuredClone(state.plans),
+      concurrency: String(state.concurrency), initialConcurrency: state.concurrency, parameterInputs: {}, shown: 30, scrollTop: 0 };
     const content = openDrawer("管理自动测试模型", $("favorite-manage")), list = node("div", "manager-list");
     const limit = field("自动请求并行数", "number", draft.concurrency); limit.control.min = "0"; limit.control.setAttribute("aria-label", "自动请求并行数");
     const section = node("section", "compact-limit"), caption = node("div"); caption.append(node("h3", "", "并行设置"), node("p", "help", "0 = 不设并行上限")); section.append(caption, limit.row);
@@ -763,6 +790,11 @@ globalThis.createFavoritesUI = function ({ $, node, text, button, iconButton, ap
       if (!validate()) return;
       const request = { edits: edited().map(favorite => ({ id: favorite.id, modelId: favorite.modelId, ...parameterPatch(parameterValues(favorite)) })),
         removeIds: removed().map(favorite => favorite.id), concurrency: nonnegativeInteger(limit.control.value) };
+      const affectedIds = [...new Set([...request.edits.map(edit => edit.id), ...request.removeIds])].sort();
+      request.expected = { concurrency: draft.initialConcurrency, favorites: affectedIds.map(id => {
+        const favorite = draft.baseline.find(item => item.id === id);
+        return { id, value: favoriteWriteBaseline(favorite), plans: draft.plans.filter(plan => plan.favoriteIds.includes(id)).map(planWriteBaseline).sort((a, b) => a.id.localeCompare(b.id)) };
+      }) };
       const previous = !request.edits.length && !request.removeIds.length && request.concurrency === draft.initialConcurrency && draft.recheck;
       const result = await submitManagement(draft, previous || request);
       if (version !== drawerVersion) return;
@@ -934,7 +966,7 @@ globalThis.createFavoritesUI = function ({ $, node, text, button, iconButton, ap
           ...(parametersChanged(readParameters(), baseline) ? { ...parameterPatch(readParameters()), api: requestApi.control.value } : {}),
           ...(clientChanged() ? { clientMode: client.control.value || null } : {}),
         } } : {}),
-        mode: mode.control.value, times: mode.control.value === "times" ? readTimes() : plan?.times || ["09:00"],
+        mode: mode.control.value, times: mode.control.value === "times" ? readTimes() : scheduleValues(plan?.times || ["09:00"]),
         ...(mode.control.value === "interval" ? { intervalMinutes: nonnegativeInteger(interval.control.value), allDay: allDay.control.checked,
           ...(allDay.control.checked ? {} : { start: start.control.value, end: end.control.value }) } : {}),
         days: [...weekdays], timeZone: zone.control.value.trim(), enabled: enable.control.checked });

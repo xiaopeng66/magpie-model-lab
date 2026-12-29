@@ -8,6 +8,33 @@ import { failureInfo } from "../lib/diagnostics.mjs";
 import { summary } from "../lib/result.mjs";
 import { temporary, fakeGateway, startTestServer } from "./helpers.mjs";
 
+test('invalid UTF-8 in small and large active records is never repaired over original bytes', async context => {
+  const dir = await temporary(context), store = new RunStore(dir), originals = new Map();
+  const healthy = { id: randomUUID(), createdAt: new Date().toISOString(), status: 'completed', content: '中文\uFFFD' };
+  await mkdir(join(dir, healthy.id));
+  const path = join(dir, healthy.id, 'run.json');
+  await writeFile(path, JSON.stringify(healthy));
+  for (const size of [0, 256 * 1024]) {
+    const id = randomUUID(), file = join(dir, id, 'run.json');
+    const bytes = Buffer.from(JSON.stringify({ ...healthy, id, status: 'running', content: 'UNIQUE_BODY' + 'x'.repeat(size) }));
+    bytes[bytes.indexOf('UNIQUE_BODY')] = 0xff;
+    originals.set(file, bytes);
+    await mkdir(join(dir, id));
+    await writeFile(file, bytes);
+  }
+  assert.deepEqual(await store.init(), { interrupted: 0, unreadable: 2 });
+  for (const [file, bytes] of originals) assert.deepEqual(await readFile(file), bytes);
+  assert.deepEqual(store.list().map(run => run.id), [healthy.id]);
+  assert.equal((await store.get(healthy.id)).content, healthy.content);
+  assert.equal(store.getSync(healthy.id).content, healthy.content);
+  const damaged = await readFile(path);
+  damaged[damaged.indexOf('中文')] = 0xff;
+  await writeFile(path, damaged);
+  await assert.rejects(store.get(healthy.id), error => error.status === 502);
+  assert.throws(() => store.getSync(healthy.id), error => error.status === 502);
+  assert.deepEqual(await readFile(path), damaged);
+});
+
 test("A100-002: malformed optional samples are isolated without breaking healthy list, bootstrap or detail", async t => {
   const dir = await temporary(t), healthy = { id: randomUUID(), status: "completed", createdAt: new Date().toISOString(), kind: "candy", content: "最终答案：21" };
   const records = [healthy, ...[{ damaged: true }, [null], ["bad"], [{ error: {} }]].map(samples => ({ ...healthy, id: randomUUID(), samples }))];

@@ -7,10 +7,12 @@ import { occurrence, Scheduler } from '../lib/scheduler.mjs';
 import { Favorites } from '../lib/favorites.mjs';
 import { DEFAULT_QUEUE, accountScope } from '../lib/queue-policy.mjs';
 import { randomUUID } from 'node:crypto';
-import { waitFor } from './helpers.mjs';
+import { waitFor, writeFavoriteBaseline, writeManagementBaseline, writePlanBaseline } from './helpers.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 const transfer = await import('../lib/config-transfer.mjs').catch(() => ({}));
 async function setup(t) { const environment = await enhancementSetup(t);assert.equal(typeof transfer.ConfigTransfer,'function','Missing safe configuration transfer');const config=new transfer.ConfigTransfer({...environment});return {...environment,config}; }
+const savePlanUpdate = (favorites, plan, patch) => favorites.savePlan({ ...plan, ...patch, expectedPlan: writePlanBaseline(plan),
+  ...(patch.parameters ? { expectedFavorite: writeFavoriteBaseline(favorites.state.favorites.find(item => item.id === plan.favoriteIds[0])) } : {}) });
 function directAvailability(runner) {
   let available = true;
   runner.gateway.directTransport = {
@@ -19,6 +21,48 @@ function directAvailability(runner) {
   };
   return value => { available = value; };
 }
+
+test('a non-string plan reference cannot reuse another plan choice during import', async context => {
+  const { favorites, config } = await setup(context);
+  const favorite = await favorites.save({ modelId: 'fixture/one' });
+  for (const kind of ['candy', 'pelican']) await favorites.savePlan({ favoriteIds: [favorite.id], kinds: [kind], enabled: true });
+  const before = structuredClone(favorites.state), document = config.export();
+  const [first, second] = document.payload.plans;
+  const choices = { plans: { [first.sourceRef]: 'overwrite', [second.sourceRef]: 'skip' } };
+  const preview = await config.preview({ document, choices });
+  assert.deepEqual(preview.pausedPlans, [{ sourceRef: first.favoriteRef, kind: first.kind }]);
+  second.sourceRef = [first.sourceRef];
+  document.digest = transfer.configDigest(document.payload);
+  await assert.rejects(config.preview({ document, choices }), error => error.status === 400);
+  assert.equal(config.tokens.size, 1);
+  assert.deepEqual(favorites.state, before);
+});
+
+test('invalid plan fields report a configuration error before coercion', async context => {
+  const { favorites, config } = await setup(context);
+  const favorite = await favorites.save({ modelId: 'fixture/one' });
+  await favorites.savePlan({ favoriteIds: [favorite.id], kinds: ['candy'], enabled: true });
+  for (const field of ['kind', 'favoriteRef']) {
+    const document = config.export();
+    document.payload.plans[0][field] = { toString: null };
+    document.digest = transfer.configDigest(document.payload);
+    await assert.rejects(config.preview({ document }), error => error.status === 400);
+  }
+  assert.equal(config.tokens.size, 0);
+});
+
+test('duplicate imported targets conflict only after an earlier target has been resolved', async context => {
+  const { favorites, config } = await setup(context);
+  await favorites.save({ modelId: 'fixture/one' });
+  const document = config.export(), first = document.payload.favorites[0];
+  document.payload.favorites.push({ ...first, sourceRef: 'target-2' });
+  document.digest = transfer.configDigest(document.payload);
+  for (const action of ['keep', 'overwrite', 'skip']) {
+    const preview = await config.preview({ document, choices: { targets: { [first.sourceRef]: action } } });
+    assert.deepEqual(preview.unresolved.map(item => item.code), action === 'skip' ? [] : ['duplicate_target']);
+    assert.equal(Boolean(preview.token), action === 'skip');
+  }
+});
 
 test('merge is only a preset operation and cannot silently replace other local settings', async context => {
   const { config, settings } = await setup(context);
@@ -71,7 +115,7 @@ test('a client edit after reload cannot retry a claimed minute that has no resul
   await restored.init();
   const resumed = new Scheduler(restored, before);
   context.after(async () => { await resumed.close(); await restored.close(); });
-  const edited = await restored.savePlan({ id: plan.id, parameters: { clientMode: 'standard' } });
+  const edited = await savePlanUpdate(restored, plan, { parameters: { clientMode: 'standard' } });
   await resumed.tick(due);
   assert.deepEqual(restored.state.claims, favorites.state.claims);
   assert.equal(edited.revision, plan.revision);
@@ -87,10 +131,12 @@ test('import and resume retain a failed slot when only the client policy changes
   const { favorites, config, runner, seen } = await setup(context), setDirect = directAvailability(runner);
   const favorite = await favorites.save({ modelId: 'fixture/one' });
   const due = new Date(Math.floor(Date.now() / 60000) * 60000);
+  const clock = context.mock.method(Date, 'now', () => due.getTime() - 60000);
   const plan = await favorites.savePlan({ favoriteIds: [favorite.id], kinds: ['pelican'], enabled: true,
     days: [due.getUTCDay()], timeZone: 'UTC', times: [due.toISOString().slice(11, 16)] });
+  clock.mock.restore();
   const document = config.export();
-  await favorites.savePlan({ id: plan.id, parameters: { clientMode: 'codex' } });
+  await savePlanUpdate(favorites, plan, { parameters: { clientMode: 'codex' } });
   setDirect(false);
   const scheduler = new Scheduler(favorites, () => new Date(due.getTime() - 60000));
   await scheduler.tick(due);
@@ -103,7 +149,7 @@ test('import and resume retain a failed slot when only the client policy changes
   await config.apply({ token: preview.token, confirm: true });
   assert.equal(favorites.state.plans[0].enabled, false);
   assert.deepEqual(slot(), failed);
-  const resumed = await favorites.savePlan({ id: plan.id, enabled: true });
+  const resumed = await savePlanUpdate(favorites, favorites.state.plans.find(item => item.id === plan.id), { enabled: true });
   assert.deepEqual(slot(), failed);
   assert.equal(occurrence(resumed, due), null);
   assert.equal(seen.length, 0);
@@ -132,10 +178,10 @@ test('import distinguishes calendar edits from a label change or reordered weekd
   assert.equal(seen.length, 0);
 });
 
-test('overwriting a schedule prunes watermarks from its prior revision', async context => {
+test('overwriting a schedule carries its watermark to the new revision', async context => {
   const { favorites, config } = await setup(context);
   const favorite = await favorites.save({ modelId: 'fixture/one' });
-  const at = new Date(Math.floor(Date.now() / 60000) * 60000), time = at.toISOString().slice(11, 16);
+  const at = new Date((Math.floor(Date.now() / 60000) + 1) * 60000), time = at.toISOString().slice(11, 16);
   const plan = await favorites.savePlan({ favoriteIds: [favorite.id], kinds: ['candy'], enabled: true, days: [at.getUTCDay()], timeZone: 'UTC', times: [time] });
   const key = `${plan.id}:${plan.revision}:${at.toISOString().slice(0, 10)}:${time}`;
   assert.equal((await favorites.claim([{ key, at: at.toISOString(), plan }], at.toISOString())).length, 1);
@@ -146,7 +192,7 @@ test('overwriting a schedule prunes watermarks from its prior revision', async c
   const preview = await config.preview({ document, choices: { plans: { [document.payload.plans[0].sourceRef]: 'overwrite' } } });
   await config.apply({ token: preview.token, confirm: true });
   assert.equal(favorites.state.plans[0].revision, plan.revision + 1);
-  assert.deepEqual(favorites.state.claimWatermarks, []);
+  assert.deepEqual(favorites.state.claimWatermarks, [{ planId: plan.id, revision: plan.revision + 1, at: at.toISOString() }]);
 });
 
 test('overwriting one kind of favorite parameters only pauses schedules that use them', async t => {
@@ -176,7 +222,7 @@ test('client policy is optional, scoped per plan, and only full overwrite remove
   const plan = await favorites.savePlan({ favoriteIds: [favorite.id], kinds: ['pelican'], enabled: true });
   const candy = await favorites.savePlan({ favoriteIds: [favorite.id], kinds: ['candy'], enabled: true });
   const legacy = config.export();
-  const edited = await favorites.savePlan({ ...plan, parameters: { clientMode: 'codex' } });
+  const edited = await savePlanUpdate(favorites, plan, { parameters: { clientMode: 'codex' } });
   setDirect(false);
   assert.equal(edited.revision, plan.revision);
   await favorites.save({ id: favorite.id, modelId: favorite.modelId, effort: '' });
@@ -260,24 +306,31 @@ test('import keeps untouched local plans, pauses affected/new plans, keeps claim
   assert.equal(favorites.state.plans.find(p=>p.id===pb.id).enabled,true);
   assert.equal(favorites.state.claims[0].key,'local-claim');
   assert.ok(favorites.state.plans.find(p=>p.id===pa.id).resumeAfter);
-  const resumed=await favorites.savePlan({...favorites.state.plans.find(p=>p.id===pa.id),enabled:true});
+  const resumed=await savePlanUpdate(favorites, favorites.state.plans.find(p=>p.id===pa.id), { enabled: true });
   assert.equal(occurrence({...resumed,mode:'times',times:[new Intl.DateTimeFormat('en-GB',{timeZone:resumed.timeZone,hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(new Date())],days:[0,1,2,3,4,5,6]},new Date()),null);
   await assert.rejects(config.apply({token:preview.token,confirm:true}),/预览|token/);
 });
 
-test('a conflicting import does not skip an unrelated plan before the first tick of the minute', async context => {
+for (const conflict of [false, true]) test(`a ${conflict ? 'conflicting' : 'successful'} import does not skip an unrelated plan before the first tick of the minute`, async context => {
   const { config, settings, favorites } = await setup(context);
+  let now = Date.parse('2026-12-28T09:59:59Z');
+  context.mock.method(Date, 'now', () => now);
   const favorite = await favorites.save({ modelId: 'fixture/one' });
   const plan = await favorites.savePlan({ favoriteIds: [favorite.id], kinds: ['candy'], enabled: true, days: [1], times: ['10:00'], timeZone: 'UTC' });
-  let now = Date.parse('2026-12-28T09:59:59Z');
   config.now = () => now;
   config.scheduler = new Scheduler(favorites, () => new Date(now));
   const claimed = [];
   context.mock.method(favorites, 'claim', async due => { claimed.push(...due.map(item => item.plan.id)); return []; });
-  const preview = await config.preview({ document: config.export() });
-  await settings.save({ expectedRevision: settings.snapshot().revision, patch: { progressNotice: { enabled: false } } });
+  const document = config.export();
+  document.payload.settings.progressNotice.enabled = false;
+  document.digest = transfer.configDigest(document.payload);
+  const preview = await config.preview({ document, choices: { settings: { progressNotice: 'overwrite' } } });
+  assert.deepEqual(preview.pausedPlanIds, []);
+  if (conflict) await settings.save({ expectedRevision: settings.snapshot().revision, patch: { progressNotice: { enabled: false } } });
   now += 2000;
-  await assert.rejects(config.apply({ token: preview.token, confirm: true }), error => error.status === 409);
+  const applying = config.apply({ token: preview.token, confirm: true });
+  if (conflict) await assert.rejects(applying, error => error.status === 409);
+  else assert.equal((await applying).applied, true);
   await config.scheduler.tick();
   await config.scheduler.tick();
   assert.deepEqual(claimed, [plan.id]);
@@ -365,8 +418,9 @@ test('closing drains an accepted import that is waiting for an earlier favorite 
 for (const { name, preparation, save } of [
   { name: 'favorite save', preparation: 'models', save: ({ favorites }) => favorites.save({ modelId: 'fixture/two', maxTokens: 2400 }) },
   { name: 'pinned account validation', preparation: 'assertAccount', save: ({ favorites }) => favorites.save({ modelId: 'fixture/two', account: { mode: 'pinned', id: 'a' }, maxTokens: 2400 }) },
-  { name: 'favorite management', preparation: 'models', save: ({ favorites, favorite }) => favorites.manage({ edits: [{ id: favorite.id, modelId: favorite.modelId, maxTokens: 2400 }] }) },
-  { name: 'plan parameter save', preparation: 'models', save: ({ favorites, plan }) => favorites.savePlan({ ...plan, times: ['10:00'], parameters: { maxTokens: 2400 } }) },
+  { name: 'favorite management', preparation: 'models', save: ({ favorites, favorite }) => favorites.manage({ edits: [{ id: favorite.id, modelId: favorite.modelId, maxTokens: 2400 }],
+    expected: writeManagementBaseline(favorites.state, [favorite.id]) }) },
+  { name: 'plan parameter save', preparation: 'models', save: ({ favorites, plan }) => savePlanUpdate(favorites, plan, { times: ['10:00'], parameters: { maxTokens: 2400 } }) },
 ]) test(`configuration maintenance waits for accepted ${name} before rejecting a stale preview`, async t => {
   const env = await setup(t), { favorites, runner, gateway, config, dir, seen } = env;
   const favorite = await favorites.save({ modelId: 'fixture/one' });
@@ -374,7 +428,7 @@ for (const { name, preparation, save } of [
   const preview = await config.preview({ document: config.export() });
   const settingsBefore = await readFile(join(dir, '.settings/state.json'));
   let release, entered = false; const gate = new Promise(resolve => { release = resolve; });
-  const original = gateway[preparation]; runner.catalogAt = 0;
+  const original = gateway[preparation]; runner.catalogAt = -Infinity;
   t.mock.method(gateway, preparation, async function (...args) { entered = true; await gate; return original.apply(this, args); });
   const saving = save({ ...env, favorite, plan }).then(value => ({ value }), error => ({ error }));
   try {
@@ -429,6 +483,21 @@ test('unresolved and concurrently invalidated imports leave no stray retention p
   choices.targets = { 'target-1': 'skip' };
   await assert.rejects(config.preview({ document, choices }), error => error.status === 409);
   assert.equal(runner.retentionPreviews.tokens.size, 0);
+});
+
+test('a calendar rollback cannot extend an import confirmation past five elapsed minutes', async context => {
+  const { config, settings } = await setup(context);
+  let wall = Date.now(), mono = 0;
+  config.now = () => wall;
+  config.monoNow = () => mono;
+  const document = config.export(), before = settings.snapshot();
+  document.payload.settings.progressNotice.enabled = !before.progressNotice.enabled;
+  document.digest = transfer.configDigest(document.payload);
+  const preview = await config.preview({ document, choices: { settings: { progressNotice: 'overwrite' } } });
+  wall -= 86400000; mono += 300000;
+  await assert.rejects(config.apply({ token: preview.token, confirm: true }), error => error.status === 409);
+  assert.deepEqual(settings.snapshot(), before);
+  assert.equal(config.tokens.size, 0);
 });
 
 test('expired and stale import confirmations release their retention proofs without dropping retryable ones', async context => {
@@ -626,6 +695,52 @@ test('runner rejects new mutations while committing configuration maintenance', 
   const {runner,seen}=await setup(t);runner.maintenance=true;
   await assert.rejects(runner.submit({kind:'candy',models:[{id:'fixture/one'}]}),error=>error.status===409);
   assert.equal(seen.length,0);runner.maintenance=false;
+});
+
+test('legacy import budgets upgraded manual parameters and stores them before restart', async context => {
+  const { settings, config } = await setup(context);
+  const document = config.export();
+  const manual = document.payload.settings.manual;
+  delete manual.pelican.api;
+  delete manual.candy.api;
+  manual.candy.effortByModel = { retired: '', current: 'high' };
+  manual.pelican.prompt = '动画'.repeat(200);
+  document.digest = transfer.configDigest(document.payload);
+  const input = { document, choices: { settings: { manual: 'overwrite' } } };
+  const before = await readFile(settings.file.path);
+  const limit = settings.file.maxBytes;
+  settings.file.maxBytes = Buffer.byteLength(JSON.stringify({ ...settings.snapshot(), revision: 1, manual }, null, 2));
+  await assert.rejects(config.preview(input), error => error.status === 413);
+  assert.equal(config.tokens.size, 0);
+  assert.deepEqual(await readFile(settings.file.path), before);
+  settings.file.maxBytes = limit;
+  const preview = await config.preview(input);
+  await config.apply({ token: preview.token, confirm: true });
+  const persisted = JSON.parse(await readFile(settings.file.path));
+  assert.equal(persisted.manual.pelican.api, 'auto');
+  assert.equal(persisted.manual.candy.api, 'auto');
+  assert.deepEqual(persisted.manual.candy.effortByModel, { current: 'high' });
+  assert.equal(persisted.revision, 1);
+});
+
+test('501 saved targets can be imported intact while shared rebinding stays bounded', async context => {
+  const source = await setup(context), destination = await setup(context);
+  const models = Array.from({ length: 501 }, (_, index) => ({ id: 'fixture/model-' + index, provider: 'fixture', name: 'model-' + index, efforts: [] }));
+  await source.favorites.transact(state => {
+    for (const model of models) source.favorites.applyFavorite(state, { prompt: 'animate', account: { mode: 'pinned', id: 'fixture-id' } }, model);
+  });
+  context.mock.method(destination.runner, 'models', async () => models);
+  context.mock.method(destination.runner.gateway, 'assertAccount', async (_provider, account) => account);
+  const document = source.config.export();
+  assert.equal(document.payload.favorites.length, 501);
+  const preview = await destination.config.preview({ document });
+  assert.deepEqual(preview.unresolved, []);
+  await destination.config.apply({ token: preview.token, confirm: true });
+  assert.deepEqual(destination.config.export().payload.favorites, document.payload.favorites);
+  assert.throws(() => source.config.export({ shareMode: true }), error => error.status === 413 && /500/.test(error.message));
+  for (const item of document.payload.favorites) item.account = { mode: 'rebind' };
+  document.digest = transfer.configDigest(document.payload);
+  await assert.rejects(destination.config.preview({ document }), /500/);
 });
 
 test('configuration preview refuses a complete candidate larger than the destination settings limit', async t => {

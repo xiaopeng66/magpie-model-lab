@@ -59,6 +59,22 @@ for (const kind of ['candy', 'fingerprint']) test(`${kind} Messages text chunks 
 
 const clock = () => Date.parse('2026-11-24T07:00:00Z');
 
+test('a later input count resolves a temporary cache contradiction without hiding decreases', async context => {
+  const { usage } = await ledger(context);
+  const id = await issue(usage, { prompt_tokens: 10, prompt_tokens_details: { cached_tokens: 20, cache_write_tokens: 30 } });
+  assert.equal(usage.summary().usageNeedsReview, 1);
+  await usage.observe(id, { prompt_tokens: 25 }, 2);
+  assert.equal(usage.summary().usageNeedsReview, 1);
+  await usage.observe(id, { prompt_tokens: 100, prompt_cache_hit_tokens: 20 }, 3);
+  const value = usage.summary();
+  assert.equal(value.usageNeedsReview, 0);
+  for (const group of [value, ...value.providers, ...value.accounts]) assert.equal(group.tokenDetails.cacheHitRate, .2);
+  await usage.observe(id, { prompt_tokens: 100, prompt_cache_hit_tokens: 10 }, 4);
+  await usage.observe(id, { prompt_tokens: 100, prompt_cache_hit_tokens: 21 }, 5);
+  assert.equal(usage.summary().usageNeedsReview, 1);
+  assert.equal(usage.summary().tokenDetails.cacheHitRate, null);
+});
+
 test('a burst of changing usage is durable at settlement without one disk commit per token', async t => {
   const { dir, usage } = await ledger(t);
   const first = await issue(usage, { input_tokens: 20, output_tokens: 0 });
@@ -255,6 +271,39 @@ test('cache counts greater than input are excluded from the hit rate rather than
   const { usage } = await ledger(t); await issue(usage, { prompt_tokens: 10, completion_tokens: 2, prompt_tokens_details: { cached_tokens: 20 } });
   assert.equal(usage.summary().tokens, 12); assert.equal(usage.summary().tokenDetails?.cacheRead, 20);
   assert.equal(usage.summary().tokenDetails.cacheHitRate, null); assert.equal(usage.summary().usageNeedsReview, 1);
+});
+
+test('impossible totals keep reported tokens but never inflate cache coverage, even after restart and archival', async t => {
+  const { dir, usage } = await ledger(t);
+  for (const [input, output, total, cache] of [[100, 20, 1, 90], [100, 20, 120, 60]]) {
+    await usage.complete(await issue(usage, { input_tokens: input, output_tokens: output, total_tokens: total, prompt_cache_hit_tokens: cache }));
+  }
+  const before = usage.summary();
+  assert.equal(before.usageNeedsReview, 1);
+  assert.equal(before.tokens, 121);
+  for (const group of [before, before.providers[0], before.accounts[0]]) {
+    assert.equal(group.tokenDetails.cacheCoverageRequests, 1);
+    assert.equal(group.tokenDetails.cacheHitRate, .6);
+  }
+  await usage.close();
+  const restored = new UsageLedger(dir, { now: clock, timeZone: 'UTC' }); await restored.init(); t.after(() => restored.close());
+  assert.deepEqual(restored.summary(), before);
+  restored.now = () => clock() + 4 * 86400000;
+  await issue(restored);
+  assert.equal(restored.file.data.archive.usageNeedsReview, 1);
+  assert.equal(restored.file.data.archive.tokens, 121);
+});
+
+test('a later total can complete a split usage report, and unavailable fields remain unknown', async t => {
+  const { usage } = await ledger(t);
+  const id = await issue(usage, { output_tokens: 40, total_tokens: 10 });
+  assert.equal(usage.summary().usageNeedsReview, 1);
+  await usage.observe(id, { input_tokens: 20, total_tokens: 60, prompt_cache_hit_tokens: 10 }, 2);
+  await usage.complete(id);
+  await issue(usage, { input_tokens: 20, prompt_cache_hit_tokens: 10 });
+  assert.equal(usage.summary().usageNeedsReview, 0);
+  assert.equal(usage.summary().tokenDetails.cacheHitRate, .5);
+  assert.equal(usage.summary().unknownUsage, 1);
 });
 
 test('negative stored Token details pause writes without replacing the original ledger', async t => {

@@ -38,6 +38,14 @@ test('light history search filters metadata and annotations without touching out
   assert.equal(search.historyMatches(a,annotation,{text:'must not load body'}),false);assert.equal(search.historyMatches(a,annotation,{text:'核对'}),true);
 });
 
+test('history kind alone skips text and date fields and respects legacy animations', () => {
+  const legacy = { kind: null, get createdAt() { assert.fail('unneeded date'); }, get model() { assert.fail('unneeded model'); } };
+  assert.equal(search.historyMatches(legacy), true);
+  assert.equal(search.historyMatches(legacy, {}, { kind: 'pelican' }), true);
+  assert.equal(search.historyMatches(legacy, {}, { kind: 'candy' }), false);
+  assert.equal(search.historyMatches({}, {}, { kind: 'fingerprint' }), false);
+});
+
 test('history filters distinguish effective routes, clients, comparison roles and unknown conditions', () => {
   const base = { kind: 'fingerprint', api: 'responses', status: 'completed' };
   const direct = { ...base, clientSelection: { mode: 'match', route: 'direct', effective: 'codex', pairId: 'pair', role: 'primary' } };

@@ -166,6 +166,18 @@ test('a parallel HTTP 429 response cools a request that has not reached fetch ye
   } finally { release(); await runner.cancel(runs[0].id); }
 });
 
+test('legacy repeat groups still mount the rest of the batch when one model is missing', async context => {
+  const entry = { id: 'known', batchId: 'legacy-repeat', kind: 'candy', model: 'fixture/one', experiment: { repeatCount: 2 },
+    createdAt: '2026-11-24T00:00:00Z', status: 'completed', content: '最终答案：21' };
+  const runs = [entry, { ...entry, id: 'second' }, { ...entry, id: 'legacy', model: undefined }];
+  const ui = await uiHarness({ bootstrap: { models: [], runs, candyAvailable: true, defaultPrompt: 'test' }, search: '?view=candy' });
+  context.after(() => ui.closeStream());
+  const results = ui.elements.get('candy-results');
+  await waitFor(() => ui.descendants(results, 'article').length === 3, 1500);
+  assert.equal(results.children.filter(element => element.className === 'repeat-model-row').length, 2);
+  assert.equal(ui.descendants(results, 'button').filter(element => element.textContent === '查看详情').length, 3);
+});
+
 test('repeated result groups expose distinct account names to assistive navigation', async t => {
   const records = [0, 1].flatMap(round => ['a', 'b'].map((account, index) => ({
     id: `repeat-${account}-${round}`, batchId: 'account-repetitions', kind: 'candy', model: 'fixture/one', modelName: 'one',

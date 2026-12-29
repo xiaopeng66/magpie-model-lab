@@ -6,7 +6,7 @@ import { Gateway } from "../lib/gateway.mjs";
 import { RunStore } from "../lib/store.mjs";
 import { Runner } from "../lib/runner.mjs";
 import { Favorites } from "../lib/favorites.mjs";
-import { fakeGateway, temporary, waitFor, startTestServer } from "./helpers.mjs";
+import { fakeGateway, temporary, waitFor, startTestServer, writeFavoriteBaseline, writeManagementBaseline, writePlanBaseline } from "./helpers.mjs";
 import { uiHarness, confirmClick } from "./ui-harness.mjs";
 
 async function setup(t) {
@@ -23,7 +23,8 @@ test("007: manager edits, removals, plans and concurrency commit in one atomic c
   const { favorites, one, two } = await setup(t), replace = favorites.file.replace;
   let writes = 0;
   t.mock.method(favorites.file, "replace", async function (...args) { if (args[0] === favorites.path) writes++; return replace.apply(this, args); });
-  await favorites.manage({ edits: [{ id: two.id, modelId: two.modelId, maxTokens: 1200 }], removeIds: [one.id], concurrency: 7 });
+  const expected = writeManagementBaseline(favorites.state, [one.id, two.id]);
+  await favorites.manage({ edits: [{ id: two.id, modelId: two.modelId, maxTokens: 1200 }], removeIds: [one.id], concurrency: 7, expected });
   const saved = JSON.parse(await readFile(favorites.path, "utf8"));
   assert.equal(writes, 1); assert.equal(saved.favorites.length, 1); assert.equal(saved.favorites[0].id, two.id);
   assert.equal(saved.favorites[0].maxTokens, 1200); assert.equal(saved.plans.length, 0); assert.equal(saved.concurrency, 7);
@@ -32,15 +33,17 @@ test("007: manager edits, removals, plans and concurrency commit in one atomic c
 
 test("007: a missing later removal cannot partially delete an earlier favorite or block a corrected retry", async t => {
   const { favorites, one, two } = await setup(t), before = await readFile(favorites.path, "utf8"), state = structuredClone(favorites.state);
-  await assert.rejects(() => favorites.manage({ edits: [], removeIds: [one.id, randomUUID()], concurrency: 7 }), error => error.status === 404);
+  await assert.rejects(() => favorites.manage({ edits: [], removeIds: [one.id, randomUUID()], concurrency: 7,
+    expected: writeManagementBaseline(favorites.state, [one.id]) }), error => error.status === 404);
   assert.equal(await readFile(favorites.path, "utf8"), before); assert.deepEqual(favorites.state, state);
-  await favorites.manage({ edits: [], removeIds: [one.id, two.id], concurrency: 7 });
+  await favorites.manage({ edits: [], removeIds: [one.id, two.id], concurrency: 7, expected: writeManagementBaseline(favorites.state, [one.id, two.id]) });
   assert.equal(favorites.state.favorites.length, 0); assert.equal(favorites.state.concurrency, 7);
 });
 
 test("007: manager disk failure preserves every setting and the same operation can be retried", async t => {
   const { favorites, one, two, store } = await setup(t), before = await readFile(favorites.path, "utf8"), state = structuredClone(favorites.state);
-  const operation = { edits: [{ id: two.id, modelId: two.modelId, maxTokens: 0 }], removeIds: [one.id], concurrency: 0 };
+  const operation = { edits: [{ id: two.id, modelId: two.modelId, maxTokens: 0 }], removeIds: [one.id], concurrency: 0,
+    expected: writeManagementBaseline(favorites.state, [one.id, two.id]) };
   t.mock.method(favorites.file, "replace", async () => { throw new Error("fixture disk unavailable"); });
   await assert.rejects(() => favorites.manage(operation), /disk unavailable/);
   assert.equal(await readFile(favorites.path, "utf8"), before); assert.deepEqual(favorites.state, state);
@@ -50,14 +53,17 @@ test("007: manager disk failure preserves every setting and the same operation c
 
 test("007: schedule and model parameters persist together, and invalid parameters cannot create a plan revision", async t => {
   const { favorites, one, plan } = await setup(t);
-  await favorites.savePlan({ ...plan, times: ["10:00"], parameters: { maxTokens: 1200 } });
+  const expectedFavorite = writeFavoriteBaseline(favorites.state.favorites.find(item => item.id === one.id));
+  await favorites.savePlan({ ...plan, times: ["10:00"], parameters: { maxTokens: 1200 }, expectedPlan: writePlanBaseline(plan), expectedFavorite });
   const saved = JSON.parse(await readFile(favorites.path, "utf8"));
   assert.equal(saved.favorites.find(item => item.id === one.id).maxTokens, 1200);
   assert.deepEqual(saved.plans[0].times, ["10:00"]);
   const before = await readFile(favorites.path, "utf8");
-  await assert.rejects(() => favorites.savePlan({ ...saved.plans[0], times: ["11:00"], parameters: { maxTokens: -1 } }), /输出上限/);
+  const currentPlan = saved.plans[0], currentFavorite = favorites.state.favorites.find(item => item.id === one.id);
+  const currentBaseline = { expectedPlan: writePlanBaseline(currentPlan), expectedFavorite: writeFavoriteBaseline(currentFavorite) };
+  await assert.rejects(() => favorites.savePlan({ ...currentPlan, times: ["11:00"], parameters: { maxTokens: -1 }, ...currentBaseline }), /输出上限/);
   assert.equal(await readFile(favorites.path, "utf8"), before);
-  await assert.rejects(() => favorites.savePlan({ ...saved.plans[0], times: ["99:00"], parameters: { maxTokens: 2400 } }), /时间/);
+  await assert.rejects(() => favorites.savePlan({ ...currentPlan, times: ["99:00"], parameters: { maxTokens: 2400 }, ...currentBaseline }), /时间/);
   assert.equal(await readFile(favorites.path, "utf8"), before);
 });
 
@@ -68,11 +74,14 @@ test("007: management API requires authentication and reports validation failure
   const headers = { "x-pelican-token": token, "content-type": "application/json" };
   const post = (path, body, authorized = true) => fetch(service.url + path, { method: "POST", headers: authorized ? headers : { "content-type": "application/json" }, body: JSON.stringify(body) });
   const one = (await (await post("api/favorites/save", { modelId: "fixture/one" })).json()).favorite;
+  const initial = await (await fetch(service.url + "api/favorites", { headers })).json();
   assert.equal((await post("api/favorites/manage", { removeIds: [one.id] }, false)).status, 403);
-  assert.equal((await post("api/favorites/manage", { removeIds: [one.id, randomUUID()], concurrency: 7 })).status, 404);
+  assert.equal((await post("api/favorites/manage", { removeIds: [one.id, randomUUID()], concurrency: 7,
+    expected: writeManagementBaseline(initial, [one.id]) })).status, 404);
   const snapshot = await (await fetch(service.url + "api/favorites", { headers })).json();
   assert.equal(snapshot.favorites[0].id, one.id); assert.equal(snapshot.concurrency, 3);
-  assert.equal((await post("api/favorites/manage", { removeIds: [one.id], concurrency: 7 })).status, 200);
+  assert.equal((await post("api/favorites/manage", { removeIds: [one.id], concurrency: 7,
+    expected: writeManagementBaseline(snapshot, [one.id]) })).status, 200);
   assert.equal(upstream.seen.requests.length, 0);
 });
 
@@ -88,7 +97,7 @@ const controls = ui => ["drawer-content", "drawer-footer"].flatMap(id => ui.desc
 
 for (const operation of ["create", "edit", "delete", "pause", "manage"]) test(`lost receipt: ${operation} is checked against the saved configuration instead of resubmitted`, async context => {
   const fixture = await setup(context), { favorites, plan, one, two } = fixture;
-  if (operation === "pause") await favorites.savePlan({ id: plan.id, enabled: true });
+  if (operation === "pause") await favorites.savePlan({ id: plan.id, enabled: true, expectedPlan: writePlanBaseline(plan) });
   const revision = favorites.state.revision, posts = [];
   const ui = await managerUI(context, fixture, async (path, body) => {
     if (path === "api/favorites") return favorites.snapshot();

@@ -1,4 +1,5 @@
-param([string]$OutputDirectory = '', [switch]$RequireWindowsSignatures, [switch]$RuntimeOnly)
+[CmdletBinding()]
+param([string]$OutputDirectory = '', [switch]$RequireWindowsSignatures)
 $ErrorActionPreference = 'Stop'
 $pelicanProject = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 if (-not $OutputDirectory) { $OutputDirectory = Join-Path $pelicanProject 'dist' }
@@ -14,12 +15,12 @@ $pelicanTempArchive = Join-Path $pelicanOutput ('.magpie-package-stage-' + [Guid
 $pelicanZip = $null
 try {
   $pelicanZip = [System.IO.Compression.ZipFile]::Open($pelicanTempArchive, [System.IO.Compression.ZipArchiveMode]::Create)
-  foreach ($pelicanFile in Get-LabPackageFile $pelicanProject -RuntimeOnly:$RuntimeOnly) {
+  foreach ($pelicanFile in Get-LabPackageFile $pelicanProject) {
     $pelicanName = $pelicanFile.FullName.Substring($pelicanProject.Length + 1).Replace('\','/')
     [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($pelicanZip, $pelicanFile.FullName, $pelicanName, [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
   }
   $pelicanZip.Dispose(); $pelicanZip = $null
-  & (Join-Path $PSScriptRoot 'check-package.ps1') -Archive $pelicanTempArchive -VerifyOnly -RequireWindowsSignatures:$RequireWindowsSignatures -RuntimeOnly:$RuntimeOnly | Out-Null
+  & (Join-Path $PSScriptRoot 'check-package.ps1') -Archive $pelicanTempArchive -VerifyOnly -RequireWindowsSignatures:$RequireWindowsSignatures | Out-Null
   [IO.File]::Move($pelicanTempArchive, $pelicanArchive)
 } finally {
   if ($pelicanZip) { $pelicanZip.Dispose() }

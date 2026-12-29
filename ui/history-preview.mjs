@@ -1,5 +1,4 @@
 import { scheduledTime, historyTime, historyTarget } from '../lib/history-groups.mjs';
-import { readGrade } from '../lib/suites.mjs';
 
 function byTarget(runs) {
   const groups = new Map();
@@ -11,7 +10,7 @@ function byTarget(runs) {
   return groups;
 }
 
-export function renderDailyHistory(group, container, { node, text, button, title, active, timeZone, mount }) {
+export function renderDailyHistory(group, container, { node, text, button, title, active, timeZone, mount, accountMismatch, candyVerdict, candyVerdictLabel }) {
   const initial = byTarget(group.runs);
   const when = at => historyTime(at, timeZone);
   const heading = (run, label) => {
@@ -113,13 +112,14 @@ export function renderDailyHistory(group, container, { node, text, button, title
     for (const { model, name, bars, controls, ratio, summary, exceptions } of summaryRecords) {
       const times = new Map();
       byModel.set(model, times);
-      let match = 0, mismatch = 0, cancelled = 0, errors = 0, interrupted = 0;
+      let match = 0, mismatch = 0, cancelled = 0, errors = 0, interrupted = 0, excluded = 0;
       for (const run of groups.get(model) || []) {
         const at = scheduledTime(run);
         if (!times.has(at)) times.set(at, []);
         times.get(at).push(run);
         if (run.status === 'completed') {
-          const verdict = readGrade(run)?.verdict;
+          const verdict = candyVerdict(run);
+          if (accountMismatch(run)) excluded++;
           if (verdict === 'match') match++;
           else if (verdict === 'mismatch') mismatch++;
         } else if (run.status === 'cancelled') cancelled++;
@@ -142,14 +142,14 @@ export function renderDailyHistory(group, container, { node, text, button, title
           });
         }
         const attempts = times.get(at) || [], run = attempts.find(record => record.status === 'completed') || attempts[0];
-        const verdict = !run ? 'waiting' : active(run) ? run.status : run.status === 'completed' ? readGrade(run)?.verdict || 'review' : 'incomplete';
-        const label = ({ match: '答案匹配', mismatch: '答案不匹配', review: '待复核', running: '测试中', queued: '排队中' })[verdict]
+        const verdict = !run ? 'waiting' : active(run) ? run.status : candyVerdict(run);
+        const label = run && accountMismatch(run) ? candyVerdictLabel(run) : ({ match: '答案匹配', mismatch: '答案不匹配', review: '待复核', running: '测试中', queued: '排队中' })[verdict]
           || (run ? ({ error: '请求失败', cancelled: '已取消', interrupted: '已中断', truncated: '已截断' })[run.status] || '未完成' : '无结果');
         control.disabled = !run; control.dataset.verdict = verdict; control.title = `${name} · ${clock} · ${label}`; control.setAttribute('aria-label', control.title);
         if (bars.children[index] !== control) bars.insertBefore(control, bars.children[index] || null);
       }
       text(ratio, match + mismatch ? `${Math.round(match / (match + mismatch) * 100)}%` : '—'); text(summary, `${match} / ${match + mismatch} 个可判定结果`);
-      text(exceptions, `请求失败 ${errors} · 中断 ${interrupted}${cancelled ? ` · 已取消 ${cancelled}` : ''}`);
+      text(exceptions, `请求失败 ${errors} · 中断 ${interrupted}${cancelled ? ` · 已取消 ${cancelled}` : ''}${excluded ? ` · 账号不符 ${excluded}（不计入命中率）` : ''}`);
     }
     renderSelection();
   }

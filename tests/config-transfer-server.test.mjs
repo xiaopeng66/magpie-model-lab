@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile, writeFile, mkdir, readdir, unlink } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { startTestServer, fakeGateway, temporary, waitFor } from './helpers.mjs';
+import { startTestServer, fakeGateway, temporary, waitFor, writePlanBaseline } from './helpers.mjs';
 import { configDigest } from '../lib/config-transfer.mjs';
 const auth=async service=>{'use strict';const html=await(await fetch(service.url)).text();return {'x-pelican-token':html.match(/name="pelican-token" content="([^"]+)"/)[1],'content-type':'application/json'};};
 
@@ -14,6 +14,46 @@ test('configuration preview rejects a missing document as a client error', async
   const response = await fetch(service.url + 'api/config/import/preview', { method: 'POST', headers, body: '{}' });
   assert.equal(response.status, 400);
   assert.deepEqual(await response.json(), { error: '配置含未知字段或无效对象' });
+  assert.equal(upstream.seen.requests.length, 0);
+});
+
+test('an imported schedule with repeated times and days remains editable and removable within the HTTP budgets', async context => {
+  let service;
+  context.after(() => service?.close());
+  const dir = await temporary(context), upstream = await fakeGateway(context);
+  service = await startTestServer({ port: 0, dataDir: dir, gatewayUrl: upstream.url });
+  const headers = await auth(service);
+  const call = async (path, input, expected = 200) => {
+    const response = await fetch(service.url + 'api/' + path, { headers, ...(input ? { method: 'POST', body: JSON.stringify(input) } : {}) });
+    const data = await response.json();
+    assert.equal(response.status, expected, `${path}: ${response.status} ${data.error ?? ''}`);
+    return data;
+  };
+  const { favorite } = await call('favorites/save', { modelId: 'fixture/one' });
+  const original = { favoriteIds: [favorite.id], kinds: ['pelican'], times: ['00:00'], days: [1], timeZone: 'UTC', enabled: false };
+  const { plan } = await call('schedules/save', original);
+  const { plan: other } = await call('schedules/save', { ...original, kinds: ['candy'] });
+  const document = await call('config/export', {}), [entry] = document.payload.plans;
+  const choices = { plans: { [entry.sourceRef]: 'overwrite' } };
+  for (const field of ['times', 'days']) {
+    const invalid = structuredClone(document);
+    invalid.payload.plans[0][field].push({ toString: null });
+    invalid.digest = configDigest(invalid.payload);
+    await call('config/import/preview', { document: invalid, choices }, 400);
+  }
+  entry.times = Array(35000).fill('00:00');
+  entry.days = Array(35000).fill(1);
+  document.digest = configDigest(document.payload);
+  const preview = await call('config/import/preview', { document, choices });
+  await call('config/import/apply', { token: preview.token, confirm: true });
+  const [imported] = (await call('favorites')).plans, expectedPlan = writePlanBaseline(imported);
+  assert.equal(imported.revision, plan.revision);
+  const { plan: enabled } = await call('schedules/save', { id: plan.id, expectedPlan, enabled: true });
+  assert.deepEqual(imported.times, original.times);
+  assert.deepEqual(imported.days, original.days);
+  await call('schedules/remove', { id: plan.id, expectedPlan }, 409);
+  await call('schedules/remove', { id: plan.id, expectedPlan: writePlanBaseline(enabled) });
+  assert.deepEqual((await call('favorites')).plans.map(writePlanBaseline), [writePlanBaseline(other)]);
   assert.equal(upstream.seen.requests.length, 0);
 });
 
@@ -37,7 +77,7 @@ test('authenticated configuration routes accept 2 MiB previews while ordinary AP
   document.digest=configDigest(document.payload);
   const preview=await post('config/import/preview',{document});assert.equal(preview.status,200);const result=await preview.json();assert.ok(result.token);
   assert.equal((await post('config/import/apply',{token:result.token,confirm:true})).status,200);
-  assert.equal((await post('settings/save',{extra:'x'.repeat(65536)})).status,413);
+  assert.equal((await post('config/export',{extra:'x'.repeat(65536)})).status,413);
   assert.equal((await post('config/import/preview',{document,extra:'x'.repeat(3*1024*1024)})).status,413);
   assert.equal(upstream.seen.requests.length,0);
 });

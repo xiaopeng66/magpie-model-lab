@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import childProcess from "node:child_process";
 import { EventEmitter } from "node:events";
 import { basename, dirname, join } from "node:path";
+import { writeFileSync } from "node:fs";
 import fs, { access, mkdir, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { randomUUID } from "node:crypto";
@@ -11,6 +12,18 @@ import { stopEdgeProfile } from "../lib/edge-process.mjs";
 import { temporary } from "./helpers.mjs";
 
 const animation = `<!doctype html><html><head><style>@keyframes move { from { transform: translateX(0); } to { transform: translateX(70px); } } #dot { width:24px;height:24px;border-radius:50%;background:#e63;animation:move .7s linear infinite alternate; }</style></head><body><div id="dot"></div></body></html>`;
+
+test('GIF progress elapsed time cannot become negative when the clock moves back during preparation', async context => {
+  const gifs = new GIFExports({ root: join(await temporary(context), 'gifs') });
+  await gifs.init();
+  const original = Date.now, durations = [];
+  gifs.sweep = async () => { Date.now = () => original() - 86400000; throw Error('fixture preparation stopped'); };
+  try {
+    await assert.rejects(gifs.generate(animation, { onProgress: value => durations.push(value.elapsedMs) }), /fixture preparation stopped/);
+  } finally { Date.now = original; await gifs.close(); }
+  assert.equal(durations.length, 2);
+  assert.ok(durations[1] >= durations[0] && durations[0] >= 0, durations.join(', '));
+});
 
 test("capture stops at the cumulative PNG budget without retaining the over-budget frame", () => {
   const frames = [], first = Buffer.alloc(4), second = Buffer.alloc(5), overflow = Buffer.alloc(1);
@@ -49,6 +62,34 @@ test("a timed-out CDP connection rejects later commands without queuing them in 
   assert.deepEqual(sent, ["Page.captureScreenshot"]);
 });
 
+for (const stage of ['closing', 'closed', 'during send']) test(`GIF connection loss before the close event releases all commands: ${stage}`, async () => {
+  const { DevTools } = await import('../lib/gif-export.mjs');
+  const socket = { readyState: WebSocket.OPEN, send() {} }, client = new DevTools(socket);
+  const first = client.send('Page.bringToFront', {}, undefined, 200);
+  if (stage === 'during send') socket.send = () => { socket.readyState = WebSocket.CLOSED; throw Error('socket closed'); };
+  else socket.readyState = stage === 'closed' ? WebSocket.CLOSED : WebSocket.CLOSING;
+  const second = client.send('Page.captureScreenshot', {}, undefined, 200);
+  const left = client.pending.size;
+  const results = await Promise.allSettled([first, second]);
+  assert.equal(left, 0);
+  assert.equal(results[0].reason.code, 'CDP_CONNECTION');
+  assert.equal(results[1].reason, results[0].reason);
+  await assert.rejects(client.send('Browser.close'), error => error === results[0].reason);
+});
+
+test('an isolated GIF send error keeps the open connection and later abort reason', async () => {
+  const { DevTools } = await import('../lib/gif-export.mjs');
+  const socket = { readyState: WebSocket.OPEN, send() {} }, client = new DevTools(socket);
+  const first = client.send('Page.bringToFront', {}, undefined, 200);
+  socket.send = () => { throw Error('isolated failure'); };
+  await assert.rejects(client.send('Page.captureScreenshot'), /isolated failure/);
+  assert.equal(client.pending.size, 1);
+  const reason = Error('aborted'); client.fail(reason);
+  await assert.rejects(first, error => error === reason);
+  socket.readyState = WebSocket.CLOSED;
+  await assert.rejects(client.send('Browser.close'), error => error === reason);
+});
+
 test("unanswered browser commands time out and release their pending promise", { timeout: 1000 }, async () => {
   const { DevTools } = await import("../lib/gif-export.mjs");
   const client = new DevTools({ readyState: WebSocket.OPEN, send() {} });
@@ -62,6 +103,31 @@ test("cancelling while the browser debug socket is connecting closes it immediat
   globalThis.WebSocket = class extends EventTarget { constructor() { super(); queueMicrotask(() => abort.abort()); } close() { closed = true; } };
   try { await assert.rejects(DevTools.connect("ws://127.0.0.1/fixture", { signal: abort.signal }), { name: "AbortError" }); assert.equal(closed, true); }
   finally { globalThis.WebSocket = original; }
+});
+
+for (const scenario of ['recovered', 'persistent', 'cancelled', 'exited']) test(`Edge handshake stays bounded when ${scenario}`, { timeout: 2000 }, async () => {
+  const { DevTools } = await import('../lib/gif-export.mjs'), original = globalThis.WebSocket;
+  const controller = new AbortController(), events = [];
+  let opened = 0, closed = 0;
+  globalThis.WebSocket = class extends EventTarget {
+    constructor() {
+      super(); opened++;
+      queueMicrotask(() => this.dispatchEvent(new Event(opened === 2 && scenario === 'recovered' ? 'open' : 'error')));
+    }
+    close() { closed++; }
+  };
+  try {
+    const connecting = DevTools.connect('ws://127.0.0.1/fixture', {
+      signal: controller.signal, exited: () => scenario === 'exited',
+      report: value => { events.push(value); if (scenario === 'cancelled') controller.abort(); },
+    });
+    if (scenario === 'recovered') (await connecting).close();
+    else await assert.rejects(connecting, scenario === 'cancelled' ? { name: 'AbortError' } : { code: 'CDP_CONNECTION' });
+    assert.equal(opened, ['cancelled', 'exited'].includes(scenario) ? 1 : 2);
+    assert.equal(closed, opened);
+    assert.equal(events.filter(value => value.event === 'handshake-retry').length, scenario === 'exited' ? 0 : 1);
+    assert.doesNotMatch(JSON.stringify(events), /fixture|127\.0\.0\.1/);
+  } finally { globalThis.WebSocket = original; }
 });
 
 for (const scenario of [
@@ -93,12 +159,62 @@ for (const scenario of [
   assert.ok(calls.reduce((sum, call) => sum + call.options.timeout, 0) <= 10000);
 });
 
+for (const stuck of [false, true]) test(`Edge exit checks ${stuck ? 'reject unsignaled handles' : 'wait for exit signals across relaunches and reused PIDs'}`, { timeout: 15000 }, async context => {
+  if (process.platform !== 'win32') { context.skip('Windows PowerShell required'); return; }
+  const root = await temporary(context), invocations = [], execute = childProcess.execFile;
+  const fixture = String.raw`
+$script:scan = 0
+$started = [datetime]::Now
+function Get-CimInstance {
+  $script:scan++
+  Write-Host "scan $script:scan"
+  foreach ($suffix in @('', '-other')) {
+    [pscustomobject]@{ ProcessId = 41; CreationDate = $started; ExecutablePath = $edgeExecutablePath; CommandLine = '--user-data-dir="' + $edgeProfilePath + $suffix + '"' }
+  }
+}
+function Get-Process {
+  param($Id)
+  $birth = if ($script:scan -eq 3) { $started.AddMinutes(1) } else { $started }
+  [pscustomobject]@{ Id = $Id; Path = $edgeExecutablePath; StartTime = $birth; HasExited = $script:scan -notin 2,3 } |
+    Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { $script:scan -eq 1 -or ($script:scan -ge 5 -and $env:FIXTURE_STUCK -eq 'no') } -PassThru |
+    Add-Member -MemberType ScriptMethod -Name Dispose -Value {} -PassThru
+}
+function Stop-Process { param($InputObject) Write-Host "stop $($InputObject.Id)" }
+function Start-Sleep {}
+`;
+  context.mock.method(childProcess, 'execFile', (command, args, options, callback) => {
+    assert.equal(args.at(-2), '-Command');
+    const env = { ...options.env, FIXTURE_STUCK: stuck ? 'yes' : 'no' };
+    return execute(command, [...args.slice(0, -1), fixture + args.at(-1)], { ...options, env }, (error, output) => {
+      invocations.push(output.trim().split(/\r?\n/));
+      callback(error);
+    });
+  });
+  context.after(() => context.mock.restoreAll());
+  const stopping = stopEdgeProfile(join(root, 'msedge.exe'), join(root, 'profile with spaces'));
+  if (stuck) {
+    await assert.rejects(stopping, { code: 'EDGE_CLEANUP' });
+    assert.equal(invocations.length, 2);
+    for (const lines of invocations) assert.deepEqual(lines.filter(line => line.startsWith('stop')), ['stop 41']);
+  } else {
+    await stopping;
+    assert.deepEqual(invocations, [['scan 1', 'scan 2', 'stop 41', 'scan 3', 'scan 4', 'scan 5', 'scan 6']]);
+  }
+});
+
 test("one GIF task deadline cancels browser startup and releases its profile", { timeout: 15000 }, async t => {
   if (process.platform !== "win32") { t.skip("Windows Edge required"); return; }
   const dir = await temporary(t), gifs = new GIFExports({ root: join(dir, "gifs") }), original = globalThis.setTimeout;
-  t.mock.method(globalThis, "setTimeout", (callback, milliseconds, ...args) => original(callback, milliseconds === 60000 ? 100 : milliseconds, ...args));
+  let expire, connected = false;
+  t.mock.method(globalThis, "setTimeout", (callback, milliseconds, ...args) => {
+    if (milliseconds === 60000) expire = callback;
+    return original(callback, milliseconds, ...args);
+  });
   try {
-    await assert.rejects(gifs.generate(animation), error => error.status === 504 && /60 秒/.test(error.message));
+    await assert.rejects(gifs.generate(animation, { onProgress: ({ stage }) => {
+      if (stage === 'browser-connect' && !connected) { connected = true; expire(); }
+    } }), error => error.status === 504 && /60 秒/.test(error.message));
+    assert.equal(connected, true);
     assert.equal(gifs.generating, false);
     assert.deepEqual((await readdir(gifs.session)).filter(name => name !== ".magpie-gif-session.json"), []);
   } finally { t.mock.restoreAll(); await gifs.close(); }
@@ -145,6 +261,43 @@ for (const persistent of [false, true]) test(persistent
   } finally { context.mock.restoreAll(); await gifs.close(); }
 });
 
+for (const scenario of ['handoff', 'blocked twice', 'blocked after timeout', 'timeout after blocked']) test(`Edge endpoint recovery: ${scenario}`, { timeout: 10000 }, async context => {
+  if (process.platform !== 'win32') { context.skip('Windows Edge required'); return; }
+  const { DevTools } = await import('../lib/gif-export.mjs');
+  const dir = await temporary(context), gifs = new GIFExports({ root: join(dir, 'gifs') });
+  const starts = [], handshakes = [], stopped = [], controller = new AbortController();
+  const endpoint = port => `${port}\n/devtools/browser/${randomUUID()}`;
+  const ports = { handoff: [53001], 'blocked twice': [10080, 6667], 'blocked after timeout': [53001, 10080, 53002], 'timeout after blocked': [6667, 53001, 53002] }[scenario];
+  context.mock.method(childProcess, 'spawn', (command, args) => {
+    const profile = args.find(arg => arg.startsWith('--user-data-dir=')).slice('--user-data-dir='.length);
+    assert.equal(basename(command), 'msedge.exe');
+    assert.ok(profile.startsWith(gifs.session));
+    writeFileSync(join(profile, 'DevToolsActivePort'), endpoint(ports[starts.length] ?? 53003));
+    starts.push(profile);
+    const launcher = Object.assign(new EventEmitter(), { exitCode: 0, signalCode: null });
+    queueMicrotask(() => launcher.emit('close', 0));
+    return launcher;
+  });
+  context.mock.method(childProcess, 'execFile', (command, args, options, done) => {
+    stopped.push(options.env.MAGPIE_MODEL_LAB_EDGE_PROFILE); done(null);
+  });
+  context.mock.method(DevTools, 'handshake', async url => {
+    const port = Number(new URL(url).port); handshakes.push(port);
+    if (port === 53002) { controller.abort(); throw controller.signal.reason; }
+    if (scenario === 'handoff') writeFileSync(join(starts.at(-1), 'DevToolsActivePort'), endpoint(53002));
+    throw Object.assign(new Error('synthetic connection'), { code: port === 53001 && scenario !== 'handoff' ? 'CDP_TIMEOUT' : 'CDP_CONNECTION' });
+  });
+  try {
+    const rendering = gifs.generate(animation, { signal: controller.signal });
+    if (scenario === 'blocked twice') await assert.rejects(rendering, { status: 502, message: /端口/ });
+    else await assert.rejects(rendering, { status: 409, message: /取消/ });
+    assert.deepEqual(handshakes, scenario === 'handoff' ? [53001, 53002] : ports);
+    assert.equal(new Set(starts).size, ports.length); assert.deepEqual(stopped, starts);
+    assert.equal(gifs.generating, false);
+    assert.deepEqual((await readdir(gifs.session, { withFileTypes: true })).filter(entry => entry.isDirectory()), []);
+  } finally { context.mock.restoreAll(); await gifs.close(); }
+});
+
 test("a lost screenshot response recovers with real Edge viewport pixels and allows a later export", { timeout: 45000 }, async t => {
   if (process.platform !== "win32") { t.skip("Windows Edge required"); return; }
   const NativeWebSocket = globalThis.WebSocket; let dropped = false;
@@ -166,16 +319,21 @@ test("a lost screenshot response recovers with real Edge viewport pixels and all
 
 test("a wedged browser capture queue is rebuilt once and preserves real page pixels", { timeout: 45000 }, async t => {
   if (process.platform !== "win32") { t.skip("Windows Edge required"); return; }
-  const NativeWebSocket = globalThis.WebSocket; let browsers = 0;
+  const NativeWebSocket = globalThis.WebSocket, capturing = new Set();
   globalThis.WebSocket = class extends NativeWebSocket {
-    constructor(...args) { super(...args); this.wedged = ++browsers === 1; }
-    send(message) { if (this.wedged && JSON.parse(message).method === "Page.captureScreenshot") return; return super.send(message); }
+    send(message) {
+      if (JSON.parse(message).method === "Page.captureScreenshot") {
+        capturing.add(this);
+        if (capturing.size === 1) return;
+      }
+      return super.send(message);
+    }
   };
   const dir = await temporary(t), gifs = new GIFExports({ root: join(dir, "gifs") });
   try {
     const started = Date.now(), result = await gifs.generate('<body style="margin:0;background:blue"></body>', { width: 180, height: 100, durationMs: 500, fps: 4 });
     const gif = await gifs.read(result.id), frames = imageFrames(gif), [red, green, blue] = pixelColor(gif, frames[0], 0);
-    assert.equal(browsers, 2); assert.equal(frames.length, 2); assert.ok(red < 40 && green < 40 && blue > 200);
+    assert.equal(capturing.size, 2); assert.equal(frames.length, 2); assert.ok(red < 40 && green < 40 && blue > 200);
     assert.ok(Date.now() - started < 35000, "A fresh isolated browser must replace the frozen capture queue without waiting for a global job deadline");
   } finally { globalThis.WebSocket = NativeWebSocket; await gifs.close(); }
 });

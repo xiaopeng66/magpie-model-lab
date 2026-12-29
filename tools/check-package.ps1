@@ -1,4 +1,4 @@
-param([Parameter(Mandatory=$true)][string]$Archive, [switch]$VerifyOnly, [switch]$RequireWindowsSignatures, [switch]$RuntimeOnly)
+param([Parameter(Mandatory=$true)][string]$Archive, [switch]$VerifyOnly, [switch]$RequireWindowsSignatures)
 $ErrorActionPreference = 'Stop'
 $pelicanRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $pelicanArchive = [System.IO.Path]::GetFullPath($Archive)
@@ -10,9 +10,9 @@ foreach ($helper in @('json-save/SaveFile.ps1', 'gifenc/CopyGif.ps1')) {
   if ($pelicanHelperHashes.$helper -cne $actual) { throw "Windows helper checksum mismatch: $helper" }
 }
 if ($RequireWindowsSignatures) { & (Join-Path $PSScriptRoot 'sign-windows-helpers.ps1') -VerifyOnly }
-$pelicanExpected = @{}
+$pelicanExpected = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
 . (Join-Path $PSScriptRoot 'package-files.ps1')
-foreach ($pelicanFile in Get-LabPackageFile $pelicanRoot -RuntimeOnly:$RuntimeOnly) {
+foreach ($pelicanFile in Get-LabPackageFile $pelicanRoot) {
   $pelicanName = $pelicanFile.FullName.Substring($pelicanRoot.Length + 1).Replace('\','/')
   if ($pelicanName -match '(?i)\.exe$') { throw "Executable files are not allowed in package: $pelicanName" }
   $pelicanExpected[$pelicanName] = (Get-FileHash -LiteralPath $pelicanFile.FullName -Algorithm SHA256).Hash.ToLowerInvariant()

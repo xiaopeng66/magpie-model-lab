@@ -36,6 +36,7 @@ for (const prefix of ['/', servicePrefix, '/site' + servicePrefix]) {
       }
     }
     assert.ok(visited.has(new URL('lib/history-groups.mjs', base).href));
+    assert.ok(visited.has(new URL('lib/request-limits.mjs', base).href));
     assert.ok(visited.has(new URL('ui/favorites.js', base).href));
     assert.ok(visited.has(new URL('ui/app.js', base).href));
     assert.equal(upstream.seen.requests.length, 0);

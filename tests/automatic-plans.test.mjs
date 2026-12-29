@@ -21,12 +21,162 @@ async function setup(t, handler) {
   return { dir, upstream, runner, favorites, one, two };
 }
 const config = { mode: "times", times: ["09:00", "12:00", "18:00"], days: [0, 1, 2, 3, 4, 5, 6], timeZone: "Asia/Shanghai" };
+const futureMinute = () => new Date((Math.floor(Date.now() / 60000) + 2) * 60000);
+const planBaseline = plan => ({ id: plan.id, revision: plan.revision, name: plan.name, favoriteIds: [...plan.favoriteIds], kinds: [...plan.kinds],
+  mode: plan.mode, times: [...plan.times], intervalMinutes: plan.intervalMinutes, start: plan.start, end: plan.end, allDay: plan.allDay,
+  days: [...plan.days], timeZone: plan.timeZone, enabled: plan.enabled, resumeAfter: plan.resumeAfter ?? null });
+const favoriteBaseline = favorite => ({ modelId: favorite.modelId, targetKey: favorite.targetKey, account: favorite.account, effort: favorite.effort,
+  maxTokens: favorite.maxTokens, timeoutMs: favorite.timeoutMs, prompt: favorite.prompt, generationApis: favorite.generationApis,
+  clientModes: favorite.clientModes ?? null, concurrency: favorite.concurrency, fingerprint: favorite.fingerprint });
+const managementBaseline = (favorites, ids) => ({ concurrency: favorites.state.concurrency, favorites: ids.map(id => {
+  const favorite = favorites.state.favorites.find(item => item.id === id);
+  return { id, value: favoriteBaseline(favorite), plans: favorites.state.plans.filter(plan => plan.favoriteIds.includes(id)).map(planBaseline).sort((a, b) => a.id.localeCompare(b.id)) };
+}) });
+const updatePlan = (favorites, plan, patch = {}) => {
+  const favorite = favorites.state.favorites.find(item => item.id === plan.favoriteIds[0]);
+  return favorites.savePlan({ ...plan, ...patch, expectedPlan: planBaseline(plan), ...(patch.parameters ? { expectedFavorite: favoriteBaseline(favorite) } : {}) });
+};
+const createPlan = (favorites, input) => {
+  const favorite = favorites.state.favorites.find(item => item.id === input.favoriteIds[0]);
+  return favorites.savePlan({ ...input, ...(input.parameters ? { expectedFavorite: favoriteBaseline(favorite) } : {}) });
+};
+
+test("stale plan edits cannot restore a pause or delete a changed plan", async context => {
+  const { favorites, one } = await setup(context);
+  const original = await favorites.savePlan({ ...config, favoriteIds: [one.id], kinds: ["candy"], enabled: true });
+  const stale = planBaseline(original);
+  const paused = await favorites.savePlan({ ...original, expectedPlan: stale, enabled: false });
+  assert.equal(paused.enabled, false);
+  await assert.rejects(favorites.savePlan({ ...original, expectedPlan: stale, enabled: true, times: ["10:00"] }), error => error.status === 409);
+  assert.equal(favorites.state.plans[0].enabled, false);
+  await assert.rejects(favorites.removePlan({ id: original.id, expectedPlan: stale }), error => error.status === 409);
+  assert.equal(favorites.state.plans[0].enabled, false);
+});
+
+test('a legacy schedule with repeated entries keeps the original backup and compares the effective lists after restart', async context => {
+  const { dir, favorites, runner, one, upstream } = await setup(context);
+  const plan = await favorites.savePlan({ ...config, favoriteIds: [one.id], kinds: ['candy'], enabled: false });
+  await favorites.close();
+  const legacy = structuredClone(favorites.state), [stored] = legacy.plans;
+  stored.times = Array(35000).fill('09:00').concat(['18:00', '12:00']);
+  stored.days = Array(35000).fill(1).concat(config.days);
+  const original = JSON.stringify(legacy);
+  await writeFile(favorites.path, original);
+  const restored = new Favorites({ dir, runner });
+  await restored.init(); context.after(() => restored.close());
+  assert.equal(await readFile(favorites.path, 'utf8'), original);
+  const [visible] = restored.snapshot().plans;
+  assert.ok(Buffer.byteLength(JSON.stringify(planBaseline(visible))) < 65536);
+  for (const change of [{ times: ['09:00'] }, { days: [1] }, { times: ['09:00', { toString: null }] }]) {
+    await assert.rejects(restored.removePlan({ id: plan.id, expectedPlan: { ...planBaseline(plan), ...change } }), { status: 409 });
+  }
+  const edited = await restored.savePlan({ id: plan.id, expectedPlan: planBaseline(stored), name: 'updated' });
+  assert.equal(edited.revision, plan.revision);
+  assert.deepEqual(edited.times, config.times);
+  assert.deepEqual(edited.days, config.days);
+  assert.deepEqual(JSON.parse(await readFile(join(restored.dir, 'state.previous.json'), 'utf8')), legacy);
+  await restored.removePlan({ id: plan.id, expectedPlan: planBaseline(edited) });
+  assert.equal(upstream.seen.requests.length, 0);
+});
+
+test("stale favorite parameters and automatic concurrency cannot overwrite newer values", async context => {
+  const { favorites, one } = await setup(context);
+  const expected = managementBaseline(favorites, [one.id]);
+  await favorites.manage({ edits: [{ id: one.id, modelId: one.modelId, maxTokens: 2048 }], removeIds: [], concurrency: 1, expected });
+  await assert.rejects(favorites.manage({ edits: [{ id: one.id, modelId: one.modelId, maxTokens: 8192 }], removeIds: [], concurrency: 3, expected }), error => error.status === 409);
+  assert.equal(favorites.state.favorites.find(item => item.id === one.id).maxTokens, 2048);
+  assert.equal(favorites.state.concurrency, 1);
+});
+
+test("malformed expected plan baselines fail with a conflict instead of throwing during sorting", async context => {
+  const { favorites, one } = await setup(context);
+  const plan = await createPlan(favorites, { ...config, favoriteIds: [one.id], kinds: ["candy"] });
+  const expected = managementBaseline(favorites, [one.id]);
+  const originalMaxTokens = favorites.state.favorites[0].maxTokens;
+  for (const plans of [null, {}, [null], [{ id: plan.id, favoriteIds: [], kinds: [] }]]) {
+    const stale = structuredClone(expected);
+    stale.favorites[0].plans = plans;
+    const revision = favorites.state.revision;
+    await assert.rejects(favorites.manage({ edits: [{ id: one.id, modelId: one.modelId, maxTokens: 2048 }], expected: stale }),
+      error => error.status === 409);
+    assert.equal(favorites.state.revision, revision);
+    assert.equal(favorites.state.favorites[0].maxTokens, originalMaxTokens);
+  }
+});
+
+test("removing an unknown favorite returns 404 inside the management transaction", async context => {
+  const { favorites, one } = await setup(context);
+  const expected = managementBaseline(favorites, [one.id]), revision = favorites.state.revision;
+  await assert.rejects(favorites.manage({ edits: [], removeIds: [randomUUID()], expected }), error => error.status === 404);
+  assert.equal(favorites.state.revision, revision);
+  assert.ok(favorites.state.favorites.some(item => item.id === one.id));
+});
+
+test("automatic claim churn does not conflict with an unrelated favorite edit", async context => {
+  const { favorites, one } = await setup(context);
+  const due = futureMinute();
+  const plan = await favorites.savePlan({ ...config, favoriteIds: [one.id], kinds: ["candy"], enabled: true, times: [due.toISOString().slice(11, 16)], timeZone: "UTC" });
+  const occurrence = scheduling.occurrence(plan, due);
+  assert.ok(occurrence);
+  const expected = managementBaseline(favorites, [one.id]);
+  await favorites.claim([occurrence], due.toISOString());
+  const result = await favorites.manage({ edits: [{ id: one.id, modelId: one.modelId, maxTokens: 4096 }], removeIds: [], concurrency: expected.concurrency, expected });
+  assert.deepEqual(result.edited, [one.id]);
+  assert.equal(favorites.state.favorites.find(item => item.id === one.id).maxTokens, 4096);
+});
+
+for (const action of ['create', 'resume', 'reschedule', 'master']) test(`plan ${action} between minute start and polling never issues a past request`, async context => {
+  const { favorites, runner, upstream, one } = await setup(context);
+  const due = futureMinute().getTime();
+  const times = [due, due + 60000].map(instant => new Date(instant).toISOString().slice(11, 16));
+  const definition = { ...config, favoriteIds: [one.id], kinds: ['candy'], enabled: true, timeZone: 'UTC', times };
+  if (action === 'master') await favorites.settings({ enabled: false });
+  const prior = action === 'create' ? null : await createPlan(favorites, { ...definition, enabled: action !== 'resume', times: action === 'reschedule' ? times.slice(1) : times });
+  const scheduler = new scheduling.Scheduler(favorites, () => new Date(due - 1000));
+  context.after(() => scheduler.close());
+  const clock = context.mock.method(Date, 'now', () => due + 1000);
+  try {
+    if (action === 'master') await favorites.settings({ enabled: true });
+    else if (prior) await updatePlan(favorites, prior, definition);
+    else await createPlan(favorites, definition);
+  } finally { clock.mock.restore(); }
+  await scheduler.tick(new Date(due + 4000));
+  assert.deepEqual(runner.list(), []);
+  assert.deepEqual(favorites.state.claims, []);
+  await scheduler.tick(new Date(due + 64000));
+  await waitFor(() => runner.list()[0]?.status === 'completed');
+  assert.equal(upstream.seen.requests.length, 1);
+  assert.equal(runner.list()[0].scheduledAt, new Date(due + 60000).toISOString());
+});
+
+test('claim rechecks a resumed plan without excluding unrelated or cosmetically edited plans', async context => {
+  const { favorites, runner, dir, one, two } = await setup(context);
+  const due = futureMinute();
+  const definition = { ...config, timeZone: 'UTC', kinds: ['candy'], enabled: true, times: [due.toISOString().slice(11, 16)] };
+  const first = await favorites.savePlan({ ...definition, favoriteIds: [one.id] });
+  const second = await favorites.savePlan({ ...definition, favoriteIds: [two.id] });
+  const stale = [first, second].map(plan => scheduling.occurrence(plan, due));
+  assert.ok(stale.every(Boolean));
+  const clock = context.mock.method(Date, 'now', () => due.getTime());
+  try {
+    const paused = await updatePlan(favorites, first, { enabled: false });
+    await updatePlan(favorites, paused, { enabled: true });
+    await updatePlan(favorites, second, { name: 'renamed' });
+    await favorites.settings({ enabled: true });
+  } finally { clock.mock.restore(); }
+  await favorites.close();
+  const restored = new Favorites({ dir, runner }); await restored.init();
+  context.after(() => restored.close());
+  const claimed = await restored.claim(stale, due.toISOString());
+  assert.deepEqual(claimed.map(item => item.plan.id), [second.id]);
+  assert.equal(scheduling.occurrence(restored.state.plans.find(plan => plan.id === first.id), due), null);
+});
 
 for (const stage of ['reserve', 'start']) {
   test(`lowering automatic concurrency during usage ${stage} defers the unsent request`, async t => {
     const replies = [];
     const { favorites, runner, seen } = await enhancementSetup(t, { handler: ({ complete }) => replies.push(complete) });
-    const start = new Date(Math.floor(Date.now() / 60000) * 60000), next = new Date(+start + 60000);
+    const start = futureMinute(), next = new Date(+start + 60000);
     for (const [modelId, at] of [['fixture/one', start], ['fixture/two', next]]) {
       const favorite = await favorites.save({ modelId });
       await favorites.savePlan({ ...config, timeZone: 'UTC', times: [at.toISOString().slice(11, 16)],
@@ -62,11 +212,48 @@ for (const stage of ['reserve', 'start']) {
   });
 }
 
+test('two automatic requests sharing a start write respect a lowered limit at dispatch', async context => {
+  const replies = [];
+  const { favorites, runner, seen } = await enhancementSetup(context, { handler: ({ complete }) => replies.push(complete) });
+  const start = futureMinute();
+  for (const modelId of ['fixture/one', 'fixture/two']) {
+    const favorite = await favorites.save({ modelId });
+    await favorites.savePlan({ ...config, timeZone: 'UTC', times: [start.toISOString().slice(11, 16)],
+      favoriteIds: [favorite.id], kinds: ['candy'], enabled: true });
+  }
+  await favorites.settings({ enabled: true, concurrency: 2 });
+  const scheduler = new scheduling.Scheduler(favorites, () => new Date(+start - 60000));
+  context.after(() => scheduler.close());
+  const queue = runner.queuePolicy, prepare = queue.prepareStart.bind(queue);
+  let waiting = 0, release;
+  const gate = new Promise(resolve => { release = resolve; });
+  context.mock.method(queue, 'prepareStart', async run => {
+    waiting++;
+    await gate;
+    return prepare(run);
+  });
+  try {
+    await scheduler.tick(start);
+    await waitFor(() => waiting === 2);
+    await favorites.settings({ concurrency: 1 });
+  } finally { release(); }
+  await waitFor(() => replies.length > 1 || replies.length === 1 && runner.queueStatus().queued.some(item => item.reason === 'concurrency'));
+  assert.equal(seen.length, 1);
+  await waitFor(() => queue.pendingStarts.size === 0);
+  replies[0]('最终答案：21');
+  await waitFor(() => replies.length === 2);
+  replies[1]('最终答案：21');
+  await waitFor(() => runner.list().every(run => run.status === 'completed'));
+  assert.equal(seen.length, 2);
+  assert.equal(runner.usage.summary().knownRequests, 2);
+  assert.equal(Object.values(runner.usage.file.data.entries).filter(entry => entry.state === 'released').length, 1);
+});
+
 for (const parameters of [{ api: 'responses' }, { maxTokens: 32 }, { prompt: 'changed' }, { effort: 'high' }, { timeoutMs: 0 }]) {
   test(`editing ${Object.keys(parameters)[0]} cancels an unsent automatic request without repeating the claimed slot`, async t => {
     const releases = [];
     const { favorites, runner, upstream, one, two } = await setup(t, ({ complete }) => releases.push(complete));
-    const start = new Date(Math.floor(Date.now() / 60000) * 60000);
+    const start = futureMinute();
     const schedule = { ...config, timeZone: 'UTC', times: [start.toISOString().slice(11, 16)], kinds: ['pelican'], enabled: true };
     await favorites.savePlan({ ...schedule, favoriteIds: [one.id] });
     const plan = await favorites.savePlan({ ...schedule, favoriteIds: [two.id] });
@@ -77,7 +264,7 @@ for (const parameters of [{ api: 'responses' }, { maxTokens: 32 }, { prompt: 'ch
     await waitFor(() => releases.length === 1);
     const queued = runner.list().find(run => run.favoriteId === two.id);
     assert.equal(queued.status, 'queued');
-    const updated = await favorites.savePlan({ ...plan, parameters });
+    const updated = await updatePlan(favorites, plan, { parameters });
     assert.equal(updated.revision, plan.revision);
     releases[0](FIXTURE_HTML);
     await waitFor(() => runner.get(queued.id).status === 'cancelled' || releases.length > 1);
@@ -92,7 +279,7 @@ for (const parameters of [{ api: 'responses' }, { maxTokens: 32 }, { prompt: 'ch
 test('editing only animation settings does not drop a queued automatic candy run', async t => {
   const releases = [];
   const { favorites, runner, upstream, one, two } = await setup(t, ({ complete }) => releases.push(complete));
-  const start = new Date(Math.floor(Date.now() / 60000) * 60000);
+  const start = futureMinute();
   const schedule = { ...config, timeZone: 'UTC', times: [start.toISOString().slice(11, 16)], kinds: ['candy'], enabled: true };
   for (const favorite of [one, two]) await favorites.savePlan({ ...schedule, favoriteIds: [favorite.id] });
   await favorites.settings({ enabled: true, concurrency: 1 });
@@ -101,7 +288,7 @@ test('editing only animation settings does not drop a queued automatic candy run
   await scheduler.tick(start);
   await waitFor(() => releases.length === 1);
   assert.equal(runner.list().find(run => run.favoriteId === two.id).status, 'queued');
-  await favorites.savePlan({ ...schedule, enabled: false, favoriteIds: [two.id], kinds: ['pelican'],
+  await createPlan(favorites, { ...schedule, enabled: false, favoriteIds: [two.id], kinds: ['pelican'],
     parameters: { clientMode: 'codex', api: 'responses', prompt: 'changed animation only' } });
   releases[0]('最终答案：21');
   await waitFor(() => releases.length === 2);
@@ -118,7 +305,7 @@ test("plans belong to exactly one model and one supported automatic test, with n
   const first = await favorites.savePlan({ ...config, favoriteIds: [one.id], kinds: ["candy"], enabled: true });
   await assert.rejects(favorites.savePlan({ ...config, favoriteIds: [one.id], kinds: ["candy"] }), /已存在/);
   const second = await favorites.savePlan({ ...config, favoriteIds: [two.id], kinds: ["candy"], times: ["10:00"], enabled: true });
-  await favorites.savePlan({ ...first, enabled: false });
+  await updatePlan(favorites, first, { enabled: false });
   assert.equal(favorites.snapshot().plans.find(p => p.id === second.id).enabled, true);
   assert.deepEqual(favorites.snapshot().plans.find(p => p.id === second.id).times, ["10:00"]);
 });
@@ -127,11 +314,11 @@ test("both schedule modes enforce 24 actual daily starts and deduplicate explici
   const { favorites, one } = await setup(t), hours = Array.from({ length: 24 }, (_, i) => String(i).padStart(2, "0") + ":00");
   const plan = await favorites.savePlan({ ...config, favoriteIds: [one.id], kinds: ["candy"], times: [...hours, "00:00"] });
   assert.equal(plan.times.length, 24);
-  await assert.rejects(favorites.savePlan({ ...plan, times: [...hours, "00:30"] }), /24/);
-  await assert.rejects(favorites.savePlan({ ...plan, mode: "interval", allDay: true, intervalMinutes: 59 }), /24/);
-  await favorites.savePlan({ ...plan, mode: "interval", allDay: true, intervalMinutes: 60 });
-  await assert.rejects(favorites.savePlan({ ...plan, mode: "interval", start: "09:00", end: "18:00", intervalMinutes: 20, allDay: false }), /27.*24/);
-  const changed = await favorites.savePlan({ ...plan, mode: "interval", start: "09:00", end: "18:00", intervalMinutes: 30, allDay: false });
+  await assert.rejects(updatePlan(favorites, plan, { times: [...hours, "00:30"] }), /24/);
+  await assert.rejects(updatePlan(favorites, plan, { mode: "interval", allDay: true, intervalMinutes: 59 }), /24/);
+  const interval = await updatePlan(favorites, plan, { mode: "interval", allDay: true, intervalMinutes: 60 });
+  await assert.rejects(updatePlan(favorites, interval, { mode: "interval", start: "09:00", end: "18:00", intervalMinutes: 20, allDay: false }), /27.*24/);
+  const changed = await updatePlan(favorites, interval, { mode: "interval", start: "09:00", end: "18:00", intervalMinutes: 30, allDay: false });
   assert.equal(scheduling.dailySlots(changed, new Date("2026-11-16T01:00:00Z")).slots.length, 18);
 });
 
@@ -311,7 +498,7 @@ test("interrupted favorites migrations reuse an identical backup instead of accu
 
 for (const kind of ["candy", "pelican"]) for (const concurrency of [1, 2]) test(`${kind} time slots create independent results with automatic concurrency ${concurrency}`, async t => {
   const releases = []; const { favorites, runner, upstream, one } = await setup(t, ({ complete }) => releases.push(complete));
-  const now = new Date(), zone = "UTC", start = new Date(Math.floor(now.getTime() / 60000) * 60000);
+  const zone = "UTC", start = futureMinute();
   const next = new Date(start.getTime() + 60000), clock = date => date.toISOString().slice(11, 16);
   const plan = await favorites.savePlan({ ...config, timeZone: zone, favoriteIds: [one.id], kinds: [kind], times: [clock(start), clock(next)], enabled: true });
   await favorites.settings({ enabled: true, concurrency });
@@ -362,7 +549,7 @@ test('an edited client policy keeps the claimed minute after restart and rejects
     capabilities: () => directAvailable ? { verified: true, gateway: false, apis: ['chat_completions', 'responses'], clients: ['codex'], binding: 'a'.repeat(64) } : null,
     send: () => { throw new Error('This scheduled regression must not send through the direct fixture'); },
   };
-  const start = new Date(Math.floor(Date.now() / 60000) * 60000), next = new Date(start.getTime() + 60000);
+  const start = futureMinute(), next = new Date(start.getTime() + 60000);
   const schedule = { ...config, timeZone: 'UTC', kinds: ['pelican'], enabled: true, times: [start, next].map(date => date.toISOString().slice(11, 16)) };
   const plan = await favorites.savePlan({ ...schedule, favoriteIds: [one.id] });
   await favorites.settings({ enabled: true });
@@ -372,8 +559,8 @@ test('an edited client policy keeps the claimed minute after restart and rejects
   await waitFor(() => runner.list()[0]?.status === 'completed');
   const original = runner.list()[0];
   directAvailable = true;
-  await favorites.savePlan({ ...plan, parameters: { clientMode: 'match' } });
-  await favorites.savePlan({ ...schedule, times: [schedule.times[1]], favoriteIds: [two.id], parameters: { clientMode: 'codex' } });
+  await updatePlan(favorites, plan, { parameters: { clientMode: 'match' } });
+  await createPlan(favorites, { ...schedule, times: [schedule.times[1]], favoriteIds: [two.id], parameters: { clientMode: 'codex' } });
   directAvailable = false;
   await scheduler.close(); await favorites.close(); await runner.close();
   const store = new RunStore(dir); await store.init();
@@ -407,8 +594,8 @@ test('scheduled manual Messages keeps zero and its default cap across standard a
           return fetch(direct.url + '/v1/messages', { method: 'POST', body: JSON.stringify(body), signal });
         },
       };
-      const start = new Date(Math.floor(Date.now() / 60000) * 60000);
-      await favorites.savePlan({ ...config, timeZone: 'UTC', favoriteIds: [one.id], kinds: [kind], enabled: true, times: [start.toISOString().slice(11, 16)],
+      const start = futureMinute();
+      await createPlan(favorites, { ...config, timeZone: 'UTC', favoriteIds: [one.id], kinds: [kind], enabled: true, times: [start.toISOString().slice(11, 16)],
         parameters: { api: 'messages', clientMode, maxTokens: 0 } });
       await favorites.settings({ enabled: true });
       const scheduler = new scheduling.Scheduler(favorites, () => new Date(start.getTime() - 60000));
@@ -431,8 +618,8 @@ test('scheduled manual Messages keeps zero and its default cap across standard a
 test("pausing preserves slot identity and a schedule edit starts a new revision", async t => {
   const { favorites, one } = await setup(t);
   const first = await favorites.savePlan({ ...config, favoriteIds: [one.id], kinds: ["candy"], enabled: true });
-  const paused = await favorites.savePlan({ ...first, enabled: false }); assert.equal(paused.revision, first.revision);
-  const edited = await favorites.savePlan({ ...paused, times: ["10:00"] }); assert.equal(edited.revision, first.revision + 1);
+  const paused = await updatePlan(favorites, first, { enabled: false }); assert.equal(paused.revision, first.revision);
+  const edited = await updatePlan(favorites, paused, { times: ["10:00"] }); assert.equal(edited.revision, first.revision + 1);
 });
 
 test("migration splits enabled legacy combinations into independent candy and animation plans", async t => {

@@ -9,9 +9,12 @@ const completed = output => ({ type: 'response.completed', response: { status: '
 const message = text => ({ type: 'message', content: [{ type: 'output_text', text }] });
 
 async function setup(t, frames) {
-  const upstream = await fingerprintGateway(t, { handler: ({ res, chunk }) => {
+  const upstream = await fingerprintGateway(t, { handler: async ({ res, chunk }) => {
     res.writeHead(200, { 'content-type': 'text/event-stream' });
-    for (const frame of frames) chunk(frame);
+    for (const frame of frames) {
+      if (typeof frame === 'function') await frame(res);
+      else chunk(frame);
+    }
     res.end();
   } });
   const gateway = new Gateway({ url: upstream.url, configDir: await temporary(t) });
@@ -38,6 +41,180 @@ async function fingerprint(t, frames, strict = true) {
   const { gateway } = await setup(t, frames);
   return sampleFingerprint(gateway, { model: 'fixture/responses', api: 'responses', maxTokens: 4096, strict }, { prompt: 'synthetic numbers', expected_count: 300 });
 }
+
+const answerDelta = (item_id, delta, output_index = 7) => ({ type: 'response.output_text.delta', item_id, output_index, content_index: 0, delta });
+
+test('a shortened fingerprint prefix cancels the early stop until sufficient numbers arrive again', async context => {
+  const sample = await fingerprint(context, [answerDelta('answer', numberReply(320) + ', '),
+    { type: 'response.output_text.done', item_id: 'answer', output_index: 7, content_index: 0, text: '12, 13' },
+    () => new Promise(resolve => setTimeout(resolve, 1750)),
+    completed([{ ...message(numberReply(300)), id: 'answer' }])], false);
+  assert.equal(sample.state, 'complete');
+  assert.equal(sample.raw_text, numberReply(300));
+});
+
+test('a stable Responses terminal empty string retracts only its own answer, even after renumbering', async context => {
+  const value = await consume(context, [answerDelta('first', 'reason\n'), answerDelta('answer', '最终答案：21', 8),
+    completed([{ ...message(''), id: 'answer' }])], 'generation');
+  assert.equal(value.content, 'reason\n');
+  const blank = await consume(context, [answerDelta('answer', '最终答案：21'), completed([{ ...message(''), id: 'answer' }])], 'generation');
+  assert.equal(blank.content, '');
+});
+
+for (const strict of [true, false]) test(`stable empty terminal cannot score a ${strict ? 'strict' : 'non-strict'} fingerprint prefix`, async context => {
+  const sample = await fingerprint(context, [answerDelta('answer', numberReply(320) + ', '), completed([{ ...message(''), id: 'answer' }])], strict);
+  assert.equal(sample.state, 'failed');
+  assert.equal(sample.count, 0);
+  assert.equal(sample.text, '');
+  assert.equal(sample.raw_text, '');
+});
+
+for (const [label, text, state, count] of [
+  ['empty', '', 'failed', 0], ['short', '12, 13', 'failed', 2],
+  ['revised', '14, '.repeat(300), 'truncated', 300], ['missing', undefined, 'truncated', 300],
+]) test(`incomplete Responses respects ${label} terminal text for a stable fingerprint part`, async context => {
+  const prefix = numberReply(320) + ', ';
+  const final = { type: 'response.incomplete', response: { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' },
+    output: [{ ...message(text), id: 'answer' }] } };
+  const sample = await fingerprint(context, [answerDelta('answer', prefix), final], false);
+  assert.equal(sample.state, state);
+  assert.equal(sample.count, count);
+  assert.equal(sample.raw_text, text ?? prefix);
+  assert.equal((await fingerprint(context, [final], false)).state, 'failed');
+});
+
+test('an incomplete snapshot cannot substitute unrelated or anonymous answers for a fingerprint prefix', async context => {
+  const prefix = numberReply(320) + ', ';
+  const sample = await fingerprint(context, [answerDelta('answer', prefix, 0), {
+    type: 'response.incomplete', response: { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' },
+      output: [message('unexpected text'), { ...message('14, '.repeat(300)), id: 'unrelated' }] },
+  }], false);
+  assert.equal(sample.state, 'truncated');
+  assert.equal(sample.raw_text, prefix);
+});
+
+for (const status of ['completed', 'incomplete']) test(`named SSE ${status} without a duplicate type reconciles output and usage`, async context => {
+  const usage = { input_tokens: 12, output_tokens: 18, total_tokens: 30 };
+  const response = { status, usage, output: [{ ...message(''), id: 'answer' }],
+    ...(status === 'incomplete' ? { incomplete_details: { reason: 'max_output_tokens' } } : {}) };
+  const frames = [answerDelta('answer', numberReply(320) + ', '), res => res.write(`event: response.${status}\n`), { response }];
+  const sample = await fingerprint(context, frames, false);
+  assert.equal(sample.state, 'failed');
+  assert.equal(sample.count, 0);
+  assert.deepEqual(sample.usage, usage);
+  const result = await consume(context, frames, 'generation');
+  assert.equal(result.content, '');
+  assert.equal(result.finishReason, status === 'completed' ? 'stop' : 'length');
+  assert.deepEqual(result.usage, usage);
+});
+
+for (const [label, body, event = 'completed'] of [
+  ['empty payload', {}], ['null payload', null], ['null response', { response: null }], ['array response', { response: [] }],
+  ['usage alone', { response: { usage: { total_tokens: 42 } } }], ['empty status', { status: '' }],
+  ['explicit type alone', { type: 'response.completed' }], ['missing incomplete status', {}, 'incomplete'],
+  ['mismatched status', { status: 'failed', response: { status: 'completed' } }],
+  ['conflicting type', { type: 'response.incomplete', response: { status: 'completed' } }],
+]) test(`named SSE terminal rejects ${label} in generation and both fingerprint modes`, async context => {
+  const frames = [answerDelta('answer', '23, '.repeat(300)), res => res.write(`event: response.${event}\n`), body];
+  for (const strict of [true, false]) {
+    const sample = await fingerprint(context, frames, strict);
+    assert.equal(sample.state, 'failed'); assert.equal(sample.count, 300); assert.match(sample.error, /Responses/);
+    if (body?.response?.usage) assert.deepEqual(sample.usage, body.response.usage);
+  }
+  const { gateway, payload } = await setup(context, frames);
+  let reported;
+  await assert.rejects(gateway.generate(payload, { onChunk: chunk => { if (chunk.usage) reported = chunk.usage; } }), /Responses/);
+  if (body?.response?.usage) assert.deepEqual(reported, body.response.usage);
+});
+
+for (const status of ['completed', 'incomplete']) test(`mixed Responses terminal honors outer ${status} retraction without concatenating output lists`, async context => {
+  const usage = { total_tokens: 42 };
+  const response = { status, usage, ...(status === 'incomplete' ? { incomplete_details: { reason: 'max_output_tokens' } } : {}) };
+  const start = [answerDelta('answer', '23, '.repeat(300)), res => res.write(`event: response.${status}\n`)];
+  const source = { response, output: [{ ...message(''), id: 'answer' }] };
+  const frames = [...start, source];
+  const result = await consume(context, frames, 'generation');
+  assert.equal(result.content, ''); assert.deepEqual(result.usage, usage);
+  for (const strict of [true, false]) {
+    const sample = await fingerprint(context, frames, strict);
+    assert.equal(sample.state, 'failed'); assert.deepEqual(sample.usage, usage);
+    if (!strict || status === 'completed') assert.equal(sample.count, 0);
+  }
+  const nested = { ...source, type: `response.${status}`, response: { ...response, output: [{ ...message('revised'), id: 'answer' }] } };
+  assert.equal((await consume(context, [...start, nested], 'generation')).content, 'revised');
+});
+
+for (const [label, outer, status, inner] of [
+  ['outer refusal', { output: [{ type: 'message', content: [{ type: 'refusal', refusal: 'synthetic' }] }] }, 'completed'],
+  ['outer limit', { incomplete_details: { reason: 'max_output_tokens' } }, 'completed'],
+  ['outer filter', { incomplete_details: { reason: 'content_filter' } }, 'completed'],
+  ['outer filter with nested limit', { incomplete_details: { reason: 'content_filter' } }, 'incomplete', { incomplete_details: { reason: 'max_output_tokens' } }],
+  ['inner filter with outer limit', { incomplete_details: { reason: 'max_output_tokens' } }, 'incomplete', { incomplete_details: { reason: 'content_filter' } }],
+]) test(`mixed Responses terminal rejects ${label} without losing usage`, async context => {
+  const usage = { input_tokens: 10, output_tokens: 32, total_tokens: 42 };
+  const body = { ...outer, usage: { input_tokens: 10 }, response: { ...inner, status, usage: { output_tokens: 32, total_tokens: 42 } } };
+  const frames = [answerDelta('answer', '23, '.repeat(300)), res => res.write(`event: response.${status}\n`), body];
+  for (const strict of [true, false]) {
+    const sample = await fingerprint(context, frames, strict);
+    assert.equal(sample.state, 'failed'); assert.equal(sample.count, 300); assert.deepEqual(sample.usage, usage);
+  }
+  const { gateway, payload } = await setup(context, frames);
+  let reported;
+  await assert.rejects(gateway.generate(payload, { onChunk: chunk => { if (chunk.usage) reported = chunk.usage; } }), /Responses|拒绝/);
+  assert.deepEqual(reported, usage);
+});
+
+for (const nested of [true, false]) test(`named SSE terminal accepts ${nested ? 'nested' : 'flat'} completion and merges usage without counting it twice`, async context => {
+  const usage = { input_tokens: 10, output_tokens: 32, total_tokens: 42 };
+  const body = nested ? { usage: { input_tokens: 10, output_tokens: 28 }, response: { status: 'completed', usage: { output_tokens: 32, total_tokens: 42 } } } : { status: 'completed', usage };
+  const frames = [answerDelta('answer', '23, '.repeat(300)), res => res.write('event: response.completed\n'), body];
+  for (const strict of [true, false]) {
+    const sample = await fingerprint(context, frames, strict);
+    assert.equal(sample.state, 'complete'); assert.equal(sample.count, 300); assert.deepEqual(sample.usage, usage);
+  }
+  const result = await consume(context, frames, 'generation');
+  assert.equal(result.finishReason, 'stop'); assert.deepEqual(result.usage, usage);
+});
+
+test('absent text, legacy IDs and empty deltas do not retract Responses output', async context => {
+  const text = numberReply(300);
+  const frames = [answerDelta('answer', text), answerDelta('answer', ''), completed([
+    { ...message(undefined), id: 'answer' }, message(''), { ...message(''), id: 'unrelated' },
+  ])];
+  assert.equal((await consume(context, frames, 'generation')).content, text);
+  assert.equal((await fingerprint(context, frames)).raw_text, text);
+});
+
+for (const strict of [true, false]) test(`short numeric frames retain ${strict ? 'strict' : 'non-strict'} counts, split values and late revisions`, async context => {
+  const pieces = ['2', '3, ', '0, 356, 00', '1, ', ...Array(298).fill('5, '), '2', 'e', '+', '1, '];
+  const frames = pieces.map(piece => answerDelta('answer', piece));
+  const raw = pieces.join('');
+  const sample = await fingerprint(context, [...frames, completed([])], strict);
+  assert.equal(sample.raw_text, raw);
+  assert.equal(sample.state, strict ? 'complete' : 'truncated');
+  assert.equal(sample.count, strict ? 301 : 300);
+  assert.equal(sample.text, strict ? raw : [23, 1, ...Array(298).fill(5)].join(', '));
+  const revised = await fingerprint(context, [...frames, completed([{ ...message(numberReply(300)), id: 'answer' }])], strict);
+  assert.equal(revised.state, 'complete');
+  assert.equal(revised.count, 300);
+  assert.equal(revised.raw_text, numberReply(300));
+});
+
+for (const strict of [true, false]) test(`short ${strict ? 'strict' : 'non-strict'} numeric frames avoid repeatedly scanning all preceding answers`, async context => {
+  const text = '23, '.repeat(600);
+  const frames = [...Array(600).fill(answerDelta('answer', '23, ')), completed([])];
+  const original = String.prototype.matchAll;
+  let scanned = 0;
+  const observer = context.mock.method(String.prototype, 'matchAll', function (...args) {
+    if (this.startsWith('23, ')) scanned += this.length;
+    return original.apply(this, args);
+  });
+  const sample = await fingerprint(context, frames, strict).finally(() => observer.mock.restore());
+  assert.equal(sample.raw_text, text);
+  assert.equal(sample.state, strict ? 'complete' : 'truncated');
+  assert.equal(sample.count, strict ? 600 : 300);
+  assert.ok(scanned < text.length * 10, `Scanned ${scanned} characters for ${text.length} bytes`);
+});
 
 for (const done of [false, true]) test(`an earlier text part is extended in place${done ? ' at done' : ' at completion'}`, async t => {
   const item = { item_id: 'answer', output_index: 0 };

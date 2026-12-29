@@ -1,4 +1,5 @@
 import { generationTimeout, generationTimeoutFromSeconds, nonnegativeInteger, normalizeParameters, parameterDefaults } from "../lib/test-parameters.mjs";
+import { KEEPALIVE_BYTES } from '../lib/request-limits.mjs';
 
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const clone = value => structuredClone(value);
@@ -9,7 +10,7 @@ export function createSettingsUI({ api, defaultPrompt = "", readFields, writeFie
   let kind = "pelican", revision = 0, presetGeneration = 0, debounce, job = null, failedJob = null, pendingCommand = null, retrying = null, stopped = false, disposed = false, pageClosing = false, state = "saved", message = "", recoveryError = "";
   let capabilities = { memory: false }, server = { manual: Object.fromEntries(kinds.map(k => [k, parameterDefaults(k, defaultPrompt)])), retention: { days: 7 }, progressNotice: { enabled: true }, presets: [], presetCatalog: [] };
   const drafts = new Map(), dirty = new Map();
-  let conflict = null, correctionKind = null;
+  let conflict = null, correctionKind = null, deferredRevision = null, checkingDeferred = null, notificationRead = null;
   const resubmitOnly = () => state === "failed" && failedJob?.outcome === "rejected" && !failedJob.kind && !failedJob.patch.retention && !dirty.size;
   const status = (next, detail = "", { correction = null } = {}) => {
     if (next === "failed" || next === "conflict") cancelPending("前一项设置尚未保存，排队的操作已取消，请核对后重新提交");
@@ -56,6 +57,7 @@ export function createSettingsUI({ api, defaultPrompt = "", readFields, writeFie
   function applyServer(value) {
     if (!value || value.revision < revision) return;
     revision = value.revision;
+    if (deferredRevision !== null && revision >= deferredRevision) deferredRevision = null;
     for (const key of ["retention", "progressNotice", "presets", "presetCatalog", 'queue']) if (value[key] !== undefined) server[key] = clone(value[key]);
     if (value.presets) server.presetCatalog = value.presets.map(({ id, name, kind, createdAt, updatedAt }) => ({ id, name, kind, createdAt, updatedAt }));
     for (const k of kinds) if (value.manual?.[k]) {
@@ -179,7 +181,6 @@ export function createSettingsUI({ api, defaultPrompt = "", readFields, writeFie
   function manualJob(mode) {
     const value = draftParameters(mode, drafts.get(mode));
     const patch = { manual: { [mode]: value } };
-    if (new TextEncoder().encode(JSON.stringify({ expectedRevision: revision, patch })).byteLength > 65536) throw new Error("设置请求超过 64 KiB，请缩短提示词或将部分思考档位改为默认");
     return { kind: mode, value, edit: dirty.get(mode), base: clone(server.manual[mode]), patch };
   }
   async function reconcile(current, explicit = false) {
@@ -213,12 +214,20 @@ export function createSettingsUI({ api, defaultPrompt = "", readFields, writeFie
     return null;
   }
   async function execute(current) {
+    let deferred = false;
     const pendingTimer = timers.setTimeout(() => { if (job === current) { current.delayed = true; status("pending", "保存尚未确认，生成可继续；草稿已保留"); } }, 5000);
     try {
       for (;;) {
         let received = false;
         try {
-          const result = await bounded("api/settings/save", { method: "POST", body: JSON.stringify({ expectedRevision: current.expectedRevision, patch: current.patch, ...(current.previewToken ? { previewToken: current.previewToken } : {}) }), ...(current.keepalive ? { keepalive: true } : {}) }, 10000, current.controller = new AbortController());
+          const body = JSON.stringify({ expectedRevision: current.expectedRevision, patch: current.patch, ...(current.previewToken ? { previewToken: current.previewToken } : {}) });
+          if (current.keepalive && new TextEncoder().encode(body).byteLength > KEEPALIVE_BYTES) {
+            if (!current.kind) throw Object.assign(new Error('设置超过离页保存上限 64 KiB'), { status: 413 });
+            deferred = true;
+            status('pending', '草稿超过离页保存上限，页面恢复后再保存');
+            return;
+          }
+          const result = await bounded("api/settings/save", { method: "POST", body, ...(current.keepalive ? { keepalive: true } : {}) }, 10000, current.controller = new AbortController());
           if (disposed) return;
           received = true;
           acknowledge(current, result);
@@ -250,14 +259,33 @@ export function createSettingsUI({ api, defaultPrompt = "", readFields, writeFie
       if (job === current) job = null;
       current.settleFeedback?.(current.confirmed ? { state: "saved", revision, message: "本组设置已保存到本地" }
         : { state: "failed", revision, message: disposed ? "页面已关闭，保存结果尚未确认" : message });
-      if (!stopped && !disposed) pump({ keepalive: pageClosing });
+      if (!deferred && !stopped && !disposed) pump({ keepalive: pageClosing });
     }
   }
   function showCorrection(mode, error) {
     status('failed', `请修改「${modeNames[mode]}」参数：${error.message}`, { correction: mode });
   }
+  async function refreshDeferred() {
+    status('pending', '正在核对其他页面更新的设置…');
+    const expected = deferredRevision;
+    try {
+      const loaded = await (notificationRead ?? bounded('api/settings', {}, 5000));
+      if (disposed || deferredRevision === null) return;
+      if (loaded.recoveryError) throw Error(loaded.recoveryError);
+      const remote = checkedSettings(loaded.settings, kind);
+      if (remote.revision < expected) throw Error('服务器设置尚未同步，请重试核对');
+      if (remote.revision >= deferredRevision) applyServer(remote);
+    } catch (error) {
+      if (!disposed && deferredRevision === expected) {
+        stopped = true; status('failed', `${error.message}；请重试核对设置`);
+      }
+    } finally {
+      checkingDeferred = null;
+      if (!stopped && !disposed) pump();
+    }
+  }
   function pump({ keepalive = false } = {}) {
-    if (job || stopped || disposed || recoveryError || !checkDrafts()) return;
+    if (job || checkingDeferred || stopped || disposed || recoveryError || !checkDrafts()) return;
     if (pendingCommand && commandState(pendingCommand, server, false) === "conflict") cancelPending("排队期间设置已变化，操作未提交，请核对后再试");
     let current = pendingCommand;
     if (current) pendingCommand = null;
@@ -271,13 +299,14 @@ export function createSettingsUI({ api, defaultPrompt = "", readFields, writeFie
       }
       if (!current) {
         if (correction) return showCorrection(correction.mode, correction.error);
+        if (deferredRevision !== null) { checkingDeferred = refreshDeferred(); return; }
         if (state !== "saved") status("saved", "当前参数与本地设置一致");
         return;
       }
     }
     current.expectedRevision = revision; current.keepalive = keepalive || pageClosing; job = current; status("pending", "正在保存到本地…"); current.promise = execute(current);
   }
-  async function waitFeedback(current = job, feedback) {
+  async function waitFeedback(current = job || (checkingDeferred && { promise: checkingDeferred }), feedback) {
     if (!current) return { state, revision, message };
     let timer;
     try {
@@ -377,6 +406,7 @@ export function createSettingsUI({ api, defaultPrompt = "", readFields, writeFie
     pageshow({ persisted = false } = {}) {
       if (!persisted) return;
       pageClosing = false;
+      if (job) job.keepalive = false;
       record();
       if (!job && !stopped && dirty.size) pump();
     },
@@ -386,11 +416,30 @@ export function createSettingsUI({ api, defaultPrompt = "", readFields, writeFie
       const loaded = await bounded("api/settings", {}, 5000); if (loaded.recoveryError) throw new Error(loaded.recoveryError);
       applyServer(checkedSettings(loaded.settings)); return snapshot();
     },
-    async invalidate() {
+    async invalidate(nextRevision) {
+      if (disposed) return;
       if (conflict?.checking) conflict.invalidated = true;
-      if (stopped || correctionKind) return;
+      if (Number.isSafeInteger(nextRevision) && nextRevision <= revision) return;
+      deferredRevision = Math.max(deferredRevision ?? revision, Number.isSafeInteger(nextRevision) ? nextRevision : revision);
+      notificationRead = null;
+      if (stopped || correctionKind || checkingDeferred) return;
       if (dirty.size || job) { status("pending", "其他页面更新了设置；当前草稿已保留，保存时会核对冲突"); return; }
-      try { await this.refresh(); } catch (error) { status("failed", error.message); }
+      const request = notificationRead = bounded('api/settings', {}, 5000);
+      const current = () => request === notificationRead && deferredRevision !== null && !disposed && !stopped &&
+        !correctionKind && !checkingDeferred && !dirty.size && !job && !retrying;
+      presetGeneration++;
+      try {
+        const loaded = await request;
+        if (!current()) return;
+        if (loaded.recoveryError) throw Error(loaded.recoveryError);
+        const remote = checkedSettings(loaded.settings);
+        if (remote.revision < deferredRevision) throw Error('服务器设置尚未同步，请重试核对');
+        applyServer(remote);
+      } catch (error) {
+        if (current()) status('failed', error.message);
+      } finally {
+        if (notificationRead === request) notificationRead = null;
+      }
     },
     async retry({ preview = false } = {}) {
       if (job || disposed || recoveryError || state === "conflict") return { state, revision, message };
@@ -426,7 +475,7 @@ export function createSettingsUI({ api, defaultPrompt = "", readFields, writeFie
       stopped = false; pump();
     },
     async savePatch(patch, { previewToken, previewRevision, onConfirmed } = {}) {
-      if (previewRevision !== undefined && (job || revision !== previewRevision)) return { state: "failed", message: "设置已变化，请重新预览" };
+      if (previewRevision !== undefined && (job || deferredRevision !== null || revision !== previewRevision)) return { state: "failed", message: "设置已变化，请重新预览" };
       if (retrying || state === "conflict") return { state: "failed", message: "请先核对当前设置" };
       if (failedJob?.outcome === "rejected" && !job) { failedJob = null; stopped = false; }
       if (disposed || pendingCommand || job && !job.kind || stopped || recoveryError || !job && !checkDrafts()) return { state: "failed", message: "请先完成或重试当前设置保存" };

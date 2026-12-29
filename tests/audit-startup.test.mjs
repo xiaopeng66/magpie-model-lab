@@ -8,7 +8,7 @@ import { PassThrough } from "node:stream";
 import { randomUUID } from "node:crypto";
 import { RunStore } from "../lib/store.mjs";
 import { Favorites } from "../lib/favorites.mjs";
-import { startTestServer as startServer, temporary, fakeGateway, waitFor } from "./helpers.mjs";
+import { startTestServer as startServer, temporary, fakeGateway, waitFor, writeManagementBaseline } from "./helpers.mjs";
 import { uiHarness } from "./ui-harness.mjs";
 
 async function occupied(t) {
@@ -34,6 +34,17 @@ test("008: a temporary port handoff still succeeds and closing cancels future re
   await new Promise(resolve => socket.close(resolve));
   assert.equal(await service.ready, port); assert.equal(service.listening, true);
   await service.close(); assert.equal(service.listening, false);
+});
+
+test('a forward clock adjustment does not cut short an in-progress port handoff', async context => {
+  const { socket, port } = await occupied(context);
+  const service = await startServer({ port, dataDir: await temporary(context), startupTimeoutMs: 3000 });
+  const original = Date.now;
+  try {
+    Date.now = () => original() + 86400000;
+    await new Promise(resolve => socket.close(resolve));
+    assert.equal(await service.ready, port);
+  } finally { Date.now = original; await service.close(); }
 });
 
 async function entryFixture(connectPluginService) {
@@ -155,8 +166,11 @@ test("009: repairing the retained configuration and restarting restores normal c
   const boot = await (await fetch(healthy.url + "api/bootstrap", { headers })).json();
   assert.equal(boot.favoritesAvailable, true); assert.equal(boot.favoritesError, "");
   assert.equal(boot.favorites.readOnly, undefined); assert.equal(boot.favorites.enabled, true);
-  assert.equal((await fetch(healthy.url + "api/favorites/manage", { method: "POST", headers,
-    body: JSON.stringify({ edits: [], removeIds: [], concurrency: 5 }) })).status, 200);
+  const manage = expected => fetch(healthy.url + "api/favorites/manage", { method: "POST", headers,
+    body: JSON.stringify({ edits: [], removeIds: [], concurrency: 5, expected }) });
+  assert.equal((await manage()).status, 409);
+  assert.equal(JSON.parse(await readFile(statePath, "utf8")).concurrency, 3);
+  assert.equal((await manage(writeManagementBaseline(boot.favorites, []))).status, 200);
   assert.equal(JSON.parse(await readFile(statePath, "utf8")).concurrency, 5);
   assert.equal(upstream.seen.requests.length, 0);
 });

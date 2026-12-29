@@ -9,6 +9,7 @@ import { failureInfo, requestDiagnosticReport } from "../lib/diagnostics.mjs";
 import { API_LABELS, resolveApi, apiSelectionText, actualRunApi } from '../lib/api-protocol.mjs';
 import { createResultInsights } from "../ui/result-insights.mjs";
 import { createSettingsUI } from "../ui/settings.mjs";
+import { checkRequestBody } from '../lib/request-limits.mjs';
 import { mergeProgress, createRuntimeClock, createRunProgressView } from "../ui/run-progress.mjs";
 import { createAccountTargets } from '../ui/account-targets.mjs';
 import { createRequestControls } from '../ui/request-controls.mjs';
@@ -20,7 +21,7 @@ import { createRunNotes } from '../ui/run-notes.mjs';
 import { targetLabel, normalizeTarget } from '../lib/targets.mjs';
 import { readGrade, suiteCatalog } from '../lib/suites.mjs';
 import { historyMatches } from '../lib/history-index.mjs';
-import { createLabTools } from '../ui/lab-tools.mjs';
+import { createLabTools, savedPath } from '../ui/lab-tools.mjs';
 import { createChangelog } from '../ui/changelog.mjs';
 import { hostedPreview } from '../lib/preview.mjs';
 
@@ -85,7 +86,7 @@ class Element {
   async fire(type, details = {}) { for (const listener of [...(this.handlers[type] || []), this[`on${type}`]].filter(Boolean)) await listener({ preventDefault() {}, target: this, ...details }); }
 }
 
-export async function uiHarness({ bootstrap, detail, create, cleanup, open, openStorage, bank, accounts, exportBatch, saveBatch, gifExport, gifFile, saveGif, copyGif, removeGif, favorites, retests, settings, annotations, retention, writeClipboard, request, intersection = false, trackCollections = false, navigate = () => {}, search = "", pathname = '/', previewNonce, viewport = { width: 1024, height: 768 }, token = "test-only-token", now = Date.now, monotonicNow = () => performance.now() }) {
+export async function uiHarness({ bootstrap, detail, create, cleanup, open, openStorage, bank, accounts, exportBatch, saveBatch, gifExport, gifFile, saveGif, copyGif, removeGif, favorites, retests, settings, annotations, retention, writeClipboard, request, sessionStorage, intersection = false, trackCollections = false, navigate = () => {}, search = "", pathname = '/', previewNonce, viewport = { width: 1024, height: 768 }, token = "test-only-token", now = Date.now, monotonicNow = () => performance.now() }) {
   const source = await readFile(new URL("../ui/favorites.js", import.meta.url), "utf8") + "\n" + (await readFile(new URL("../ui/app.js", import.meta.url), "utf8")).replace(/^import .*;\r?\n/gm, "");
   const html = await readFile(new URL("../ui/index.html", import.meta.url), "utf8");
   const elements = new Map([...html.matchAll(/<([a-z][\w:-]*)\b[^>]*\bid="([^"]+)"[^>]*>/gi)].map(match => {
@@ -129,7 +130,10 @@ export async function uiHarness({ bootstrap, detail, create, cleanup, open, open
     if (path === "api/runs/annotations") return Response.json(await annotations(JSON.parse(options.body)));
     if (path === "api/retention/preview") return Response.json(await retention(path, options));
     if (path === "api/runs" && options.method === "POST") return Response.json(await create(JSON.parse(options.body), event));
-    if (path.startsWith("api/retests")) return Response.json(await retests(path, JSON.parse(options.body)));
+    if (path.startsWith("api/retests")) {
+      const result = await retests(path, JSON.parse(options.body));
+      return result instanceof Response ? result : Response.json(result);
+    }
     if (path === "api/runs/cleanup" && options.method === "POST") return Response.json(await cleanup(JSON.parse(options.body)));
     if (path === "api/storage/open" && options.method === "POST") return Response.json(await openStorage(options));
     if (path === "api/fingerprint/bank" || path === "api/fingerprint/bank/refresh") return Response.json(await bank(path, options));
@@ -180,9 +184,9 @@ export async function uiHarness({ bootstrap, detail, create, cleanup, open, open
     constructor(...args) { super(...(args.length ? args : [now()])); }
     static now() { return now(); }
   }
-  runInNewContext(source, { Date: TestDate, performance: { now: monotonicNow }, crypto: webcrypto, URL: TestURL, Blob, document, fetch, window, parent, history, structuredClone, batchKey, historyBatches, historyTime, recentTestBatches, renderDailyHistory, createBatchRetest, openRetestDrawer, failureInfo, requestDiagnosticReport, API_LABELS, resolveApi, apiSelectionText, createResultInsights, createSettingsUI, mergeProgress, createRuntimeClock, createRunProgressView, createAccountTargets, createExperimentControls, repeatedResultGroups, createPresetManager, generationTimeoutFromSeconds, MESSAGES_ZERO_MAX_TOKENS, createRunNotes, createLabTools, createChangelog, targetLabel, normalizeTarget, readGrade, suiteCatalog, historyMatches, AbortController,
-    hostedPreview, createRequestControls, CLIENT_LABELS, ROUTE_LABELS, chooseClient, clientText, pairEvidence, planRequests, actualRunApi, canRememberEffort, nonnegativeInteger, ...(trackCollections ? { Map: TestMap, Set: TestSet } : {}),
-    navigator: { clipboard: { writeText: writeClipboard || (async value => copied.push(value)) } }, location, matchMedia: () => ({ matches: false }), CSS: { supports: () => true },
+  runInNewContext(source, { Date: TestDate, performance: { now: monotonicNow }, crypto: webcrypto, URL: TestURL, Blob, document, fetch, window, parent, history, structuredClone, batchKey, historyBatches, historyTime, recentTestBatches, renderDailyHistory, createBatchRetest, openRetestDrawer, failureInfo, requestDiagnosticReport, API_LABELS, resolveApi, apiSelectionText, createResultInsights, createSettingsUI, checkRequestBody, mergeProgress, createRuntimeClock, createRunProgressView, createAccountTargets, createExperimentControls, repeatedResultGroups, createPresetManager, generationTimeoutFromSeconds, MESSAGES_ZERO_MAX_TOKENS, createRunNotes, createLabTools, createChangelog, targetLabel, normalizeTarget, readGrade, suiteCatalog, historyMatches, AbortController,
+    hostedPreview, createRequestControls, CLIENT_LABELS, ROUTE_LABELS, chooseClient, clientText, pairEvidence, planRequests, actualRunApi, canRememberEffort, nonnegativeInteger, savedPath, ...(trackCollections ? { Map: TestMap, Set: TestSet } : {}),
+    navigator: { clipboard: { writeText: writeClipboard || (async value => copied.push(value)) } }, location, sessionStorage, matchMedia: () => ({ matches: false }), CSS: { supports: () => true },
     URLSearchParams, Response, TextDecoder, ResizeObserver, ...(intersection ? { IntersectionObserver } : {}), innerWidth: viewport.width, innerHeight: viewport.height, setInterval(callback, delay) { intervals.set(callback, delay); }, setTimeout(callback) { timers.set(++nextTimer, callback); return nextTimer; }, clearTimeout(id) { timers.delete(id); },
     requestAnimationFrame(listener) { frames.set(++nextFrame, listener); return nextFrame; }, cancelAnimationFrame(id) { frames.delete(id); },
     addEventListener(type, listener) { (listeners[type] ||= []).push(listener); }, console });

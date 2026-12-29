@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { temporary, startTestServer, waitFor, FIXTURE_HTML } from './helpers.mjs';
+import { temporary, startTestServer, waitFor, FIXTURE_HTML, writeFavoriteBaseline, writePlanBaseline, writeManagementBaseline } from './helpers.mjs';
 import { fingerprintGateway, referenceFixture, numberReply } from './fingerprint-helpers.mjs';
 import { planRequests, clientText } from '../lib/request-plan.mjs';
 import * as keyAccounts from '../lib/key-accounts.mjs';
@@ -638,7 +638,7 @@ for (const kind of ['pelican', 'candy']) test(`a saved ${kind} plan without clie
   const store = new RunStore(env.service.dataDir); await store.init();
   const runner = new Runner({ store, gateway: new Gateway({ url: env.gateway.url, configDir: env.configDir, directTransport: env.transport }) });
   const favorites = new Favorites({ dir: env.service.dataDir, runner }); await favorites.init();
-  const now = new Date(Math.floor(Date.now() / 60000) * 60000);
+  const now = new Date((Math.floor(Date.now() / 60000) + 2) * 60000);
   const scheduler = new Scheduler(favorites, () => new Date(now.getTime() - 60000));
   context.after(async () => { await scheduler.close(); await favorites.close(); await runner.close(); });
   await favorites.savePlan({ favoriteIds: [favorite.id], kinds: [kind], enabled: true, mode: 'times', timeZone: 'UTC',
@@ -837,11 +837,11 @@ for (const kind of ['candy', 'pelican']) test(`${kind} plan edits and quick enab
   const second = (await env.request('favorites/save', { modelId: 'fixture/chat', account })).favorite;
   const schedule = { kinds: [kind], enabled: true, days: [0, 1, 2, 3, 4, 5, 6], timeZone: 'UTC',
     times: [new Date(Date.now() + 3600000).toISOString().slice(11, 16)], parameters: { api: 'chat_completions' } };
-  const plan = (await env.request('schedules/save', { ...schedule, favoriteIds: [first.id] })).plan;
+  const plan = (await env.request('schedules/save', { ...schedule, favoriteIds: [first.id], expectedFavorite: writeFavoriteBaseline(first) })).plan;
   assert.ok(plan?.enabled);
-  assert.equal((await env.request('schedules/save', { ...schedule, favoriteIds: [second.id] })).status, 200);
+  assert.equal((await env.request('schedules/save', { ...schedule, favoriteIds: [second.id], expectedFavorite: writeFavoriteBaseline(second) })).status, 200);
   const before = await env.request('favorites');
-  const managed = await env.request('favorites/manage', { edits: [
+  const managed = await env.request('favorites/manage', { expected: writeManagementBaseline(before, [first.id, second.id]), edits: [
     { id: first.id, modelId, generationApis: { [kind]: 'messages' } },
     { id: second.id, modelId: second.modelId, maxTokens: 778 },
   ] });
@@ -851,16 +851,23 @@ for (const kind of ['candy', 'pelican']) test(`${kind} plan edits and quick enab
   const saved = await env.request('favorites/save', { id: first.id, modelId, generationApis: { [kind]: 'messages' } });
   assert.equal(saved.status, 409, saved.error);
   assert.deepEqual(await env.request('favorites'), before);
-  const edited = await env.request('schedules/save', { id: plan.id, parameters: { api: 'messages' } });
+  const edit = { id: plan.id, parameters: { api: 'messages' }, expectedPlan: writePlanBaseline(plan),
+    expectedFavorite: writeFavoriteBaseline(before.favorites.find(item => item.id === first.id)) };
+  const edited = await env.request('schedules/save', edit);
   assert.equal(edited.status, 409, edited.error);
+  assert.match(edited.error, /通道|网关/);
   assert.deepEqual(await env.request('favorites'), before);
-  const paused = await env.request('schedules/save', { id: plan.id, enabled: false, parameters: { api: 'messages' } });
+  const paused = await env.request('schedules/save', { ...edit, enabled: false });
   assert.equal(paused.status, 200, paused.error);
   assert.equal(paused.plan.enabled, false, 'A paused plan may retain settings while the user fixes them');
-  const enabled = await env.request('schedules/save', { id: plan.id, enabled: true });
+  const enable = { id: plan.id, enabled: true, expectedPlan: writePlanBaseline(paused.plan) };
+  const enabled = await env.request('schedules/save', enable);
   assert.equal(enabled.status, 409, enabled.error);
-  assert.equal((await env.request('favorites')).plans.find(item => item.id === plan.id).enabled, false);
-  assert.equal((await env.request('schedules/save', { id: plan.id, enabled: true, parameters: { api: 'chat_completions' } })).status, 200);
+  assert.match(enabled.error, /通道|网关/);
+  const after = await env.request('favorites');
+  assert.equal(after.plans.find(item => item.id === plan.id).enabled, false);
+  assert.equal((await env.request('schedules/save', { ...enable, parameters: { api: 'chat_completions' },
+    expectedFavorite: writeFavoriteBaseline(after.favorites.find(item => item.id === first.id)) })).status, 200);
   assert.equal((await env.request('runs')).runs.length, 0);
   assert.equal(env.upstream.seen.requests.length, 0);
   assert.equal(env.gateway.seen.requests.length, 0);
@@ -870,7 +877,7 @@ test('globally enabling automatic tests rechecks current account routes before c
   const modelId = 'fixture/responses', hint = accountId.slice(4, 14), account = { mode: 'pinned', id: accountId };
   const env = await fixture(context, { initialProvider: { responses: '', anthropic: '', accountModels: { [hint]: ['responses'] } } });
   const favorite = (await env.request('favorites/save', { modelId, account })).favorite;
-  const saved = await env.request('schedules/save', { favoriteIds: [favorite.id], kinds: ['candy'], enabled: true,
+  const saved = await env.request('schedules/save', { favoriteIds: [favorite.id], kinds: ['candy'], enabled: true, expectedFavorite: writeFavoriteBaseline(favorite),
     times: [new Date(Date.now() + 3600000).toISOString().slice(11, 16)], parameters: { api: 'messages' } });
   assert.equal(saved.status, 200, saved.error);
   assert.equal((await env.request('schedules/settings', { enabled: false })).status, 200);
@@ -882,7 +889,8 @@ test('globally enabling automatic tests rechecks current account routes before c
   assert.equal(after.enabled, false);
   assert.equal(after.concurrency, before.concurrency);
   assert.equal(after.revision, before.revision);
-  assert.equal((await env.request('schedules/save', { id: saved.plan.id, parameters: { api: 'chat_completions' } })).status, 200);
+  assert.equal((await env.request('schedules/save', { id: saved.plan.id, parameters: { api: 'chat_completions' },
+    expectedPlan: writePlanBaseline(after.plans[0]), expectedFavorite: writeFavoriteBaseline(after.favorites[0]) })).status, 200);
   assert.equal((await env.request('schedules/settings', { enabled: true })).enabled, true);
   assert.equal((await env.request('runs')).runs.length, 0);
   assert.equal(env.upstream.seen.requests.length, 0);

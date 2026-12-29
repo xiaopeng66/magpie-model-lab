@@ -237,7 +237,6 @@ export function createRequestControls({ $, node, api, kind, models, accounts, ta
   function change(mode) {
     modes.set(kind(), mode);
     onChange();
-    update();
   }
   select.addEventListener('change', () => change(select.value));
   compare.addEventListener('change', update);
@@ -289,6 +288,7 @@ export function createRequestControls({ $, node, api, kind, models, accounts, ta
       catalogBadges.set(model.id, item);
       return item;
     },
+    resetCatalog() { catalogBadges.clear(); },
     resetRows() { routeRows.clear(); },
     addRow(id, row) { const host = node('span', 'target-routes'); routeRows.set(id, host); row.querySelector('.selected-name').append(host); },
   };

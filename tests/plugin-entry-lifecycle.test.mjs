@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import { spawn } from "node:child_process";
 import { readFile, access } from "node:fs/promises";
 import { join } from "node:path";
-import { acquireDataOwner } from "../lib/data-owner.mjs";
+import { acquireDataOwner, previousOwnerActive, readDataOwner } from "../lib/data-owner.mjs";
 import { fakeGateway, temporary, waitFor } from "./helpers.mjs";
 
 async function availablePort() {
@@ -69,6 +69,8 @@ for (const hostPendingMs of [0, 2500]) test(hostPendingMs
   const { runs } = await post("api/runs", { kind: "candy", models: [{ id: "fixture/one" }], timeoutMs: 0 });
   await waitFor(async () => (await (await fetch(url + "api/runs/" + runs[0].id, { headers })).json()).content === "partial fixture reply");
   const dataDir = join(dir, "magpie-pelican-bench", "runs");
+  const previous = await readDataOwner(dataDir);
+  assert.ok(previous);
   parent.stdin.end();
   if (hostPendingMs) {
     await waitFor(() => access(join(dataDir, ".data-owner")).then(() => false, error => { if (error.code === "ENOENT") return true; throw error; }), 1000);
@@ -76,6 +78,7 @@ for (const hostPendingMs of [0, 2500]) test(hostPendingMs
   }
   assert.equal(await exited, 0, errors);
   await waitFor(async () => { try { await fetch(url, { signal: AbortSignal.timeout(300) }); return false; } catch { return true; } });
+  await waitFor(async () => !await readDataOwner(dataDir) && (!previous.lease || !await previousOwnerActive(dataDir, previous)), 1000);
   const owner = await acquireDataOwner(dataDir); await owner.release();
   const saved = JSON.parse(await readFile(join(dataDir, runs[0].id, "run.json"), "utf8"));
   assert.equal(saved.status, "interrupted"); assert.equal(saved.content, "partial fixture reply"); assert.equal(saved.progress.phase, "ended");

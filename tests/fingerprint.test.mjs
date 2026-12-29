@@ -361,13 +361,30 @@ test("a changed advertised manifest or only older mirrors cannot overwrite the c
   assert.deepEqual(await readFile(join(dir, "current.json")), pointer);
 });
 
+test('reference update cadence follows elapsed time across calendar jumps', async context => {
+  let mono = 0, clock = Date.now(), calls = 0;
+  const fixture = referenceFixture('2026-11-26T00:00:00Z', true);
+  context.mock.method(Date, 'now', () => clock);
+  context.mock.method(globalThis, 'fetch', async () => ++calls === 1 ? new Response('offline', { status: 503 }) : new Response(fixture.bundle));
+  const bank = new banks.FingerprintBank({ dir: await temporary(context), source: 'http://fixture.invalid/', monoNow: () => mono });
+  context.after(() => bank.close());
+  await bank.init(); bank.current = await bank.install(fixture.cache);
+  await bank.checkForUpdate(); assert.equal(calls, 1);
+  clock -= 86400000; mono += 300000;
+  await bank.checkForUpdate(); assert.equal(calls, 2);
+  assert.equal(bank.status().lastSuccessfulCheckAt, clock);
+  clock += 86400000; mono += 43200000 - 1;
+  await bank.checkForUpdate(); assert.equal(calls, 2);
+  mono++; await bank.checkForUpdate(); assert.equal(calls, 3);
+});
+
 test("failed reference checks retry after five minutes while successful checks keep the twelve hour interval", async t => {
   const dir = await temporary(t), originalFetch = globalThis.fetch, originalNow = Date.now, fixture = referenceFixture("2026-11-26T00:00:00Z", true);
   let clock = originalNow(), unavailable = true, calls = 0;
   Date.now = () => clock;
   globalThis.fetch = async () => { calls++; return unavailable ? new Response("offline", { status: 503 }) : new Response(fixture.bundle); };
   t.after(() => { globalThis.fetch = originalFetch; Date.now = originalNow; });
-  const bank = new banks.FingerprintBank({ dir, source: "http://fixture.invalid/" }); t.after(() => bank.close());
+  const bank = new banks.FingerprintBank({ dir, source: "http://fixture.invalid/", monoNow: () => clock }); t.after(() => bank.close());
   await bank.init(); bank.current = await bank.install(fixture.cache);
   await bank.checkForUpdate(); assert.equal(calls, 1); assert.equal(bank.status().lastSuccessfulCheckAt, 0); assert.ok(bank.status().checkError);
   clock += 4 * 60 * 1000; await bank.checkForUpdate(); assert.equal(calls, 1);
@@ -393,7 +410,7 @@ test("a failed refresh rechecks changed metadata after five minutes without losi
   Date.now = () => clock;
   globalThis.fetch = async input => { requests++; return new Response(String(input).endsWith("bundle.json") ? published.bundle : published.compressed); };
   t.after(() => { globalThis.fetch = originalFetch; Date.now = originalNow; });
-  const bank = new banks.FingerprintBank({ dir, source: "http://fixture.invalid/" }); t.after(() => bank.close());
+  const bank = new banks.FingerprintBank({ dir, source: "http://fixture.invalid/", monoNow: () => clock }); t.after(() => bank.close());
   await bank.init(); bank.current = await bank.install(current.cache); await bank.checkForUpdate(); const success = bank.status().lastSuccessfulCheckAt;
   published = referenceFixture("2026-11-28T00:00:00Z", true); await assert.rejects(bank.refresh(), /清单/);
   assert.equal(bank.status().lastSuccessfulCheckAt, success);

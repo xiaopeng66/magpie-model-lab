@@ -97,12 +97,244 @@ test('disk failure refuses generation and cancellation during admission never ca
   assert.equal(seen.length, 0); assert.equal(runner.get(failed.id).failureKind, 'usage_storage');
 });
 
+test('cancellation during durable fetch-start releases usage and never dispatches', async t => {
+  const { dir, runner, seen, settings } = await enhancementSetup(t), usage = runner.usage;
+  await settings.save({ expectedRevision: settings.snapshot().revision, patch: { queue: {
+    ...policyModule.DEFAULT_QUEUE, minIntervalMs: 60000,
+  } } });
+  let enteredResolve, releaseWrite;
+  const entered = new Promise(resolve => { enteredResolve = resolve; });
+  const gate = new Promise(resolve => { releaseWrite = resolve; });
+  const file = runner.queuePolicy.file, replace = file.replace.bind(file);
+  file.replace = async (path, ...args) => {
+    if (path === file.path) { enteredResolve(); await gate; }
+    return replace(path, ...args);
+  };
+  const [run] = await runner.submit({ kind: 'candy', targets: [{ modelId: 'fixture/one' }] });
+  await entered;
+  const cancelling = runner.cancel(run.id);
+  releaseWrite();
+  await cancelling;
+  file.replace = replace;
+  await waitFor(() => !runner.busy(run.id));
+
+  const saved = runner.get(run.id), physical = saved.physicalRequests[0];
+  const entry = usage.file.data.entries[physical.physicalRequestId];
+  assert.equal(seen.length, 0);
+  assert.equal(saved.status, 'cancelled');
+  assert.equal(physical.state, 'released');
+  assert.equal(entry.state, 'released');
+  assert.equal(entry.startedAt, null);
+  assert.deepEqual(runner.queuePolicy.lastStarted, new Map());
+  assert.deepEqual(JSON.parse(await readFile(join(dir, '.queue', 'state.json'))).lastStarted, {});
+});
+
+test('a slow durable start crossing midnight does not consume the next interval or shift the usage day', async context => {
+  let wall = Date.parse('2026-12-01T23:59:30Z'), monotonic = 0;
+  const sent = [], policy = { ...policyModule.DEFAULT_QUEUE, minIntervalMs: 60000 };
+  const { runner, dir } = await enhancementSetup(context, { settings: { queue: policy }, handler: ({ complete }) => { sent.push(wall); complete(); } });
+  const queue = runner.queuePolicy, usage = runner.usage, replace = queue.file.replace.bind(queue.file);
+  queue.now = usage.now = () => wall;
+  queue.monotonicNow = () => monotonic;
+  usage.timeZone = 'UTC';
+  queue.file.replace = async (path, ...args) => {
+    if (path === queue.file.path && !monotonic) { wall += 50000; monotonic += 50000; }
+    return replace(path, ...args);
+  };
+  const [first] = await runner.submit({ kind: 'candy', targets: [{ modelId: 'fixture/one' }] });
+  await waitFor(() => sent.length === 1 && !runner.busy(first.id));
+  const run = runner.get(first.id), physical = run.physicalRequests[0];
+  assert.equal(physical.startedAt, new Date(sent[0]).toISOString());
+  assert.equal(usage.file.data.entries[physical.physicalRequestId].day, '2026-12-02');
+  assert.equal(usage.summary().knownRequests, 1);
+  queue.noteFailure(run, { upstreamStatus: 429, retryAfterMs: 10000 });
+  wall += 10001; monotonic += 10001;
+  assert.deepEqual(queue.check(run, []), { allowed: false, reason: 'cooldown', until: sent[0] + 60000 });
+  await runner.close();
+  const restored = new policyModule.QueuePolicy(() => policy, { dir, now: () => wall, monotonicNow: () => monotonic });
+  await restored.init();
+  try {
+    assert.deepEqual(restored.check(run, []), { allowed: false, reason: 'cooldown', until: sent[0] + 60000 });
+    wall += 49998; monotonic += 49998;
+    assert.equal(restored.check(run, []).allowed, false);
+    wall++; monotonic++;
+    assert.equal(restored.check(run, []).allowed, true);
+  } finally { await restored.close(); }
+});
+
+test('a crash between dispatch and confirmation restores one full interval and no more', async context => {
+  let wall = 1000;
+  const policy = { ...policyModule.DEFAULT_QUEUE, minIntervalMs: 60000 };
+  const { runner, dir, seen } = await enhancementSetup(context, { settings: { queue: policy } });
+  const queue = runner.queuePolicy, replace = queue.file.replace.bind(queue.file);
+  queue.now = queue.monotonicNow = runner.usage.now = () => wall;
+  let prewritten = false;
+  queue.file.replace = async (path, ...args) => {
+    if (path === queue.file.path) {
+      if (prewritten) throw Error('confirmation unavailable');
+      prewritten = true;
+      wall += 70000;
+    }
+    return replace(path, ...args);
+  };
+  const [first] = await runner.submit({ kind: 'candy', targets: [{ modelId: 'fixture/one', account: { mode: 'pinned', id: 'a' } }] });
+  await waitFor(() => seen.length === 1 && !runner.busy(first.id));
+  const run = runner.get(first.id);
+  await runner.close();
+  assert.match(queue.status().recoveryError, /confirmation unavailable/);
+  for (const elapsed of [0, 10000]) {
+    wall += elapsed;
+    const restored = new policyModule.QueuePolicy(() => policy, { now: () => wall, dir });
+    await restored.init();
+    try {
+      assert.deepEqual(restored.check(run, []), { allowed: false, reason: 'cooldown', until: 131000 });
+      assert.equal(restored.check({ ...run, provider: 'other' }, []).allowed, true);
+    } finally { await restored.close(); }
+  }
+});
+
+test('an overlapping cancelled preparation never replaces an earlier ticket’s actual dispatch', async context => {
+  let wall = 1000, policy = { ...policyModule.DEFAULT_QUEUE };
+  const dir = await mkdtemp(join(tmpdir(), 'queue-overlap-'));
+  context.after(() => rm(dir, { recursive: true, force: true }));
+  const queue = new policyModule.QueuePolicy(() => policy, { now: () => wall, dir });
+  await queue.init();
+  const run = { provider: 'fixture', model: 'fixture/one', accountTarget: { mode: 'pinned', id: 'a' } };
+  const first = await queue.prepareStart(run);
+  assert.equal(queue.check(run, []).allowed, true);
+  const second = await queue.prepareStart(run);
+  wall += 70000;
+  await queue.started(run, wall, first);
+  await queue.cancelStarted(second);
+  await queue.close();
+  wall += 100;
+  policy = { ...policy, minIntervalMs: 60000 };
+  const restored = new policyModule.QueuePolicy(() => policy, { now: () => wall, dir });
+  await restored.init();
+  try {
+    assert.deepEqual(restored.check(run, []), { allowed: false, reason: 'cooldown', until: 131000 });
+  } finally { await restored.close(); }
+});
+
+test('a combined write protects both accounts until dispatch even if the interval elapses while preparing', async context => {
+  let now = 1000;
+  const { runner } = await enhancementSetup(context);
+  const queue = runner.queuePolicy, revision = queue.file.data.revision;
+  queue.now = queue.monotonicNow = () => now;
+  queue.policy = () => ({ ...policyModule.DEFAULT_QUEUE, providers: { fixture: { concurrency: 0, intervalMs: 0 } }, minIntervalMs: 60000 });
+  const runs = ['a', 'b'].map(id => ({ model: 'fixture/one', provider: 'fixture', accountTarget: { mode: 'pinned', id } }));
+  const tickets = await Promise.all(runs.map(run => queue.prepareStart(run)));
+  assert.equal(queue.file.data.revision, revision + 1);
+  assert.equal(queue.file.data.pendingStarts.length, 3);
+  now += 70000;
+  for (const [index, run] of runs.entries()) {
+    assert.equal(queue.check(run, []).allowed, false);
+    assert.equal(queue.check(run, [], tickets[index]).allowed, true);
+  }
+  await Promise.all([queue.started(runs[0], now, tickets[0]), queue.cancelStarted(tickets[1])]);
+  assert.equal(queue.file.data.pendingStarts, undefined);
+  assert.equal(queue.check(runs[0], []).until, 131000);
+  assert.equal(queue.check(runs[1], []).allowed, true);
+});
+
+test('a pinned account disabled during durable start is rejected before dispatch and releases the reservation', async context => {
+  const { runner, seen, candidates } = await enhancementSetup(context);
+  const queue = runner.queuePolicy, prepare = queue.prepareStart.bind(queue);
+  context.mock.method(queue, 'prepareStart', async run => {
+    const ticket = await prepare(run);
+    candidates[0].enabled = false;
+    return ticket;
+  });
+  const [run] = await runner.submit({ kind: 'candy', targets: [{ modelId: 'fixture/one', account: { mode: 'pinned', id: 'a' } }] });
+  await waitFor(() => !runner.busy(run.id) && !['running', 'queued'].includes(runner.get(run.id).status));
+  assert.equal(seen.length, 0);
+  assert.equal(runner.get(run.id).failureKind, 'target_unavailable');
+  assert.equal(runner.get(run.id).physicalRequests[0].state, 'released');
+  assert.equal(runner.usage.summary().knownRequests, 0);
+  assert.deepEqual(queue.file.data.lastStarted, {});
+  assert.equal(queue.pendingStarts.size, 0);
+});
+
+for (const fingerprint of [false, true]) test(`direct ${fingerprint ? 'sample' : 'generation'} rejects a binding changed during durable start`, async context => {
+  let binding = 'a'.repeat(64), dispatched = 0, sent = 0;
+  const { gateway } = await enhancementSetup(context, { gatewayOptions: { directTransport: {
+    capabilities: () => ({ verified: true, apis: ['chat_completions'], binding, accountId: 'a' }),
+    async prepare(request) {
+      if (request.binding !== binding) throw Object.assign(Error('直连绑定已变化'), { status: 409 });
+      return this.send;
+    },
+    async send() { sent++; throw Error('stale binding was sent'); },
+  } } });
+  const clientSelection = { route: 'direct', effective: 'standard', binding };
+  const options = { beforeFetch: async () => {}, onFetch: async () => { binding = 'b'.repeat(64); }, onDispatch: () => { dispatched++; } };
+  if (fingerprint) {
+    const sample = await sampleFingerprint(gateway, { model: 'fixture/one', api: 'chat_completions', effort: '', maxTokens: 1, clientSelection },
+      { prompt: 'test', expected_count: 320 }, options);
+    assert.equal(sample.failureKind, 'target_unavailable');
+  } else {
+    await assert.rejects(gateway.generate({ model: 'fixture/one', messages: [] }, { ...options, clientSelection }), { status: 409 });
+  }
+  assert.equal(dispatched, 0);
+  assert.equal(sent, 0);
+});
+
+test('a fingerprint sample rechecks its pinned account after durable start', async context => {
+  const { gateway, seen, candidates } = await enhancementSetup(context);
+  let dispatched = 0;
+  const sample = await sampleFingerprint(gateway, { model: 'fixture/one', account: 'a', api: 'chat_completions', effort: '', maxTokens: 1 },
+    { prompt: 'test', expected_count: 320 }, { beforeFetch: async () => {}, onFetch: async () => { candidates[0].enabled = false; }, onDispatch: () => { dispatched++; } });
+  assert.equal(seen.length, 0);
+  assert.equal(dispatched, 0);
+  assert.equal(sample.failureKind, 'target_unavailable');
+});
+
+test('direct transport does not dispatch when an async pre-fetch hook is aborted', async () => {
+  let enteredResolve, releaseHook, sent = 0, dispatched = 0;
+  const entered = new Promise(resolve => { enteredResolve = resolve; });
+  const gate = new Promise(resolve => { releaseHook = resolve; });
+  const gateway = new Gateway({ url: 'http://127.0.0.1:1', directTransport: {
+    capabilities: () => ({ verified: true, apis: ['chat_completions'], clients: [], binding: 'a'.repeat(64), accountId: 'a' }),
+    async send() { sent++; throw Error('cancelled direct transport must not be called'); },
+  } });
+  const controller = new AbortController();
+  const pending = gateway.generate({ model: 'fixture/one', api: 'chat_completions', url: 'http://unused/v1/chat/completions',
+    headers: {}, body: { model: 'one', messages: [] } }, {
+    signal: controller.signal, clientSelection: { route: 'direct', effective: 'standard' },
+    onFetch: async () => { enteredResolve(); await gate; },
+    onDispatch: () => { dispatched++; },
+  });
+  await entered;
+  controller.abort();
+  releaseHook();
+  await assert.rejects(pending, error => error.name === 'AbortError');
+  assert.equal(sent, 0);
+  assert.equal(dispatched, 0);
+});
+
+test('rolling back a cancelled start never erases a newer same-scope interval', async () => {
+  let now = 1000;
+  const queue = new policyModule.QueuePolicy(() => ({ ...policyModule.DEFAULT_QUEUE, minIntervalMs: 60000 }), { now: () => now });
+  const run = { provider: 'fixture', model: 'fixture/one', accountTarget: { mode: 'pinned', id: 'a' } };
+  const cancelled = await queue.prepareStart(run);
+  now += 100;
+  const confirmed = await queue.prepareStart(run);
+  await queue.started(run, now, confirmed);
+  await queue.cancelStarted(cancelled);
+  assert.equal(queue.lastStarted.get('provider:fixture'), 1100);
+  now = 61099;
+  assert.deepEqual(queue.check(run, []), { allowed: false, reason: 'cooldown', until: 61100 });
+  now = 61100;
+  assert.deepEqual(queue.check(run, []), { allowed: true });
+});
+
 test('queue rules enforce provider/account limits and long Retry-After without timer overflow', () => {
   assert.equal(typeof policyModule.QueuePolicy, 'function', 'Missing admission policy');
   const queue = new policyModule.QueuePolicy(() => ({ providerConcurrency: 1, accountConcurrency: 1, minIntervalMs: 0, providers: {}, accounts: {} }), { now: () => 1000 });
   const run = { provider: 'fixture', model: 'fixture/one', accountTarget: { mode: 'pinned', id: 'a' } };
   assert.equal(queue.check(run, [{ run }]).reason, 'provider_limit');
   queue.noteFailure(run, { upstreamStatus: 429, retryAfterMs: 172800000 });
+  const repeated = queue.noteFailure(run, { upstreamStatus: 429, retryAfterMs: 1000 });
+  assert.equal(repeated.cooldownUntil, queue.status().cooldowns[0].until);
   assert.equal(queue.check(run, []).until, 172801000);
   assert.equal(queue.nextDelay(172801000), 3600000);
   assert.equal(queue.check({ ...run, accountTarget: { mode: 'pinned', id: 'b' } }, []).allowed, true);
@@ -169,6 +401,182 @@ test('last-started cleanup preserves intervals added later and does not apply di
   now = 4294968294;
   assert.deepEqual(queue.check(run, []), { allowed: true });
   assert.equal(queue.lastStarted.size, 0);
+});
+
+test('queued recovery time stays consistent with the actual 429 cooldown after a clock adjustment', async context => {
+  const { runner, seen } = await enhancementSetup(context);
+  let wall = 172800000, mono = 100;
+  const policy = runner.queuePolicy;
+  policy.now = () => wall; policy.monotonicNow = () => mono;
+  policy.noteFailure({ provider: 'fixture', model: 'fixture/one' }, { upstreamStatus: 429, retryAfterMs: 60000 });
+  const [run] = await runner.submit({ kind: 'candy', models: [{ id: 'fixture/one' }] });
+  await waitFor(() => !runner.pumping);
+  wall -= 86400000; mono += 100;
+  const status = runner.queueStatus();
+  assert.equal(status.cooldowns[0].until, wall + 59900);
+  assert.equal(status.queued[0].until, status.cooldowns[0].until);
+  assert.equal(seen.length, 0);
+  await runner.cancel(run.id);
+});
+
+for (const jump of [86400000, -86400000]) test(`429 duration survives a wall-clock jump of ${jump} ms and restart`, async context => {
+  let wall = 172800000, mono = 100;
+  const { dir } = await standalone(context);
+  const open = async () => {
+    const queue = new policyModule.QueuePolicy(() => policyModule.DEFAULT_QUEUE, { dir, now: () => wall, monotonicNow: () => mono });
+    await queue.init();
+    return queue;
+  };
+  const run = { provider: 'fixture', model: 'fixture/one', accountTarget: { mode: 'pinned', id: 'a' } };
+  const other = { ...run, accountTarget: { mode: 'pinned', id: 'b' } };
+  const queue = await open();
+  queue.noteFailure(run, { upstreamStatus: 429, retryAfterMs: 60000 });
+  await queue.file.pending;
+  wall += jump; mono += 100;
+  assert.deepEqual(queue.check(run, []), { allowed: false, reason: 'cooldown', until: wall + 59900 });
+  assert.equal(queue.check(other, []).allowed, true);
+  assert.equal(queue.status().cooldowns[0].until, wall + 59900);
+  await queue.close();
+  mono = 0;
+  const restored = await open();
+  try {
+    assert.equal(restored.noteFailure(run, { upstreamStatus: 429, retryAfterMs: 1000 }).cooldownUntil, wall + 59900);
+    mono += 59899; wall += 59899;
+    assert.equal(restored.check(run, []).allowed, false);
+    mono++; wall++;
+    assert.deepEqual(restored.check(run, []), { allowed: true });
+    assert.deepEqual(restored.status().cooldowns, []);
+  } finally { await restored.close(); }
+});
+
+test('a live clock jump before a clean restart preserves the remaining start interval', async context => {
+  const { dir } = await standalone(context);
+  let wall = 172800000, mono = 0;
+  const policy = { ...policyModule.DEFAULT_QUEUE, minIntervalMs: 60000 };
+  const open = async () => {
+    const queue = new policyModule.QueuePolicy(() => policy, { dir, now: () => wall, monotonicNow: () => mono });
+    await queue.init();
+    return queue;
+  };
+  const run = { provider: 'fixture', model: 'fixture/one', accountTarget: { mode: 'pinned', id: 'a' } };
+  const queue = await open();
+  await queue.started(run);
+  wall += 86400000; mono += 100;
+  await queue.close();
+  mono = 0;
+  const restored = await open();
+  try {
+    assert.deepEqual(restored.check(run, []), { allowed: false, reason: 'cooldown', until: wall + 59900 });
+    wall += 59900; mono += 59900;
+    assert.deepEqual(restored.check(run, []), { allowed: true });
+  } finally { await restored.close(); }
+});
+
+test('minimum intervals use elapsed monotonic time instead of expiring on wall-clock jumps', async () => {
+  let wall = 1000, monotonic = 0;
+  const queue = new policyModule.QueuePolicy(() => ({ ...policyModule.DEFAULT_QUEUE, minIntervalMs: 60000 }), {
+    now: () => wall, monotonicNow: () => monotonic,
+  });
+  const run = { provider: 'fixture', model: 'fixture/one', accountTarget: { mode: 'pinned', id: 'a' } };
+  await queue.started(run, wall);
+
+  wall += 60000;
+  monotonic += 100;
+  assert.deepEqual(queue.check(run, []), { allowed: false, reason: 'cooldown', until: wall + 59900 });
+  wall = 2000;
+  assert.deepEqual(queue.check(run, []), { allowed: false, reason: 'cooldown', until: wall + 59900 });
+  monotonic = 60000;
+  assert.deepEqual(queue.check(run, []), { allowed: true });
+});
+
+test('a wall-clock jump cannot sweep a persisted maximum interval before monotonic time expires', async t => {
+  let wall = 1000, monotonic = 0;
+  const dir = await mkdtemp(join(tmpdir(), 'queue-monotonic-sweep-'));
+  t.after(async () => { await rm(dir, { recursive: true, force: true }); });
+  const policy = { ...policyModule.DEFAULT_QUEUE, minIntervalMs: 2147483647 };
+  const run = { provider: 'fixture', model: 'fixture/one', accountTarget: { mode: 'pinned', id: 'a' } };
+  const queue = new policyModule.QueuePolicy(() => policy, { now: () => wall, monotonicNow: () => monotonic, dir });
+  await queue.init();
+  await queue.started(run, wall);
+
+  wall += 2147483647;
+  monotonic = 100;
+  assert.equal(queue.check(run, []).allowed, false);
+  wall = 2000;
+  assert.equal(queue.check(run, []).allowed, false);
+  monotonic = 2147483647;
+  assert.deepEqual(queue.check(run, []), { allowed: true });
+  assert.equal(queue.lastStarted.size, 0);
+  await queue.close();
+});
+
+test('minimum interval restoration after a clock rollback waits one bounded interval using monotonic time', async t => {
+  let wall = 1000, monotonic = 0;
+  const dir = await mkdtemp(join(tmpdir(), 'queue-monotonic-restart-'));
+  t.after(async () => { await rm(dir, { recursive: true, force: true }); });
+  const policy = { ...policyModule.DEFAULT_QUEUE, minIntervalMs: 60000 };
+  const run = { provider: 'fixture', model: 'fixture/one', accountTarget: { mode: 'pinned', id: 'a' } };
+  const first = new policyModule.QueuePolicy(() => policy, { now: () => wall, monotonicNow: () => monotonic, dir });
+  await first.init();
+  await first.started(run, wall);
+  await first.close();
+
+  wall = 900;
+  monotonic = 0;
+  const restored = new policyModule.QueuePolicy(() => policy, { now: () => wall, monotonicNow: () => monotonic, dir });
+  t.after(() => restored.close());
+  await restored.init();
+  assert.deepEqual(restored.check(run, []), { allowed: false, reason: 'cooldown', until: 60900 });
+  wall = 61000;
+  monotonic = 100;
+  assert.deepEqual(restored.check(run, []), { allowed: false, reason: 'cooldown', until: 120900 });
+  monotonic = 60000;
+  assert.deepEqual(restored.check(run, []), { allowed: true });
+});
+
+test('provider and account minimum request intervals survive restart without shortening their remaining wait', async t => {
+  let now = 1000;
+  const dir = await mkdtemp(join(tmpdir(), 'queue-last-started-restart-'));
+  t.after(async () => { await rm(dir, { recursive: true, force: true }); });
+  const run = { model: 'fixture/one', provider: 'fixture', accountTarget: { mode: 'pinned', id: 'a' } };
+  const policy = { ...policyModule.DEFAULT_QUEUE, providers: { fixture: { concurrency: 0, intervalMs: 60000 } },
+    accounts: { [policyModule.accountScope('fixture', 'a')]: { concurrency: 0, intervalMs: 120000 } } };
+  const first = new policyModule.QueuePolicy(() => policy, { now: () => now, dir });
+  await first.init();
+  assert.deepEqual(first.check(run, []), { allowed: true });
+  await first.started(run);
+  await first.close();
+
+  now += 10001;
+  const restored = new policyModule.QueuePolicy(() => policy, { now: () => now, dir });
+  await restored.init(); t.after(() => restored.close());
+  assert.deepEqual(restored.check(run, []), { allowed: false, reason: 'cooldown', until: 121000 });
+  assert.deepEqual(restored.check({ ...run, accountTarget: { mode: 'pinned', id: 'b' } }, []), { allowed: false, reason: 'cooldown', until: 61000 });
+  assert.deepEqual(restored.check({ ...run, provider: 'other', model: 'other/one' }, []), { allowed: true });
+  now = 120999;
+  assert.equal(restored.check(run, []).allowed, false);
+  now = 121000;
+  assert.deepEqual(restored.check(run, []), { allowed: true });
+});
+
+test('persisted last-started admission fails closed when the write cannot be committed', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'queue-last-started-failure-'));
+  t.after(async () => { await rm(dir, { recursive: true, force: true }); });
+  const queue = new policyModule.QueuePolicy(() => ({ ...policyModule.DEFAULT_QUEUE, minIntervalMs: 60000 }), { now: () => 1000, dir });
+  await queue.init(); t.after(() => queue.close());
+  queue.file.replace = async () => { throw Error('fixture start persistence failure'); };
+  const run = { model: 'fixture/one', provider: 'fixture', accountTarget: { mode: 'pinned', id: 'a' } };
+  await assert.rejects(queue.started(run), /fixture start persistence failure/);
+  assert.throws(() => queue.check(run, []), /冷却状态不可写|持久化失败|fixture start persistence failure/);
+});
+
+test('a failed durable start-time write prevents the upstream request from being sent', async t => {
+  const { runner, seen } = await enhancementSetup(t);
+  runner.queuePolicy.file.replace = async () => { throw Error('fixture start persistence failure'); };
+  const [run] = await runner.submit({ kind: 'candy', targets: [{ modelId: 'fixture/one' }] });
+  await waitFor(() => runner.get(run.id)?.status === 'error');
+  assert.equal(seen.length, 0);
+  assert.match(runner.queueStatus().recoveryError, /fixture start persistence failure/);
 });
 
 test('compaction retains current time-zone windows and all observed lifetime totals',async t=>{

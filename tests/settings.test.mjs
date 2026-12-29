@@ -31,6 +31,26 @@ test("older settings and presets acquire automatic interfaces during migration",
   assert.deepEqual(restored.snapshot().presets[0].parameters.effortByModel, { "retired/model-0": "high" });
   assert.equal(restored.snapshot().revision, 2); await restored.close();
 });
+test('startup migration exceeding the settings budget preserves the original and pauses writes', async context => {
+  const dir = await temporary(context);
+  const settings = new Settings(dir, { defaultPrompt: 'animate' });
+  await settings.init();
+  const legacy = settings.snapshot();
+  delete legacy.manual.candy.api;
+  legacy.retention.days = null;
+  const bytes = Buffer.from(JSON.stringify(legacy, null, 2));
+  await writeFile(settings.file.path, bytes);
+  await settings.close();
+  const restored = new Settings(dir, { defaultPrompt: 'animate' });
+  restored.file.maxBytes = bytes.length;
+  context.after(() => restored.close());
+  await restored.init();
+  assert.match(restored.recoveryError, /暂停/);
+  assert.equal(restored.snapshot().retention.days, null);
+  await assert.rejects(restored.save({ expectedRevision: 0, patch: { manual: { candy: {} } } }), error => error.status === 503);
+  assert.deepEqual(await readFile(restored.file.path), bytes);
+});
+
 test("damaged, missing and unknown schema settings remain read-only with original bytes intact", async t => {
   for (const value of ["bad json", JSON.stringify({ schema: 99 }), null]) {
     const dir = await temporary(t); await mkdir(join(dir, ".settings"));

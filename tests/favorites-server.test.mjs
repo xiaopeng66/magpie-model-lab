@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { startTestServer as startServer, temporary, waitFor, FIXTURE_HTML } from "./helpers.mjs";
+import { startTestServer as startServer, temporary, waitFor, FIXTURE_HTML, writePlanBaseline } from "./helpers.mjs";
 import { fingerprintGateway, referenceFixture, numberReply } from "./fingerprint-helpers.mjs";
 
 test("favorites and pause controls remain accessible when the model gateway is offline", async t => {
@@ -33,5 +33,6 @@ test("automatic API scopes plans per model, disables manual favorite runs, and r
   const exported = await call(`batches/${created.batchId}/export`); assert.equal(exported.runs.length, 1); assert.equal(exported.runs[0].maxTokens, 64000);
   const cleaned = await call("runs/cleanup", { mode: "batch", batchId: created.batchId }); assert.equal(cleaned.removed.length, 1);
   const retained = await call("favorites"); assert.equal(retained.favorites.length, 1); assert.equal(retained.plans.length, 1);
-  await call("schedules/remove", { id: plan.id }); await call("favorites/remove", { id: favorite.id }); assert.equal((await call("favorites")).favorites.length, 0);
+  await call("schedules/remove", { id: plan.id, expectedPlan: writePlanBaseline(plan) });
+  await call("favorites/remove", { id: favorite.id }); assert.equal((await call("favorites")).favorites.length, 0);
 });

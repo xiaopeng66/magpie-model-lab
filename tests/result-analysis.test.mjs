@@ -96,6 +96,14 @@ test("recent trends keep the newest twenty records and report small samples and 
   const empty = comparison.recentTrend(entries[0], []); assert.equal(empty.rate, null);
 });
 
+test('a scored fingerprint without a display name retains its candidate in history trends', () => {
+  const value = summary(fingerprint({ analysis: { decision: 'scored', results: [{ model: 'only-id' }] } }));
+  assert.equal(value.fingerprint.prediction, 'only-id');
+  const trend = comparison.recentTrend(value, [value]);
+  assert.equal(trend.rate, 100);
+  assert.deepEqual(trend.candidates, [{ name: 'only-id', count: 1 }]);
+});
+
 test("fingerprint trends describe scored results and candidate consistency without inventing identity accuracy", () => {
   assert.equal(typeof comparison.recentTrend, "function", "Fingerprint stability evidence is missing");
   const entries = [summary(fingerprint()), summary(fingerprint({ id: "same" })),

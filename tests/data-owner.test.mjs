@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFile, writeFile, mkdir, rm, symlink, access, readdir, unlink, rmdir, utimes, lstat } from "node:fs/promises";
+import { readFile, writeFile, mkdir, rm, symlink, access, readdir, unlink, rmdir, utimes, lstat, open } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
@@ -182,6 +182,43 @@ test("Windows keeps a live lease exclusive even when its disk marker is temporar
   let unexpected;
   try { await assert.rejects(async () => { unexpected = await acquireDataOwner(dir.toUpperCase()); }, error => error.status === 503); }
   finally { await unexpected?.release(); await mkdir(join(dir, ".data-owner")); await writeFile(path, before); }
+});
+
+test("Windows release waits out a host reading the marker before handing off the lease", { skip: process.platform !== "win32" }, async context => {
+  const directory = await temporary(context), first = await acquireDataOwner(directory);
+  const reader = await open(join(directory, '.data-owner', 'owner.json'), 'r');
+  const closeReader = setTimeout(() => reader.close(), 80);
+  try {
+    await first.release();
+    await assert.rejects(lstat(join(directory, '.data-owner')), error => error.code === 'ENOENT');
+    assert.equal(await previousOwnerActive(directory, first.owner), false);
+    await (await acquireDataOwner(directory)).release();
+  } finally { clearTimeout(closeReader); await reader.close(); await first.release(); }
+});
+
+test("Windows release preserves a marker replaced while its reader blocks retirement", { skip: process.platform !== "win32" }, async context => {
+  const directory = await temporary(context), first = await acquireDataOwner(directory);
+  const path = join(directory, '.data-owner', 'owner.json'), original = await readFile(path, 'utf8');
+  const reader = await open(path, 'r'), changed = JSON.stringify({ ...first.owner, token: randomUUID() });
+  try {
+    const stopped = first.release().then(() => null, error => error);
+    await new Promise(resolve => setTimeout(resolve, 35));
+    await writeFile(path, changed);
+    await reader.close();
+    assert.equal((await stopped)?.status, 503);
+    assert.equal(await readFile(path, 'utf8'), changed);
+    assert.equal(await previousOwnerActive(directory, first.owner), true);
+  } finally { await reader.close(); await writeFile(path, original); await first.release(); }
+});
+
+test("Windows release keeps its lease if a reader outlasts the bounded retries", { skip: process.platform !== "win32", timeout: 3000 }, async context => {
+  const directory = await temporary(context), first = await acquireDataOwner(directory);
+  const path = join(directory, '.data-owner', 'owner.json'), reader = await open(path, 'r');
+  try {
+    await assert.rejects(first.release(), error => error.code === 'EPERM');
+    assert.equal(JSON.parse(await readFile(path, 'utf8')).token, first.owner.token);
+    assert.equal(await previousOwnerActive(directory, first.owner), true);
+  } finally { await reader.close(); await first.release(); }
 });
 
 test("Windows preserves malformed, ambiguous and linked old markers instead of guessing", { skip: process.platform !== "win32" }, async t => {

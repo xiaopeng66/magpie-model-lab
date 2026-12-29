@@ -37,6 +37,26 @@ export async function waitFor(check, timeout = 4000) {
   throw new Error("Expected state was not reached");
 }
 
+export function writePlanBaseline(plan) {
+  return { id: plan.id, revision: plan.revision, name: plan.name, favoriteIds: [...plan.favoriteIds], kinds: [...plan.kinds], mode: plan.mode,
+    times: [...plan.times], intervalMinutes: plan.intervalMinutes, start: plan.start, end: plan.end, allDay: plan.allDay,
+    days: [...plan.days], timeZone: plan.timeZone, enabled: plan.enabled, resumeAfter: plan.resumeAfter ?? null };
+}
+
+export function writeFavoriteBaseline(favorite) {
+  return { modelId: favorite.modelId, targetKey: favorite.targetKey, account: favorite.account, effort: favorite.effort, maxTokens: favorite.maxTokens,
+    timeoutMs: favorite.timeoutMs, prompt: favorite.prompt, generationApis: favorite.generationApis, clientModes: favorite.clientModes ?? null,
+    concurrency: favorite.concurrency, fingerprint: favorite.fingerprint };
+}
+
+export function writeManagementBaseline(state, ids) {
+  return { concurrency: state.concurrency, favorites: [...new Set(ids)].sort().map(id => {
+    const favorite = state.favorites.find(item => item.id === id);
+    return { id, value: writeFavoriteBaseline(favorite), plans: state.plans.filter(plan => plan.favoriteIds.includes(id))
+      .map(writePlanBaseline).sort((first, second) => first.id.localeCompare(second.id)) };
+  }) };
+}
+
 export async function fakeGateway(t, handler, { modelIds = ["one", "two", "three", "four"] } = {}) {
   const seen = { requests: [], active: 0, peak: 0, aborted: 0 };
   const server = createServer(async (req, res) => {

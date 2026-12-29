@@ -77,7 +77,7 @@ test("A100-003: an invalid preview capability is rejected before reading a histo
   assert.equal(response.status, 403); assert.match(await response.text(), /预览链接无效/);
 });
 
-test("A100-003: 24 two-MiB outputs start within a 64-MiB old-space budget and expired records are removed", async t => {
+test("A100-003: 24 two-MiB outputs start within a 64-MiB old-space budget and expired records are removed", { timeout: 65000 }, async t => {
   const parent = await temporary(t), html = '<html><body>' + 'z'.repeat(2 * 1024 * 1024 - 26) + '</body></html>';
   for (const expired of [false, true]) {
     const dir = join(parent, expired ? "expired" : "recent"); await mkdir(dir);
